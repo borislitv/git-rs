@@ -1,6 +1,6 @@
 use super::semantics::Edge;
 use super::storage::{ChargedVec, Map, Set};
-use super::{ReceiveLimits, Warning, nonnull, semantics};
+use super::{PriorClosure, ReceiveLimits, Warning, nonnull, semantics};
 use crate::objects::{Result, VerifiedObject, invalid};
 use crate::{SnapshotSession, VerifiedObjectProvider};
 use gix_hash::ObjectId;
@@ -123,7 +123,12 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
         )
     }
 
-    pub fn closure(&mut self, root: ObjectId, expected: Option<Kind>) -> Result<()> {
+    pub fn closure(
+        &mut self,
+        root: ObjectId,
+        expected: Option<Kind>,
+        prior: Option<&dyn PriorClosure>,
+    ) -> Result<()> {
         if let Some(kind) = self.packed_complete.as_ref().and_then(|map| map.get(&root)) {
             self.snapshot.control.check()?;
             if expected.is_some_and(|expected| expected != *kind) {
@@ -224,6 +229,11 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                     {
                         continue;
                     }
+                    if let Some(prior) = prior
+                        && prior.contains(&edge.id)?
+                    {
+                        continue;
+                    }
                     active.insert(edge.id, &snapshot.control)?;
                     stack.push(Frame::Leave(edge.id, edge.kind), &snapshot.control)?;
                     self.inspect(&edge.id, edge.kind, object.as_slice(), |child| {
@@ -235,6 +245,7 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
         Ok(())
     }
 
+    /// Called only after typed closure of the complete descendant graph.
     pub fn is_ancestor(&mut self, ancestor: ObjectId, descendant: ObjectId) -> Result<bool> {
         if self.read(&ancestor)?.header().kind != Kind::Commit {
             return Err(invalid("old branch target is not a physical commit"));
@@ -244,9 +255,11 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             ChargedVec::new(snapshot.capacity.clone(), snapshot.limits.max_graph_edges)?;
         let mut seen = Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?;
         pending.push(descendant, &snapshot.control)?;
-        let mut found = false;
         while let Some(id) = pending.pop() {
             snapshot.control.check()?;
+            if id == ancestor {
+                return Ok(true);
+            }
             if !seen.insert(id, &snapshot.control)? {
                 continue;
             }
@@ -254,17 +267,22 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             if object.header().kind != Kind::Commit {
                 return Err(invalid("branch parent is not a commit"));
             }
-            found |= id == ancestor;
-            // Complete all parents even after finding a match; never prune using
-            // timestamps or a presumed linear first-parent history.
+            let mut direct_parent = false;
             self.inspect(&id, Kind::Commit, object.as_slice(), |edge| {
                 if edge.parent {
-                    pending.push(edge.id, &snapshot.control)?;
+                    if edge.id == ancestor {
+                        direct_parent = true;
+                    } else {
+                        pending.push(edge.id, &snapshot.control)?;
+                    }
                 }
                 Ok(())
             })?;
+            if direct_parent {
+                return Ok(true);
+            }
         }
-        Ok(found)
+        Ok(false)
     }
 
     pub fn finish(self) -> ChargedVec<Warning> {

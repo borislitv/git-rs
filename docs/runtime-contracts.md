@@ -155,7 +155,7 @@ used as a substitute for the other.
 | `runtime` | Stopped production and fixture image exports: bounded path/link/package/executable inventories, no native Git/helpers/config/repositories; exact inventory-container cleanup |
 | `metadata` | Exact compiled ignored `metadata`, `maintenance` and `maintenance_leader` inventories, run serially with a fresh PostgreSQL database for each exact test, executable hashes and complete test counts |
 | `integration` | Production runtime plus external native SSH/HTTP clients: pushes, clones, restarts, complete blame, ordered history, backup/truncation and long publication within unchanged budgets |
-| `receive` | Explicit Git-free receive fixture plus ordinary production serving: strict physical/graph/native-client cases and owned socket/error paths |
+| `receive` | Explicit Git-free receive fixture plus production serving: strict physical/graph/native-client cases, socket/error paths, and bootstrap closure rollback, confirmation and baseline push after restart |
 | `upload` | Native v0/v1/v2 clone, deepen/unshallow, merge/tag closure, denied physically present hidden wants and restricted SSH clone/fetch/strict fsck |
 | `history` | Full native ordered history and bounded prefix, all-ref bundle clone/closure, mode/no-overwrite, owner/other-ref policy and physical truncation/backup parity |
 | `failures` | Real S3/PostgreSQL faults, corrupt immutable ranges, cache recovery and queued cleanup by a real same-binary elected worker using scoped credentials |

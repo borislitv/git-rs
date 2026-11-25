@@ -27,8 +27,8 @@ large receive PUT may use the remainder of that deadline rather than the baselin
 at this profile's limit. Return the listener to baseline after bootstrap for
 normal updates. Packed bootstrap does not support gzip, `REF_DELTA`, thin packs,
 duplicate object IDs, or extending existing history; it supports native full
-objects and backward `OFS_DELTA` entries only. Baseline behavior is unchanged
-outside this profile, including SSH.
+objects and backward `OFS_DELTA` entries only. Normal updates use the same
+baseline admission and incoming-pack validation, including SSH.
 
 | Resource | Large bootstrap bound |
 | --- | ---: |
@@ -90,6 +90,48 @@ full ordered command projection is compared before joining the existing source
 fences, staged PUTs, and one authoritative SQL commit. No scratch pack, native
 server fallback, SQL import, or partial publication is used.
 
+## Later ordinary pushes
+
+A successful warning-free bootstrap can record a typed-closure marker in the
+same PostgreSQL transaction as its ref batch and exact pack catalog row. On a
+subsequent ordinary push, the held source must match that publication and
+storage epoch. The range provider authenticates the exact index and complete
+immutable pack before the graph walker can stop below an object in that pack.
+The walker still verifies the boundary object's type and filename-dependent
+rules. This proves closure only, not fast-forward ancestry or authorization.
+All incoming physical entries, including duplicate or unreachable entries,
+remain subject to the existing checks.
+
+Other packs and older imports have no marker by default. They retain the
+ordinary bounded walk; schema migration alone does not certify an existing pack.
+Retirement removes the marker; another storage epoch or validator version cannot
+reuse it. Keep the baseline guards unchanged even when published closure can
+reduce the amount of work. This is source metadata, not a derived cache or a
+dependency on a blame warmer.
+
+### Re-importing older repositories
+
+An older repository that exceeds the ordinary walk limit has no in-place
+backfill. Do not insert a marker by hand, change the storage epoch to match an
+old marker, or raise the ordinary limits to get one push through. The supported
+building block is a verified import into a **new, empty** repository:
+
+1. Before planning cutover, capture the current full ref map and permissions
+   with writes stopped. Keep the original repository and its verified backup.
+   Verify that the native source to be re-imported has every intended ref at
+   that exact object ID and passes `git fsck --strict`. An older mirror is not
+   sufficient if refs have advanced or changed.
+2. Provision a separate empty target under the bounded bootstrap profile. Push
+   the verified refs in one native Smart HTTP transaction, using explicit
+   refspecs and `--atomic`. Verify the entire ref map and exact catalog/closure
+   publication from fresh connections. Missing proof is not a successful
+   migration for a repository that exceeds the baseline graph budget.
+3. Return to the baseline profile and verify a real ordinary update on a
+   separate rehearsal copy. Restore and verify the intended permissions on the
+   target independently: Git transfers objects and refs, not ACLs or caches.
+   Cutover and rollback must preserve any writes made after the snapshot and are
+   separate operator actions. Do not change the serving target during rehearsal.
+
 ## Closed telemetry and source inventory
 
 `/metrics` exposes `git_rs_receive_bootstrap_stage_total` with the fixed stages
@@ -137,11 +179,9 @@ use an actual push into an empty target, record the emitted body bytes, physical
 count, successful complete ref batch and repository inventory, phase durations,
 and host peak memory. A pack can still fail an object/chain/edge/decoder limit,
 strict semantic validation, deadline, or a gateway/S3 bound even when its
-compressed bytes and object count fit. No staged fast-forward substitute or
-cross-request closure evidence is implemented. Smaller native pushes alone do
-not solve a graph-limit failure: a later receive still walks the whole closure
-of its proposed new root. An old ref in the catalog is not proof that its
-reachable graph passed the same validation policy under a live storage epoch.
+compressed bytes and object count fit. A catalog ref or index hit alone is not
+proof that a proposed history passed the same validation policy. Use an ordinary
+native push (not a staged ref transition) when qualifying reuse.
 Several TiB of logical output can still make the single worker and one-hour
 absolute operation deadline the binding limit. For each logical TiB, hashing
 once within an hour requires about 291 MiB/s of sustained throughput, before

@@ -1422,6 +1422,28 @@ impl<S: PackSource> RangePackSet<S> {
     }
 }
 
+impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
+    /// Check membership in a selected catalog pack after authenticating both
+    /// the index lookup and the complete immutable pack. The selection must
+    /// come from the held catalog; this alone says nothing about graph closure.
+    pub fn in_authenticated_pack(
+        &self,
+        id: &oid,
+        eligible: impl FnOnce(usize) -> bool,
+    ) -> Result<bool> {
+        let Some(location) = self.pack_location(id)? else {
+            return Ok(false);
+        };
+        if !eligible(location.pack) {
+            return Ok(false);
+        }
+        self.provider
+            .authenticate_pack(location.pack, &self.control)?;
+        self.control.check()?;
+        Ok(true)
+    }
+}
+
 impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
     fn identity(&self) -> &SnapshotIdentity {
         &self.identity

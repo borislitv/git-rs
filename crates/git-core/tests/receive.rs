@@ -3,8 +3,8 @@
 
 use git_rs_core::objects::Result;
 use git_rs_core::receive::{
-    CommandBatch, CommandLimits, CommandSection, IncomingObjects, ReceiveLimits, ReceiveSession,
-    RefSnapshot, WarningKind,
+    CommandBatch, CommandLimits, CommandSection, IncomingObjects, PriorClosure, ReceiveLimits,
+    ReceiveSession, RefSnapshot, WarningKind,
 };
 use git_rs_core::{
     CapacityBudget, Control, Object, ReadLimits, SnapshotIdentity, SnapshotSession,
@@ -12,7 +12,7 @@ use git_rs_core::{
 };
 use gix_hash::{ObjectId, oid};
 use gix_object::{Header, Kind};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::sync::{
     Arc,
@@ -125,6 +125,21 @@ impl RefSnapshot for Refs {
     }
 }
 
+struct ClosedHistory {
+    identity: SnapshotIdentity,
+    closed: BTreeSet<ObjectId>,
+}
+
+impl PriorClosure for ClosedHistory {
+    fn identity(&self) -> &SnapshotIdentity {
+        &self.identity
+    }
+
+    fn contains(&self, id: &oid) -> Result<bool> {
+        Ok(self.closed.contains(id))
+    }
+}
+
 fn packet(bytes: &[u8], output: &mut Vec<u8>) {
     gix_packetline::blocking_io::encode::data_to_write(bytes, output).unwrap();
 }
@@ -168,11 +183,24 @@ impl Fixture {
         .unwrap()
     }
     fn session(&self, objects: &[Physical], limits: ReceiveLimits) -> ReceiveSession<Source> {
-        let identity = SnapshotIdentity {
+        self.session_with_read_limits(objects, limits, ReadLimits::default())
+    }
+
+    fn identity() -> SnapshotIdentity {
+        SnapshotIdentity {
             source: b"receive-synthetic".to_vec(),
             generation: b"one".to_vec(),
             object_hash: gix_hash::Kind::Sha1,
-        };
+        }
+    }
+
+    fn session_with_read_limits(
+        &self,
+        objects: &[Physical],
+        limits: ReceiveLimits,
+        read_limits: ReadLimits,
+    ) -> ReceiveSession<Source> {
+        let identity = Self::identity();
         let source = Source {
             identity: identity.clone(),
             objects: objects
@@ -188,7 +216,7 @@ impl Fixture {
                 &identity,
                 self.control.clone(),
                 self.budget.clone(),
-                ReadLimits::default(),
+                read_limits,
             )
             .unwrap(),
             limits,
@@ -205,6 +233,88 @@ impl Fixture {
 
 fn zero() -> ObjectId {
     ObjectId::null(gix_hash::Kind::Sha1)
+}
+
+#[test]
+fn a_deep_fast_forward_requires_exact_prior_closure_under_the_same_limits() {
+    let tree = physical(Kind::Tree, []);
+    let mut old = vec![tree.clone(), commit(tree.id, &[], 1)];
+    for time in 2..32 {
+        old.push(commit(tree.id, &[old.last().unwrap().id], time));
+    }
+    let old_tip = old.last().unwrap().id;
+    let new = commit(tree.id, &[old_tip], 32);
+    let history = ClosedHistory {
+        identity: Fixture::identity(),
+        closed: old.iter().map(|obj| obj.id).collect(),
+    };
+    let fixture = Fixture::new();
+    let refs = Refs(BTreeMap::from([(b"refs/heads/main".to_vec(), old_tip)]));
+    let run = |prior, new: &Physical| {
+        let mut objects = old.clone();
+        objects.push(new.clone());
+        fixture
+            .session_with_read_limits(
+                &objects,
+                ReceiveLimits::default(),
+                ReadLimits {
+                    max_graph_objects: 8,
+                    ..ReadLimits::default()
+                },
+            )
+            .run_with_prior_closure(
+                fixture.batch(&command_bytes(
+                    &[(old_tip, new.id, b"refs/heads/main")],
+                    b"report-status",
+                )),
+                &refs,
+                &mut fixture.incoming(std::slice::from_ref(new)),
+                prior,
+            )
+    };
+    let error = run(None, &new)
+        .err()
+        .expect("the old graph exceeds the limit");
+    assert!(
+        error.to_string().contains("receive visited-object limit"),
+        "{error}"
+    );
+    let accepted = run(Some(&history), &new).expect("only new closure should be walked");
+    assert_eq!(accepted.fast_forward(), [true]);
+    assert_eq!(accepted.incoming_objects(), 1);
+    drop(accepted);
+
+    let wrong_epoch = ClosedHistory {
+        identity: SnapshotIdentity {
+            generation: b"another epoch".to_vec(),
+            ..Fixture::identity()
+        },
+        closed: history.closed.clone(),
+    };
+    let error = run(Some(&wrong_epoch), &new)
+        .err()
+        .expect("another snapshot cannot authorize the boundary");
+    assert!(
+        error.to_string().contains("snapshot identity mismatch"),
+        "{error}"
+    );
+
+    let independent = commit(tree.id, &[], 33);
+    let accepted = run(Some(&history), &independent).expect("valid but not a fast forward");
+    assert_eq!(accepted.fast_forward(), [false]);
+    drop(accepted);
+
+    // Finding the old tip as a parent never masks validation of the rest of
+    // the new graph, even when the old history no longer needs a traversal.
+    let missing_parent = commit(tree.id, &[], 34).id;
+    let incomplete = commit(tree.id, &[old_tip, missing_parent], 35);
+    let error = run(Some(&history), &incomplete)
+        .err()
+        .expect("the other parent is not present in either pack");
+    assert!(
+        error.to_string().contains("missing receive graph object"),
+        "{error}"
+    );
 }
 
 #[test]

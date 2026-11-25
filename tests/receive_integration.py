@@ -343,7 +343,8 @@ def pack_cases(f, port, tip):
         pack = finish(entries)
         report = raw_push(port, tip, [b"refs/heads/" + label.encode()], pack=pack)
         assert b"ok refs/heads/" + label.encode() in report, (label, report)
-        key = f.sql("SELECT pack_key FROM git_rs.packs ORDER BY generation DESC LIMIT 1")
+        key = f.sql("SELECT p.pack_key FROM git_rs.packs p JOIN git_rs.repositories r ON r.id=p.repo_id "
+                    "WHERE r.slug='team/project' ORDER BY p.generation DESC LIMIT 1")
         path = f.base / (label + ".pack")
         path.write_bytes(f.s3("GET", key).stdout)
         # External pinned Git checks the exact immutable S3 bytes, not a mocked
@@ -604,6 +605,79 @@ def fault_cases(f, port, tip, tree, commands, gateway, commit_gateway):
     f.results["publication_old_oid_acl_epoch_live_lease_fences"] = True
 
 
+def bootstrap_publication(f, commit_gateway):
+    """Exercise atomic closure publication through the production serve entrypoint."""
+    f.cli("migrate")
+    slug = "team/receive-closure"
+    f.cli("create", slug, "alice")
+    source = f.base / "closure-source"
+    f.git(f.base, "init", "-b", "main", source)
+    (source / "file").write_text("first\n")
+    f.git(source, "add", "file")
+    f.git(source, "commit", "-m", "bootstrap")
+
+    def publication():
+        return f.sql("""
+            SELECT (SELECT jsonb_agg(r ORDER BY r.id) FROM git_rs.repositories r),
+                   (SELECT jsonb_agg(r ORDER BY r.repo_id,r.name) FROM git_rs.refs r),
+                   (SELECT jsonb_agg(p ORDER BY p.pack_key) FROM git_rs.packs p),
+                   (SELECT jsonb_agg(o ORDER BY o.id) FROM git_rs.operations o),
+                   (SELECT jsonb_agg(c ORDER BY c.pack_key) FROM git_rs.receive_closed_packs c)
+        """)
+
+    def closure():
+        return f.sql("""
+            SELECT c.entries, o.confirmations > 0
+            FROM git_rs.receive_closed_packs c
+            JOIN git_rs.packs p ON p.pack_key=c.pack_key
+            JOIN git_rs.operations o
+              ON (o.id,o.repo_id,o.generation)=(p.operation_id,p.repo_id,p.generation)
+            JOIN git_rs.repositories r ON r.id=p.repo_id
+            WHERE c.storage_epoch=r.storage_epoch AND c.validator=1
+              AND (c.operation_id,c.native_hash,c.idx_key,c.pack_digest,c.idx_digest,c.pack_size,c.idx_size)
+                = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size)
+        """)
+
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "large-bootstrap-v1"
+    try:
+        _, port = f.start("closure-bootstrap")
+    finally:
+        del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    before = publication()
+    marker_write = b"INSERT INTO receive_closed_packs "
+    commit_gateway.arm("before", operation=marker_write)
+    rejected = f.git(source, "push", "--porcelain", url, "main", ok=False)
+    assert commit_gateway.dropped.wait(2), "closure publication transaction did not reach pre-COMMIT gate"
+    assert rejected.returncode != 0 and publication() == before, rejected.stderr
+    assert not f.git(source, "ls-remote", "--refs", url).stdout
+
+    commit_gateway.arm("after", operation=marker_write)
+    f.git(source, "push", url, "main")
+    assert commit_gateway.dropped.wait(2), "closure publication transaction did not reach post-COMMIT gate"
+    assert closure() == "3|t", "expected one proven pack, confirmed after losing the COMMIT reply"
+    assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
+    old_tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    assert f.git(source, "ls-remote", "--refs", url).stdout == old_tip + b"\trefs/heads/main\n"
+    f.stop("closure-bootstrap")
+
+    before = publication()
+    f.cli("migrate")
+    assert publication() == before, "reapplying migration changed publication"
+    _, port = f.start("closure-baseline")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    (source / "file").write_text("first\nsecond\n")
+    f.git(source, "commit", "-am", "incremental")
+    f.git(source, "push", url, "main")
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    assert f.git(source, "ls-remote", "--refs", url).stdout == tip + b"\trefs/heads/main\n"
+    assert f.sql("SELECT count(*) FROM git_rs.packs") == "2"
+    assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
+    assert closure() == "3|t", "ordinary push must not create or invalidate the bootstrap proof"
+    f.stop("closure-baseline")
+    f.results["bootstrap_closure_commit_rollback_confirmation_and_restart"] = True
+
+
 def large_bootstrap(f, helper):
     """Real upload of a native repack above the baseline object-count limit."""
     f.cli("create", "team/bootstrap", "alice")
@@ -715,6 +789,7 @@ def run(args):
             cache_outage = CacheOutage(("127.0.0.1", 0), CacheUnavailable)
             f.env["GIT_RS_S3_ENDPOINT"] = gateway.endpoint
             f.env["PGPORT"] = str(commit_gateway.server_address[1])
+            bootstrap_publication(f, commit_gateway)
             f.env.update(GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()),
                          GIT_RS_CACHE_PGPORT=str(cache_outage.server_address[1]))
             helper = str(args.receive_fixture_binary.resolve()) if args.receive_fixture_binary else None

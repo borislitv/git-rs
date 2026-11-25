@@ -60,6 +60,17 @@ pub trait RefSnapshot {
     fn ref_oid(&self, name: &[u8]) -> Option<ObjectId>;
 }
 
+/// Reusable typed closure from a previously validated, held source.
+///
+/// A positive answer certifies physical membership and complete semantic
+/// validation at this exact snapshot. A ref, pack-index hit, or client claim
+/// alone cannot provide it. The receiver still reads and type-checks the edge
+/// target, including filename-dependent checks, and verifies all incoming entries.
+pub trait PriorClosure {
+    fn identity(&self) -> &crate::SnapshotIdentity;
+    fn contains(&self, id: &oid) -> Result<bool>;
+}
+
 /// The provider owns/borrows the source hold and immutable old+incoming objects.
 /// Its identity, budget and request control are checked by SnapshotSession.
 pub struct ReceiveSession<P> {
@@ -125,8 +136,23 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
         refs: &impl RefSnapshot,
         incoming: &mut impl IncomingObjects,
     ) -> Result<ValidatedReceive<P>> {
+        self.run_with_prior_closure(commands, refs, incoming, None)
+    }
+
+    /// As `run`, with optional proven closure over already published objects.
+    /// Missing evidence falls back to the bounded walk, not to acceptance.
+    pub fn run_with_prior_closure(
+        self,
+        commands: CommandBatch,
+        refs: &impl RefSnapshot,
+        incoming: &mut impl IncomingObjects,
+        prior: Option<&dyn PriorClosure>,
+    ) -> Result<ValidatedReceive<P>> {
         let snapshot = &self.snapshot;
         snapshot.control.check()?;
+        if prior.is_some_and(|prior| prior.identity() != snapshot.identity()) {
+            return Err(invalid("prior receive closure snapshot identity mismatch"));
+        }
         if !commands.budget.shares_with(&snapshot.capacity) {
             return Err(invalid("receive commands require session capacity budget"));
         }
@@ -177,7 +203,7 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
             return Err(invalid("incoming enumeration exceeds declared count"));
         }
         for id in roots.as_slice() {
-            work.closure(*id, None)?;
+            work.closure(*id, None, prior)?;
         }
         for command in commands.commands() {
             if !command.new().is_null() {
@@ -185,7 +211,7 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
                     .name()
                     .starts_with(b"refs/heads/")
                     .then_some(gix_object::Kind::Commit);
-                work.closure(command.new(), kind)?;
+                work.closure(command.new(), kind, prior)?;
             }
         }
         let mut fast_forward =
@@ -252,7 +278,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
             work.complete_packed_leaf(id, kind)?;
         }
         for (id, kind) in packed.entries() {
-            work.closure(id, Some(kind))?;
+            work.closure(id, Some(kind), None)?;
         }
         let mut fast_forward =
             ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
@@ -261,7 +287,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
                 .name()
                 .starts_with(b"refs/heads/")
                 .then_some(gix_object::Kind::Commit);
-            work.closure(command.new(), kind)?;
+            work.closure(command.new(), kind, None)?;
             fast_forward.push(true, &snapshot.control)?;
         }
         snapshot.control.check()?;

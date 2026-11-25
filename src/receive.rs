@@ -19,7 +19,10 @@ use crate::{
 };
 use git_rs_core::{
     CapacityBudget, CapacityBuffer, CapacityReservation, Control, ReadLimits, SnapshotSession,
-    receive::{CommandBatch, CommandLimits, CommandSection, ReceiveLimits, RefSnapshot},
+    pack::ranges::RangePackSet,
+    receive::{
+        CommandBatch, CommandLimits, CommandSection, PriorClosure, ReceiveLimits, RefSnapshot,
+    },
 };
 use std::{
     io::{BufRead, BufReader, Cursor, Write},
@@ -289,6 +292,7 @@ fn noop(
 struct ValidatedPack {
     pack: Option<PackBytes>,
     fast_forward: Vec<bool>,
+    closed_entries: Option<usize>,
     _capacity: CapacityReservation,
 }
 
@@ -482,6 +486,25 @@ impl RefSnapshot for Snapshot {
     }
 }
 
+struct ReceiveHistory<'a> {
+    old: &'a SnapshotSession<RangePackSet<RangeStore>>,
+    packs: std::collections::BTreeSet<usize>,
+}
+
+impl PriorClosure for ReceiveHistory<'_> {
+    fn identity(&self) -> &git_rs_core::SnapshotIdentity {
+        self.old.identity()
+    }
+
+    fn contains(&self, id: &gix::hash::oid) -> Result<bool> {
+        if self.packs.is_empty() {
+            return Ok(false);
+        }
+        self.old
+            .in_authenticated_pack(id, |pack| self.packs.contains(&pack))
+    }
+}
+
 fn validate(
     session: &Source,
     commands: CommandBatch,
@@ -555,12 +578,13 @@ fn validate(
         capacity.clone(),
         limits,
     )?;
+    let history = ReceiveHistory {
+        old: &old,
+        packs: metadata::receive_closed_packs(&session.snapshot)?,
+    };
     let validated = metrics::measure(Metric::Phase(Phase::Graph), || {
-        git_rs_core::receive::ReceiveSession::new(snapshot, ReceiveLimits::default())?.run(
-            commands,
-            &session.snapshot,
-            &mut entries,
-        )
+        git_rs_core::receive::ReceiveSession::new(snapshot, ReceiveLimits::default())?
+            .run_with_prior_closure(commands, &session.snapshot, &mut entries, Some(&history))
     })?;
     validated.check()?;
     let mut ff_capacity = capacity.reservation(validated.fast_forward().len())?;
@@ -587,6 +611,7 @@ fn validate(
     Ok(ValidatedPack {
         pack,
         fast_forward,
+        closed_entries: None,
         _capacity: ff_capacity,
     })
 }
@@ -661,7 +686,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
         session.operation.check()?;
         prepared.control.check()?;
         let generation = metrics::measure(Metric::Phase(Phase::Publish), || {
-            metadata::publish(
+            metadata::publish_receive(
                 &session.snapshot,
                 session.lease(),
                 &session.operation_id,
@@ -669,6 +694,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                 prepared.commands.updates(),
                 &files.fast_forward,
                 &packs,
+                files.closed_entries,
             )
         })?;
         stage.complete();

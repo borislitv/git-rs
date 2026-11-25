@@ -4,12 +4,15 @@ use crate::{
     metrics::{self, Dependency, Metric, Stage},
     process, scratch,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 #[path = "metadata_warm.rs"]
 pub(crate) mod warm;
+
+// Bump when the semantics needed to reuse a whole bootstrap closure change.
+const RECEIVE_CLOSURE_VALIDATOR: u32 = 1;
 
 #[derive(Clone, Debug)]
 pub struct Pack {
@@ -158,11 +161,12 @@ impl Drop for Barrier {
 
 pub fn migrate() -> Result<()> {
     sql(&format!(
-        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} COMMIT;",
+        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} {} COMMIT;",
         include_str!("../migrations/001.sql"),
         include_str!("../migrations/002_maintenance.sql"),
         include_str!("../migrations/current_functions.sql"),
-        include_str!("../migrations/003_warm_reconcile.sql")
+        include_str!("../migrations/003_warm_reconcile.sql"),
+        include_str!("../migrations/004_receive_closure.sql")
     ))?;
     Ok(())
 }
@@ -394,6 +398,36 @@ pub fn publish(
     fast_forward: &[bool],
     packs: &[Pack],
 ) -> Result<u64> {
+    publish_receive(
+        snapshot,
+        lease,
+        operation,
+        principal,
+        commands,
+        fast_forward,
+        packs,
+        None,
+    )
+}
+
+/// Only receive supplies the entry count, after the exact self-contained pack's
+/// physical inventory and complete typed closure both succeeded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_receive(
+    snapshot: &Snapshot,
+    lease: &Barrier,
+    operation: &str,
+    principal: &str,
+    commands: &[Update],
+    fast_forward: &[bool],
+    packs: &[Pack],
+    closed_entries: Option<usize>,
+) -> Result<u64> {
+    if closed_entries.is_some() && packs.len() != 1 {
+        return Err(invalid(
+            "receive closure requires exactly one validated pack",
+        ));
+    }
     let mut manifest = Vec::with_capacity(commands.iter().map(|c| c.name.len() + 83).sum());
     for command in commands {
         manifest.extend_from_slice(&command.line());
@@ -442,7 +476,32 @@ pub fn publish(
     for pack in packs {
         transaction.push_str(&format!(
             "INSERT INTO packs(repo_id,operation_id,native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size,generation) VALUES({}::uuid,{}::uuid,{},{},{},{},{},{},{},(SELECT generation FROM repositories WHERE id={}::uuid)) ON CONFLICT(repo_id,native_hash) DO NOTHING;",
-            text(&snapshot.id), text(operation), text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size, text(&snapshot.id)));
+             text(&snapshot.id), text(operation), text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size, text(&snapshot.id)));
+        if let Some(entries) = closed_entries {
+            // Never certify a different catalog row that won a native-hash
+            // conflict, even if this request fully validated its own input.
+            write!(
+                transaction,
+                "INSERT INTO receive_closed_packs \
+                 SELECT p.pack_key,p.operation_id,{},{RECEIVE_CLOSURE_VALIDATOR},{entries},\
+                        p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size \
+                 FROM packs p JOIN operations o ON o.id=p.operation_id AND o.repo_id=p.repo_id \
+                     AND o.generation=p.generation \
+                 WHERE p.repo_id={}::uuid AND p.operation_id={}::uuid AND p.pack_key={} \
+                   AND (p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size) \
+                     = ({},{},{},{},{},{});",
+                snapshot.storage_epoch,
+                text(&snapshot.id),
+                text(operation),
+                text(&pack.pack_key),
+                text(&pack.hash),
+                text(&pack.idx_key),
+                text(&pack.pack_digest),
+                text(&pack.idx_digest),
+                pack.pack_size,
+                pack.idx_size,
+            )?;
+        }
     }
     transaction.push_str(&format!(
         "DELETE FROM staged_objects s USING packs p WHERE s.repo_id=p.repo_id AND s.repo_id={}::uuid AND (s.object_key=p.pack_key OR s.object_key=p.idx_key); \
@@ -470,6 +529,50 @@ pub fn publish(
             Ok(confirmed.trim().parse()?)
         }
     }
+}
+
+/// The marker and exact current pack/operation tuple must match; identity is
+/// checked again against the caller's held snapshot before returning ordinals.
+pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize>> {
+    if snapshot.packs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let by_key: BTreeMap<_, _> = snapshot
+        .packs
+        .iter()
+        .enumerate()
+        .map(|(ordinal, pack)| (pack.pack_key.as_str(), ordinal))
+        .collect();
+    let rows = sql(&format!(
+        "SELECT p.pack_key,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size \
+         FROM receive_closed_packs c JOIN packs p ON p.pack_key=c.pack_key \
+         JOIN operations o ON o.id=p.operation_id AND o.repo_id=p.repo_id AND o.generation=p.generation \
+         WHERE p.repo_id={}::uuid AND c.storage_epoch={} AND c.validator={RECEIVE_CLOSURE_VALIDATOR} \
+           AND (c.operation_id,c.native_hash,c.idx_key,c.pack_digest,c.idx_digest,c.pack_size,c.idx_size) \
+             = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size);",
+        text(&snapshot.id),
+        snapshot.storage_epoch,
+    ))?;
+    let mut complete = BTreeSet::new();
+    for row in rows.lines() {
+        process::check_operation()?;
+        let mut fields = row.split('\t');
+        let Some(ordinal) = fields.next().and_then(|key| by_key.get(key)).copied() else {
+            continue;
+        };
+        let pack = &snapshot.packs[ordinal];
+        if fields.next() == Some(&pack.hash)
+            && fields.next() == Some(&pack.idx_key)
+            && fields.next() == Some(&pack.pack_digest)
+            && fields.next() == Some(&pack.idx_digest)
+            && fields.next().and_then(|size| size.parse().ok()) == Some(pack.pack_size)
+            && fields.next().and_then(|size| size.parse().ok()) == Some(pack.idx_size)
+            && fields.next().is_none()
+        {
+            complete.insert(ordinal);
+        }
+    }
+    Ok(complete)
 }
 
 fn append_bytes(output: &mut String, value: &[u8]) -> std::fmt::Result {
