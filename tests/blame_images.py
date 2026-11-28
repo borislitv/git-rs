@@ -18,6 +18,9 @@ INPUT_TARGETS = ("codec-base", "toolchain", "build-inputs")
 COMPILED_TARGETS = ("codec-base", "toolchain", "build")
 BUNDLES = {"inputs": INPUT_TARGETS, "compiled": COMPILED_TARGETS, "final": TARGETS}
 BUILD_TARGETS = (*INPUT_TARGETS, "build", *TARGETS)
+# The final handoff also imports the compiled fixture builder. On a cold hosted
+# daemon unpacking its first image alone can take nearly three minutes.
+FINAL_LOAD_TIMEOUT = 360
 ENV = dict(os.environ, DOCKER_BUILDKIT="0", DOCKER_HOST="unix:///var/run/docker.sock")
 ENV.pop("DOCKER_CONTEXT", None)
 
@@ -222,7 +225,8 @@ def load(args):
             if configs == actual and len(manifests) == len(targets):
                 identities.append(manifests)
     gate.require(set(ids.values()) in identities, "archive image IDs differ from declaration")
-    run(["docker", "image", "load", "--input", archive], timeout=180, check=True)
+    timeout = FINAL_LOAD_TIMEOUT if args.bundle == "final" else 180
+    run(["docker", "image", "load", "--input", archive], timeout=timeout, check=True)
     for identity in ids.values():
         gate.require(output(["docker", "image", "inspect", "--format", "{{.Id}}", identity]) == identity,
                      "loaded image identity mismatch")
