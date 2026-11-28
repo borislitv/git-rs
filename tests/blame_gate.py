@@ -55,7 +55,13 @@ PREPARATION_LABEL = "git-rs.blame-preparation="
 SLICE_PATTERN = r"git-rs-blame-[a-zA-Z0-9_-]{8,80}\.slice"
 RUNTIME_SECONDS = 900
 DEFAULT_RUNTIME_PROFILE = "legacy-2cpu-4g-v1"
-RUNTIME_PROFILE_NAMES = (DEFAULT_RUNTIME_PROFILE, "candidate-4cpu-8g-v1")
+RUNTIME_PROFILE_SIZES = {
+    DEFAULT_RUNTIME_PROFILE: (2, 4),
+    "candidate-4cpu-8g-v1": (4, 8),
+    "candidate-8cpu-8g-v1": (8, 8),
+    "candidate-4cpu-16g-v1": (4, 16),
+}
+RUNTIME_PROFILE_NAMES = tuple(RUNTIME_PROFILE_SIZES)
 RUNTIME_PROFILES = ROOT / "tests/fixtures/runtime-profiles.json"
 
 
@@ -374,12 +380,11 @@ def runtime_profile(name=DEFAULT_RUNTIME_PROFILE):
     require(type(value) is dict and set(value) == {"cpu_count", "memory_bytes", "tasks", "swap_bytes",
                            "outer_seconds", "stop_seconds"}
             and all(type(item) is int for item in value.values()), "invalid runtime profile fields")
-    require(value["cpu_count"] in {2, 4} and 0 < value["memory_bytes"] <= 8 * 1024**3
-            and value["tasks"] == 256 and value["swap_bytes"] == 0
+    require(value["tasks"] == 256 and value["swap_bytes"] == 0
             and value["outer_seconds"] == RUNTIME_SECONDS and value["stop_seconds"] == 40,
             "invalid runtime profile bounds")
-    expected_cpu = 2 if name == DEFAULT_RUNTIME_PROFILE else 4
-    require(value["cpu_count"] == expected_cpu and value["memory_bytes"] == expected_cpu * 2 * 1024**3,
+    cpus, memory_gib = RUNTIME_PROFILE_SIZES[name]
+    require(value["cpu_count"] == cpus and value["memory_bytes"] == memory_gib * 1024**3,
             "runtime profile identity/bounds differ")
     identity = {"format": 1, "name": name, "limits": value}
     return {**identity, "sha256": hashlib.sha256(

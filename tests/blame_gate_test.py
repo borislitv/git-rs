@@ -630,6 +630,18 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown runtime profile"):
             gate.verify_limits(directory, "unknown")
 
+    def test_resource_experiments_cannot_claim_each_others_limits(self):
+        cpu, ram = "candidate-8cpu-8g-v1", "candidate-4cpu-16g-v1"
+        for selected, other, cores, gib in ((cpu, ram, 8, 8), (ram, cpu, 4, 16)):
+            with self.subTest(selected=selected):
+                directory = self.cgroup(**{"memory.max": str(gib * 1024**3),
+                                           "cpu.max": f"{cores * 100000} 100000",
+                                           "cpuset.cpus.effective": f"24-{23 + cores}"})
+                self.assertTrue(gate.verify_limits(directory, selected)["exact_profile"])
+                for wrong in (other, "candidate-4cpu-8g-v1"):
+                    with self.assertRaises(ValueError):
+                        gate.verify_limits(directory, wrong)
+
     def test_profile_negative_bounds_and_affinity_syntax_are_rejected(self):
         faults = [{"memory.max": "0"}, {"memory.max": "-1"}, {"pids.max": "0"},
                   {"memory.max": str(8 * 1024**3 + 1)}, {"pids.max": "257"},

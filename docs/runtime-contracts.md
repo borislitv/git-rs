@@ -36,17 +36,24 @@ Docker context and requires the local systemd/cgroup-v2 Docker driver.
 
 The default qualification envelope is `legacy-2cpu-4g-v1`: at most 4 GiB memory,
 2 CPU equivalents, 256 tasks and zero extra swap. CPU affinity selects at most
-two available CPUs. The explicit `candidate-4cpu-8g-v1` envelope permits at most
-8 GiB memory, 4 CPU equivalents, 256 tasks and zero extra swap, with at most four
-available affinity CPUs. Both profiles retain the finite 900-second outer and
-40-second stop ceilings. `tests/fixtures/runtime-profiles.json` versions their
+two available CPUs. For paired resource experiments, select a candidate envelope:
+
+| Profile | CPU equivalents and maximum affinity CPUs | Memory |
+| --- | ---: | ---: |
+| `candidate-4cpu-8g-v1` | 4 | 8 GiB |
+| `candidate-8cpu-8g-v1` | 8 | 8 GiB |
+| `candidate-4cpu-16g-v1` | 4 | 16 GiB |
+
+Only one dimension changes relative to the four-CPU/eight-GiB baseline.
+All profiles retain 256 tasks, zero extra swap, a 900-second outer ceiling and
+40-second stop ceiling. `tests/fixtures/runtime-profiles.json` versions their
 resource contracts; a candidate name is not a qualification verdict.
 
 Select the envelope with `tests/runtime_exec.py run --profile NAME` or
 `RUNTIME_PROFILE=NAME make <runtime-phase>`. Omission retains the legacy profile.
-Unknown names fail argument parsing. For the candidate, the independently installed
-systemd `ExecStopPost` must also select
-`tests/runtime_exec.py cleanup --unit UNIT --slice SLICE --profile candidate-4cpu-8g-v1`.
+Unknown names fail argument parsing. For a candidate, the independently installed
+systemd `ExecStopPost` must select the same name, for example
+`tests/runtime_exec.py cleanup --unit UNIT --slice SLICE --profile candidate-8cpu-8g-v1`.
 Legacy cleanup may omit `--profile`; explicit legacy selection is also accepted.
 The root verifier reads the lossless D-Bus `ExecStopPost` property using
 `busctl --system --json=short get-property` (`a(sasbttttuii)`). The human
