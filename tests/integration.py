@@ -871,8 +871,8 @@ def truncate_test(f, source, port, mib):
     f.results["truncate"] = {"old_pack_bytes": old_size, "new_pack_bytes": new_size, "remaining_commits": 2, "native_backup_commits": 5}
 
 
-def upload_core_test(f, skip_ssh):
-    """Native clients cover the direct server's advertised transport inventory."""
+def seed_transport_history(f):
+    """Publish a merge, tags, notes and a pack containing an unreachable commit."""
     f.cli("migrate")
     f.cli("create", "team/project", "alice")
     source = f.base / "upload-source"
@@ -904,6 +904,13 @@ def upload_core_test(f, skip_ssh):
                      env=env, data=b"unadvertised physical commit\n").stdout.strip()
     pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env, data=hidden + b"\n").stdout
     assert b"ok refs/heads/carrier" in raw_push(port, tip, [b"refs/heads/carrier"], pack=pack)
+    return source, port, url, hidden
+
+
+def upload_core_test(f, skip_ssh):
+    """Native clients cover the direct server's advertised transport inventory."""
+    source, _, url, hidden = seed_transport_history(f)
+    tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
     expected = f.git(source, "rev-list", "--topo-order", "main").stdout
     for protocol in ("0", "1", "2"):
         clone = f.base / ("upload-v" + protocol)
@@ -924,13 +931,11 @@ def upload_core_test(f, skip_ssh):
     f.assert_no_repository_bridge()
     f.results["native_upload_protocols"] = {"versions": [0, 1, 2], "shallow_deepen_unshallow": True,
         "merge_and_tags": True, "hidden_physical_want_rejected": True, "strict_fsck": True}
-    return source, port
 
 
 def history_core_test(f):
-    source, port = upload_core_test(f, True)
+    source, port, url, hidden = seed_transport_history(f)
     slug = "team/project"
-    url = f"http://127.0.0.1:{port}/{slug}.git"
     native = f.git(source, "rev-list", "--topo-order", "main").stdout
     assert f.cli("history", slug, "alice").stdout == native
     assert f.cli("history", slug, "alice", "--ref", "refs/heads/main", "--max-commits", "2").stdout == f.git(
@@ -948,6 +953,7 @@ def history_core_test(f):
     restored = f.base / "all-refs-restored.git"
     f.git(source, "clone", "--mirror", backup, restored)
     f.git(restored, "fsck", "--strict", "--full")
+    assert f.git(restored, "cat-file", "-e", hidden.decode(), ok=False).returncode
     assert f.git(restored, "for-each-ref", "--format=%(objectname)%09%(refname)").stdout == f.git(source, "ls-remote", "--refs", url).stdout
     objects = lambda repository: {line.split()[0] for line in f.git(repository, "rev-list", "--objects", "--all").stdout.splitlines()}
     assert objects(restored) == objects(source)

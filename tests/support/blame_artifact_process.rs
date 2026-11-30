@@ -33,21 +33,21 @@ fn limits() -> Result<BuildLimits> {
     limits.validate()?;
     Ok(limits)
 }
-fn report(body: &CompleteArtifact) -> Result<String> {
-    body.with_chunks(|chunks| {
-        let mut digest = openssl::sha::Sha256::new();
-        for chunk in chunks {
-            for block in chunk.chunks(65536) {
-                process::check_operation()?;
-                digest.update(block);
-            }
+fn chunk_report(chunks: &[&[u8]], size: usize) -> Result<String> {
+    let mut digest = openssl::sha::Sha256::new();
+    for chunk in chunks {
+        for block in chunk.chunks(65536) {
+            process::check_operation()?;
+            digest.update(block);
         }
-        Ok(format!(
-            "complete {} {}",
-            body.len(),
-            git_rs::protocol::hex(&digest.finish())
-        ))
-    })
+    }
+    Ok(format!(
+        "complete {size} {}",
+        git_rs::protocol::hex(&digest.finish())
+    ))
+}
+fn report(body: &CompleteArtifact) -> Result<String> {
+    body.with_chunks(|chunks| chunk_report(chunks, body.len()))
 }
 fn derive(
     cache: &DerivedCache,
@@ -85,20 +85,7 @@ fn derive(
 }
 
 fn report_checkpoint(body: &CompleteCheckpoint) -> Result<String> {
-    body.with_chunks(|chunks| {
-        let mut digest = openssl::sha::Sha256::new();
-        for chunk in chunks {
-            for block in chunk.chunks(65536) {
-                process::check_operation()?;
-                digest.update(block);
-            }
-        }
-        Ok(format!(
-            "complete {} {}",
-            body.len(),
-            git_rs::protocol::hex(&digest.finish())
-        ))
-    })
+    body.with_chunks(|chunks| chunk_report(chunks, body.len()))
 }
 
 pub fn run() -> Result<()> {

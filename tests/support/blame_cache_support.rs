@@ -9,17 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn id() -> String {
-    let id = git_rs::scratch::identifier().unwrap();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &id[..8],
-        &id[8..12],
-        &id[12..16],
-        &id[16..20],
-        &id[20..]
-    )
-}
+#[path = "fixture_id.rs"]
+mod fixture_id;
+pub use fixture_id::id;
+
 pub fn key(name: &[u8]) -> ArtifactKey {
     ArtifactKey::new(KeyParts {
         repository: b"synthetic/blame-cache",
@@ -131,6 +124,21 @@ impl Admin {
                 .unwrap()
                 .unwrap()
                 .get(0)
+        })
+    }
+    pub fn is_waiting(&self, application: &str, query: &str) -> bool {
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                self.client.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock' AND query LIKE $2)",
+                    &[&application, &format!("%{query}%")],
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
         })
     }
     pub fn until(&self, sql: &str) {

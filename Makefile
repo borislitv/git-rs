@@ -1,4 +1,4 @@
-.PHONY: check core-source-check vendor-check cache-build cache-check blame-core-build blame-core-check blame-core-cleanup metadata integration receive upload history failures maintenance cache-matrix chart kubernetes istio image bench
+.PHONY: check preflight workspace-check core-source-check vendor-check cache-build cache-check blame-core-build blame-core-check blame-core-cleanup metadata integration receive upload history failures maintenance cache-matrix chart kubernetes istio image bench
 .PHONY: blame-gate-prepare blame-gate-check blame-gate-cleanup
 .PHONY: leader-dependency-build leader-dependency-check runtime-contracts-build vm-package
 .PHONY: istio-prepare
@@ -22,11 +22,15 @@ core-source-check:
 	python3 tools/check-core-source.py
 	python3 -B tests/core_source_test.py
 
-check: core-source-check
-	python3 -B tests/integration_process_test.py
-	python3 -B tests/failure_gateways_test.py
+preflight: core-source-check
 	python3 -B tests/blame_gate_test.py
 	python3 -B tests/blame_images_test.py
+
+check: preflight workspace-check
+
+workspace-check:
+	python3 -B tests/integration_process_test.py
+	python3 -B tests/failure_gateways_test.py
 	python3 -B tests/runtime_boundaries_test.py
 	python3 -B tests/runtime_process_test.py
 	python3 -B tests/maintenance_fixture_test.py
@@ -42,7 +46,7 @@ check: core-source-check
 	cargo test --locked --workspace --all-targets
 
 # Test the exact external checkout, never a copied application source subtree.
-vendor-check: core-source-check
+vendor-check:
 	python3 tools/check-core-source.py --dependency-root "$(GITOXIDE_DIR)" --codec-root "$(CODEC_DIR)" --kubert-root "$(KUBERT_DIR)"
 	cargo test --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES)
 	cargo clippy --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES) --lib --tests -- -D warnings

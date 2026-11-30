@@ -1,6 +1,6 @@
 //! Public Engine regressions. The attacker uses only the cache role, never the
 //! producer's independent HMAC key or source metadata credentials.
-use super::{source_support, until};
+use super::{cache_support::id, source_support, until};
 use git_rs::{
     Result,
     blame::{Blame, Observer, Phase, Response, WorkStatistics},
@@ -34,17 +34,6 @@ impl Observer for Observed {
     }
 }
 fn config() -> CacheConfig {
-    let id = || {
-        let id = git_rs::scratch::identifier().unwrap();
-        format!(
-            "{}-{}-{}-{}-{}",
-            &id[..8],
-            &id[8..12],
-            &id[12..16],
-            &id[16..20],
-            &id[20..]
-        )
-    };
     let mut config = CacheConfig::new(id(), id());
     config.read_seconds = 60;
     Operation::new(15)

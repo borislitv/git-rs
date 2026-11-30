@@ -19,17 +19,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-fn id() -> String {
-    let id = git_rs::scratch::identifier().unwrap();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &id[..8],
-        &id[8..12],
-        &id[12..16],
-        &id[16..20],
-        &id[20..]
-    )
-}
+use pg_support::id;
 
 fn key(name: &str) -> ArtifactKey {
     ArtifactKey::new(KeyParts {
@@ -137,23 +127,7 @@ fn claim(
 // Fault control only: the harness points this at a newly owned loopback fixture.
 // Production cache SQL always uses its independent parameterized binary API.
 fn fault(sql: &str) {
-    let dsn = std::env::var("GIT_RS_TEST_CACHE_ADMIN_DSN").expect("owned cache fixture admin DSN");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        let driver = tokio::spawn(connection);
-        tokio::time::timeout(Duration::from_secs(5), client.batch_execute(sql))
-            .await
-            .unwrap()
-            .unwrap();
-        drop(client);
-        driver.await.unwrap().unwrap();
-    });
+    pg_support::Admin::new().sql(sql);
 }
 
 #[test]

@@ -19,76 +19,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Admin {
-    client: tokio_postgres::Client,
-    driver: tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
-    runtime: tokio::runtime::Runtime,
-}
+#[path = "support/blame_cache_support.rs"]
+mod support;
+use support::{Admin, Authority, id};
 
 impl Admin {
-    fn connect() -> Self {
-        let dsn =
-            std::env::var("GIT_RS_TEST_CACHE_ADMIN_DSN").expect("owned loopback fixture admin DSN");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (client, driver) = runtime.block_on(async {
-            let (client, connection) = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio_postgres::connect(&dsn, tokio_postgres::NoTls),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            (client, tokio::spawn(connection))
-        });
-        Self {
-            client,
-            driver,
-            runtime,
-        }
-    }
-
-    fn sql(&self, sql: &str) {
-        self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), self.client.batch_execute(sql))
-                .await
-                .unwrap()
-                .unwrap();
-        });
-    }
-
-    fn is_waiting(&self, application: &str, query: &str) -> bool {
-        self.runtime.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(1),
-                    self.client.query_one(
-                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock' AND query LIKE $2)",
-                        &[&application, &format!("%{query}%")],
-                    ),
-                )
-                .await
-                .unwrap()
-                .unwrap()
-                .get::<_, bool>(0)
-        })
-    }
-
     fn wait_for_lock(&self, application: &str, query: &str) {
         let observed = until(Duration::from_secs(3), || {
             self.is_waiting(application, query)
         });
         assert!(observed, "expected actual PostgreSQL lock wait for {query}");
-    }
-}
-
-impl Drop for Admin {
-    fn drop(&mut self) {
-        // Closing the owned session also rolls back any lock transaction on panic.
-        self.driver.abort();
     }
 }
 
@@ -104,18 +44,6 @@ fn until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
         // Poll observable public state with a deadline, not a timing-based gate.
         std::thread::sleep(Duration::from_millis(2));
     }
-}
-
-fn id() -> String {
-    let id = git_rs::scratch::identifier().unwrap();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &id[..8],
-        &id[8..12],
-        &id[12..16],
-        &id[16..20],
-        &id[20..]
-    )
 }
 
 fn key(name: &str) -> ArtifactKey {
@@ -141,13 +69,6 @@ fn cache() -> (DerivedCache, String) {
     let cache = DerivedCache::open(config).unwrap();
     Operation::new(15).enter(|| cache.migrate()).unwrap();
     (cache, namespace)
-}
-
-struct Authority;
-impl Access for Authority {
-    fn check(&self, _: &ArtifactKey) -> Result<()> {
-        Ok(())
-    }
 }
 
 fn finish_on_signal(context: &Derivation<'_>, finish: Receiver<()>) -> Result<Vec<u8>> {
@@ -193,8 +114,8 @@ impl Access for Source {
 #[test]
 #[ignore = "requires the owned source/cache PostgreSQL fixture"]
 fn slow_source_check_does_not_pin_result_publication_or_unrelated_cancellation() {
-    let admin = Admin::connect();
-    let locker = Admin::connect();
+    let admin = Admin::new();
+    let locker = Admin::new();
     let (cache, _) = cache();
     let coordinator = Arc::new(Coordinator::new(cache, 2).unwrap());
     let (started, running) = mpsc::channel();
@@ -324,8 +245,8 @@ impl Access for ObservedAuthority {
 #[test]
 #[ignore = "requires the owned source/cache PostgreSQL fixture"]
 fn blocked_read_hold_cleanup_does_not_lock_out_another_flight_waiter() {
-    let admin = Admin::connect();
-    let locker = Admin::connect();
+    let admin = Admin::new();
+    let locker = Admin::new();
     let (cache, namespace) = cache();
     Operation::new(15).enter(|| {
         let claim = match cache

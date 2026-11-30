@@ -19,8 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "blame_cache_support.rs"]
-mod cache_support;
+use super::cache_support;
 
 fn assert_runtime(mut error: &(dyn std::error::Error + 'static)) {
     loop {

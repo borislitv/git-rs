@@ -4,6 +4,9 @@ use git_rs::{metadata, process};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+#[path = "support/fixture_id.rs"]
+mod fixture_id;
+
 #[test]
 #[ignore = "requires the isolated real DNS and TLS PostgreSQL fixture in docs/pg-dns.md"]
 fn cache_pg_dns_cancel_recovery_without_blocking_backlog() {
@@ -46,15 +49,7 @@ fn cache_pg_dns_cancel_recovery_without_blocking_backlog() {
     );
     assert_eq!(std::env::var("PGSSLMODE").as_deref(), Ok("verify-full"));
     assert!(std::env::var_os("GIT_RS_CACHE_S3_ENDPOINT").is_none());
-    let raw = git_rs::scratch::identifier().unwrap();
-    let namespace = format!(
-        "{}-{}-{}-{}-{}",
-        &raw[..8],
-        &raw[8..12],
-        &raw[12..16],
-        &raw[16..20],
-        &raw[20..]
-    );
+    let namespace = fixture_id::id();
     let mut config = CacheConfig::new(namespace.clone(), namespace.clone());
     config.connections = 2;
     assert!(control("/recover"));

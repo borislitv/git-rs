@@ -8,37 +8,13 @@ use git_rs::{
 };
 use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation, Control};
 use std::{
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct Gate(Mutex<bool>, Condvar);
-impl Gate {
-    fn open(&self) {
-        *self.0.lock().unwrap() = true;
-        self.1.notify_all();
-    }
-    fn wait(&self, control: &Control) -> Result<()> {
-        let mut open = self.0.lock().unwrap();
-        while !*open {
-            control.check()?;
-            open = self
-                .1
-                .wait_timeout(open, control.remaining().min(Duration::from_millis(10)))
-                .unwrap()
-                .0;
-        }
-        Ok(())
-    }
-}
-fn until(mut test: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(3);
-    while !test() {
-        assert!(Instant::now() < end, "job ownership did not converge");
-        std::thread::yield_now();
-    }
-}
+#[path = "support/job_gate.rs"]
+mod job_gate;
+use job_gate::{Gate, until};
 
 #[test]
 fn independent_background_uses_same_default_work_slot_without_waiter() {

@@ -98,16 +98,8 @@ fn native_porcelain(root: &Path, commit: &str) -> Vec<u8> {
     )
 }
 fn unregistered_config() -> CacheConfig {
-    let id = git_rs::scratch::identifier().unwrap();
     CacheConfig::new(
-        format!(
-            "{}-{}-{}-{}-{}",
-            &id[..8],
-            &id[8..12],
-            &id[12..16],
-            &id[16..20],
-            &id[20..]
-        ),
+        cache_support::id(),
         "22222222-2222-2222-2222-222222222222".into(),
     )
 }

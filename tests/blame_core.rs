@@ -14,7 +14,7 @@ use git_rs_core::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -30,37 +30,11 @@ mod runtime_support;
 #[path = "support/blame_body_auth_support.rs"]
 mod body_auth_support;
 
-fn until(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "observable job state did not converge"
-        );
-        std::thread::yield_now();
-    }
-}
-
-#[derive(Default)]
-struct Gate(Mutex<bool>, Condvar);
-impl Gate {
-    fn open(&self) {
-        *self.0.lock().unwrap() = true;
-        self.1.notify_all();
-    }
-    fn wait(&self, control: &Control) -> Result<()> {
-        let mut open = self.0.lock().unwrap();
-        while !*open {
-            control.check()?;
-            open = self
-                .1
-                .wait_timeout(open, control.remaining().min(Duration::from_millis(10)))
-                .unwrap()
-                .0;
-        }
-        Ok(())
-    }
-}
+#[path = "support/blame_cache_support.rs"]
+mod cache_support;
+#[path = "support/job_gate.rs"]
+mod job_gate;
+use job_gate::{Gate, until};
 
 type JobRequest = std::thread::JoinHandle<Result<Option<Arc<Completed<usize>>>>>;
 
