@@ -86,25 +86,10 @@ Git dependency; its source identity is recorded in `docs/codec-source.json`.
 Runtime verification binds the GNU libc iconv profile and actual GNU C/ASCII
 thread codeset before serving/cache use. Native compatibility oracles use LC_ALL=C.
 
-The profile has historical synthetic native-parity/performance qualification.
-Those measurements bind their recorded sources, executables, producer and resource
-envelope; they do not qualify subsequent range-source, traversal, maintenance or
-image changes. Preserve the profile and unchanged budgets while qualifying the
-joined implementation. Synthetic timing is not a full-repository or HA guarantee.
-
-Run `make check` for the source audit, workspace formatting, strict Clippy and
-application/core tests that are not ignored. `make vendor-check` separately
-verifies owned origin, exact revision, clean tracked source and license notices
-for both checkouts (`GITOXIDE_DIR` and `CODEC_DIR`, defaulting to `.local/gitoxide`
-and `.local/iconv-native`). It runs five Gitoxide packages, strict Clippy and
-explicit Gitoxide doctests, plus codec library/tests and strict Clippy. CI checks
-out those immutable pins; build output remains under the application's target
-directory. Cargo fetches the
-same immutable source for application and Docker builds. Root contract tests cover
-RAM pins, cross-pack bases, wrong-object rejection, no-growth caller buffers,
-source lifetimes, invalidation races and cancellation.
-These gates do not establish a Git-free runtime, hard realtime cancellation,
-full-repository performance or production deployment readiness.
+`make check` runs the source audit, formatting, strict Clippy and non-ignored
+workspace tests. `make vendor-check` verifies the external checkouts and runs their
+tests and doctests; CI also checks the zstd source, features and streaming API.
+See the [dependency inventory](dependency-sources.md) for exact pins.
 
 ## Generality and scaling
 
@@ -125,14 +110,10 @@ These bounds do not promise every repository fits one job or shared graph work.
 
 `derived_cache` is connected to complete blame bodies and, with an explicit signing
 key, authenticates both complete-body descriptors and completed-work checkpoints.
-`cache-migrate` initializes/upgrades logged `git_rs_cache` tables to version 4
-through an independent, bounded pool; source `migrate` is separate. Upgrades from
-cache v1, v2 or v3 are forward-only, with each migration transactional. Version 3 adds
-the jobs reverse lookup and planner-visible retention predicates without changing
-cache authority or retirement semantics. Version 4 adds explicit raw/zstd physical
-metadata with legacy raw-read compatibility. Old migrators reject v4; rollback,
-transactional index-build blocking and namespace ownership policy are
-documented in [operations](../OPERATIONS.md#cache-schema-upgrade-and-rollback).
+`cache-migrate` installs layout 4 or upgrades an existing cache from layouts 1–3
+in one transaction. It uses its own bounded pool; source `migrate` is independent.
+See [operations](../OPERATIONS.md#cache-schema-upgrade-and-rollback) for index-build
+locks, namespace ownership and rollback.
 The metadata text-row limit remains 8,192 bytes; artifacts use parameterized binary
 transport. Keys include repository, security scope, object format, ordered inputs,
 options, representation and producer version. Logical payload identity is independent

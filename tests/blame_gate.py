@@ -291,6 +291,15 @@ def prepare_bundle(args):
     legacy = ROOT / ".local/cache-v1"
     revision = checkout_identity(ROOT)
     checkout_identity(legacy, LEGACY_COMMIT)
+    # The compiled migration contracts pin each input's SHA-256. Only the
+    # three historical SQL files travel to the execution environment.
+    layouts = bundle / "legacy-sql"
+    layouts.mkdir()
+    for name in ("001.sql", "002.sql", "003.sql"):
+        target = layouts / name
+        shutil.copyfile(ROOT / ".local/cache-layouts/migrations/cache" / name, target)
+        target.chmod(0o444)
+    layouts.chmod(0o555)
     builder, runtime = image_id(args.builder_image), image_id(args.image)
     from runtime_process import inspect_image
     server = inspect_image(os.environ["GIT_RS_TEST_RUNTIME_IMAGE"], revision, "runtime")
@@ -802,9 +811,10 @@ def inside():
             "--coordinator-contract-binary", paths["cache_coordinator"],
             "--budget-contract-binary", paths["cache_budget"],
             "--legacy-binary", paths["legacy"], "--legacy-process-binary", paths["legacy_process"],
-            "--legacy-sha256", manifest["binaries"]["legacy"]["sha256"],
-            "--legacy-process-sha256", manifest["binaries"]["legacy_process"]["sha256"],
-            "--phase", "all"]
+             "--legacy-sha256", manifest["binaries"]["legacy"]["sha256"],
+             "--legacy-process-sha256", manifest["binaries"]["legacy_process"]["sha256"],
+             "--legacy-sql", bundle / "legacy-sql",
+             "--phase", "all"]
     log = ROOT / ".local/artifacts.json"
     with log.open("x") as stdout, (ROOT / ".local/artifacts.stderr").open("x") as stderr:
         command([sys.executable, "-B", ROOT / "tests/blame_artifacts.py", *args],

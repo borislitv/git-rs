@@ -40,11 +40,8 @@ tuning switches: line-token reuse, retained current-input tokens, unchanged-run 
 bounded resource reuse and change indexing. Its immutable canonical tuning byte is 31.
 This does not enable persisted mapping/body reuse or add a production tuning override.
 The vendor tuning default and explicit conservative core profile remain all-off.
-The historical synthetic 2000-commit/20000-line C7 profile passed the prepared 5 s and hosted
-8 s median gates under a 20 s deadline, 1 GiB job budget and 256 MiB prepared/32 MiB
-hosted decoder budgets (aggregate ceiling 4 GiB/2 CPUs/256 tasks). This is not a
-general latency guarantee; full joined authentication/runtime and real-image CI
-qualification remain pending. See [qualification scope](rust-data-plane.md).
+Measure cache hits and derivation separately; timings on a synthetic repository do not
+establish latency for other histories. See [benchmark methodology](benchmarking.md).
 
 The complete body is buffered before success headers are sent. A failed, cancelled or oversized
 worker cannot publish a partial successful annotation. A single query may annotate a blob up to
@@ -296,45 +293,14 @@ synthetic signing-key fixtures are not production HTTP/configuration surfaces.
 
 ## Verification
 
-The range-backed/shared-CPU implementation and prebuilt image lifecycle gates need
-fresh joined qualification. See [runtime contracts](runtime-contracts.md) for the
-current actual-image supervisor, compiled-input handoff and independent cleanup.
-Earlier blame/cache observations remain bound to their recorded revisions; they do
-not qualify subsequent source, dependency or image changes.
+Compare the **complete** response to native Git for the same commit and byte path.
+The integration fixtures cover credentials, unreachable objects, renames,
+non-UTF-8 data, limits, disconnects, warming after a real push and cache outages.
+The cross-process checkpoint case compares native output and counts actual mapping
+hits and computations across 2,000 edges.
 
-Synthetic native integration covers reader credentials, rename history, non-UTF-8 paths and
-content, rejection of a valid unreachable commit in a stored pack, the uncompressed-blob bound
-and unchanged publication state. Root/core cases cover native output equivalence,
-runtime rejection, admission, queued disconnect/expiry, held-response source fences
-and resource cleanup. Separate-process checkpoint gates compare actual mapping
-hits/computations and native output across a 2001-commit / 2000-edge history.
-Authenticated frame, key-file, controlled-clock cadence and capacity-pressure
-tests cover the new boundary. Real HTTP-push cases exercise warming and independent
-cache-network outage. These do not establish a full-repository performance score
-or production HA behavior.
-
-`make integration` consumes prebuilt production, fixture and external-oracle image
-identities. It runs under the actual-image observer, with exact-owned disposable
-SQL/S3 fixtures and independent cleanup. `make runtime-contracts-build` prepares
-the separate compiled SQL/candidate handoff outside measurement. Neither a compile
-step nor ordinary discovery executes ignored PostgreSQL/checkpoint contracts.
-
-The split `blame-images` / `blame` workflow separately prepares the current and
-immutable legacy cache contracts. Its four-role image transfer binds the archive,
-Dockerfile, source revision and immutable image identities before preparation;
-registry credentials and Docker user configuration are not exported. The cache
-contract gate and actual-image lifecycle gate have distinct evidence scopes.
-
-Measured units retain the 900-second bound, bounded aggregate resources and a
-40-second systemd stop bound. Do not fabricate `INVOCATION_ID` or invoke focused
-provisioning without its independent exact-owner cleanup. Preparation, filesystem
-absence, zero Git counters and a successful timeout cleanup are not interchangeable
-with successful complete server behavior. Keep failed outcomes and unchanged
-latency/memory acceptance budgets in the joined report.
-
-A socket-controlled test observer checks real query overlap/queuing, overflow and
-cleanup without replacing attribution. Native Git independently supplies expected
-annotations. Synchronization sockets and tuning selectors are test-only. The full
-functional/authentication harness must be rerun after a root integration;
-pre-join results are not evidence for the joined source. The Stage 5/8 production
-performance result remains unqualified.
+`make check` runs ordinary tests. The separate `blame` CI job runs the ignored
+PostgreSQL, artifact and checkpoint contracts. `make runtime-contracts-build` and
+`make integration` prepare and run the [actual-image contracts](runtime-contracts.md).
+For performance, record the resource profile, revision, native baseline, and whether
+the request served or computed the body; see [benchmark methodology](benchmarking.md).

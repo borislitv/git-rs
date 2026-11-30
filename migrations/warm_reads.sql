@@ -1,5 +1,5 @@
--- Additive, serialized by the normal metadata migrator. Version 2 serving
--- clients can still use the source schema; this capability is opt-in by GRANT.
+-- Additive capability of source schema 2, installed under the metadata lock.
+-- Worker access is opt-in by GRANT.
 CREATE TABLE IF NOT EXISTS git_rs.warm_targets (
     worker name NOT NULL,
     slot integer NOT NULL CHECK (slot BETWEEN 1 AND 64),

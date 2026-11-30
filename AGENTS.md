@@ -20,7 +20,7 @@
   optimization may be unavailable without making the standard path invalid.
   Preserve observable product requirements, or document their explicit revision;
   never claim unchanged compatibility by weakening failing tests. See
-  docs/fork-free-architecture.md for the mandatory design direction.
+  docs/dependency-sources.md for the selected forks and their qualification criteria.
 - Existing tuning, checkpoint and allocation-hook descriptions below document
   the current implementation, not mandatory APIs of its fork-free replacement.
   Requalify the observable boundaries and update obsolete mechanism-specific rules
@@ -70,7 +70,8 @@
   Select raw-v1/zstd-v1 from explicit metadata, never payload magic. Bound stored/decoded bytes
   independently, admit native workspace before creation, and retain owners through codec cleanup.
   Old raw readers must reject compressed rows before acquiring read holds.
-- Cache v1-to-v2-to-v3-to-v4 migration is independent and forward-only. Old migrators reject v4; rollback
+- Install cache layout 4 directly; upgrades from layouts 1–3 are atomic and preserve raw data.
+  Old migrators reject v4; rollback
   requires caching disabled or a separate compatible cache schema/database and fresh owned prefix.
   Never infer old-writer quiescence from schema rejection or reuse retired payload identities.
 - Keep the retained-child helper and retirement's expanded predicates semantically aligned.
@@ -80,6 +81,6 @@
   contracts, artifact/migration harness and focused serving/runtime gates. Runtime verification
   consumes prebuilt actual-image inputs and real owned Kubernetes/PG/S3 fixtures. Preserve exact
   revision-bound evidence and finite budgets; workflow wiring is not an executed verdict.
-  Root/memo proofs are not Stage 5/8 production performance results.
+  Report native parity, measured performance and production HA separately.
 - Public artifacts use synthetic data, reserved example domains and public sources only.
 - Keep unverified operational claims explicit. A local development test is not an HA proof.

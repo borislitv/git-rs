@@ -165,8 +165,8 @@ pub fn migrate() -> Result<()> {
         include_str!("../migrations/001.sql"),
         include_str!("../migrations/002_maintenance.sql"),
         include_str!("../migrations/current_functions.sql"),
-        include_str!("../migrations/003_warm_reconcile.sql"),
-        include_str!("../migrations/004_receive_closure.sql")
+        include_str!("../migrations/warm_reads.sql"),
+        include_str!("../migrations/receive_closure.sql")
     ))?;
     Ok(())
 }

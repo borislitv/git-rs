@@ -60,7 +60,7 @@ cache-build:
 cache-check:
 	python3 -B tests/cache_gate.py run --target-dir "$${CARGO_TARGET_DIR:-target}"
 
-# Preparation is outside measurement and requires the exact .local/cache-v1 checkout.
+# Preparation uses the pinned .local/cache-v1 and .local/cache-layouts checkouts from CI.
 blame-gate-prepare:
 	python3 -B tests/blame_gate.py prepare --bundle "$(BLAME_GATE_BUNDLE)" --builder-image "$(BLAME_GATE_BUILDER_IMAGE)" --image "$(BLAME_GATE_IMAGE)"
 

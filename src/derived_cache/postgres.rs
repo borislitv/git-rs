@@ -21,6 +21,8 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
+const CACHE_LAYOUT: i32 = 4;
+
 pub(crate) struct Postgres {
     runtime: Runtime,
     pool: Pool,
@@ -143,12 +145,14 @@ impl Postgres {
         let deadline = Instant::now() + Duration::from_secs(10);
         let connection = self.run_before(deadline, self.acquire())?;
         let result = self.run_before(deadline, async {
-            // Session ownership spans the independently transactional migration
-            // files. An error/interruption destroys Checkout and releases this
-            // lock; never recycle a session retaining migration authority.
+            // Read the version after acquiring the lock. A waiter sees the first
+            // installer's committed layout, never a partially installed API.
             connection
                 .client()
-                .batch_execute("SELECT pg_advisory_lock(91079170002)")
+                .batch_execute(
+                    "BEGIN; SELECT pg_advisory_xact_lock(91079170002);
+                     SET LOCAL search_path = git_rs_cache, pg_catalog;",
+                )
                 .await
                 .map_err(sql_error)?;
             let exists: bool = connection
@@ -160,8 +164,8 @@ impl Postgres {
                 .await
                 .map_err(sql_error)?
                 .try_get(0)?;
-            let mut version: i32 = if exists {
-                connection
+            let version: i32 = if exists {
+                let stored = connection
                     .client()
                     .query_one(
                         "SELECT version FROM git_rs_cache.schema_version WHERE singleton",
@@ -169,48 +173,34 @@ impl Postgres {
                     )
                     .await
                     .map_err(sql_error)?
-                    .try_get(0)?
+                    .try_get(0)?;
+                if !(1..=CACHE_LAYOUT).contains(&stored) {
+                    return Err(invalid("unsupported cache schema version"));
+                }
+                stored
             } else {
                 0
             };
-            if version == 0 {
-                connection
-                    .client()
-                    .batch_execute(include_str!("../../migrations/cache/001.sql"))
-                    .await
-                    .map_err(sql_error)?;
-                version = 1;
-            }
-            if version == 1 {
-                connection
-                    .client()
-                    .batch_execute(include_str!("../../migrations/cache/002.sql"))
-                    .await
-                    .map_err(sql_error)?;
-                version = 2;
-            }
-            if version == 2 {
-                connection
-                    .client()
-                    .batch_execute(include_str!("../../migrations/cache/003.sql"))
-                    .await
-                    .map_err(sql_error)?;
-                version = 3;
-            }
-            if version == 3 {
-                connection
-                    .client()
-                    .batch_execute(include_str!("../../migrations/cache/004.sql"))
-                    .await
-                    .map_err(sql_error)?;
-                version = 4;
-            }
-            if version != 4 {
-                return Err(invalid("unsupported cache schema version"));
+            if version < CACHE_LAYOUT {
+                let scripts = [
+                    (version == 0, include_str!("../../migrations/cache/schema.sql")),
+                    (version < 2, include_str!("../../migrations/cache/blame_tables.sql")),
+                    (version < 3, include_str!("../../migrations/cache/retirement_index.sql")),
+                    (true, include_str!("../../migrations/cache/payload_encoding.sql")),
+                    (true, include_str!("../../migrations/cache/functions.sql")),
+                    (version != 0, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
+                        UPDATE schema_version SET version=4 WHERE singleton;
+                        ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=4);"),
+                ];
+                for (needed, sql) in scripts {
+                    if needed {
+                        connection.client().batch_execute(sql).await.map_err(sql_error)?;
+                    }
+                }
             }
             connection
                 .client()
-                .batch_execute("SELECT pg_advisory_unlock(91079170002); ROLLBACK; RESET ALL;")
+                .batch_execute("COMMIT; RESET ALL;")
                 .await
                 .map_err(sql_error)?;
             Ok(())

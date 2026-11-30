@@ -118,10 +118,8 @@ authentication nor transport encryption. See [credential setup](OPERATIONS.md#au
 The same authenticated listener provides [complete immutable blame](docs/blame.md) for a
 published commit and literal file path. The Rust core produces complete line-porcelain
 output with bounded admission, payload size and operation lifetime. External worker
-selection is obsolete and rejected. The default NativeRootV1 profile enables its five
-performance-qualified request-local tuning switches; this is not a Stage 5 release
-or completion of the pending joined authentication/runtime and real-image CI gates.
-See [profile and qualification scope](docs/rust-data-plane.md).
+selection is obsolete and rejected. The default NativeRootV1 profile enables five
+request-local tuning switches. See the [profile and its limits](docs/rust-data-plane.md).
 Optional authenticated checkpoints and post-confirmation
 one-path warming are described in [operations](OPERATIONS.md#authenticated-checkpoints-and-warming);
 persisted reuse remains independently configured, not enabled by the tuning profile.

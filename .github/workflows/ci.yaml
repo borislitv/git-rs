@@ -161,6 +161,14 @@ jobs:
           ref: 43d79301993c88cdde044c5dead260a4b0424079
           path: .local/cache-v1
           persist-credentials: false
+      - name: Get the original cache layouts for upgrade tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: borislitv/git-rs
+          ref: 88b98eaae87c01d4f548ea2e694930ff704716c8
+          sparse-checkout: migrations/cache
+          path: .local/cache-layouts
+          persist-credentials: false
       - name: Light controller guards and fault tests
         run: python3 -B tests/blame_gate_test.py
       - name: Download only this run and attempt's image handoff

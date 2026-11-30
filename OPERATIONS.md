@@ -294,50 +294,26 @@ its resource impact is qualified for the deployment.
 
 ### Cache schema upgrade and rollback
 
-The cache schema is now version 4; the authoritative source schema remains separate.
-Use this forward-only procedure with the dedicated cache role and explicit
-namespace/owner configuration:
+On a new install, run `git-rs migrate` as the source schema owner and, if using
+the derived cache, `git-rs cache-migrate` as the cache owner. Each command creates
+its own schema. The numbers in PostgreSQL identify storage layouts, not releases:
 
-1. Inventory all cache producers, readers and maintenance owners. Preserve the
-   old cache database/object-prefix ownership records and plan rollback isolation.
-2. Run `git-rs cache-migrate` using the new binary against the intended cache
-   database. It serializes migration, creates v1 if absent, then transactionally
-   applies v1-to-v2, v2-to-v3 and v3-to-v4 in order. Each failed upgrade transaction preserves
-   its preceding version; a retry resumes from that committed version.
-3. Verify version 4 and run the owned migration/functional acceptance harness before
-   exposing new cache-backed features. Do not infer this from source `migrate` or
-   ordinary non-ignored tests. The split public blame CI explicitly runs the
-   migration harness; inspect its actual completed inventory and results.
-4. For rollback, do not downgrade tables or reset version numbers. An old
-   v1/v2/v3 `cache-migrate` binary rejects v4. Existing old opaque-cache runtimes may still
-   have valid holds; rejection by their migrator is not proof that they stopped.
-5. Run the old application with caching disabled, or provision a separate
-   old-version-compatible cache database/schema with a fresh namespace UUID/object
-   prefix and explicit ownership. A fresh UUID in the upgraded v4 database alone
-   does not make it compatible with an old migrator. Never reuse old payload identities.
-6. Retire old namespaces only after explicit writer/reader quiescence and the
-   normal fenced read-hold/grace/deletion procedure. An empty replacement database
-   cannot authorize deletion in the old object prefix.
+| Schema | Current | What the earlier layouts contained |
+| --- | --- | --- |
+| `git_rs` | 2 | The published `0.1.0-rc.2` used layout 1 for refs, permissions and pack metadata. Layout 2 adds durable maintenance. Warm-reader and receive-closure objects are additions to layout 2. |
+| `git_rs_cache` | 4 | Opaque payloads (1), blame builds and manifests (2), a retirement index (3), and explicit raw/zstd storage (4). |
 
-Version 3 adds a namespace/payload reverse index for computing jobs and makes the
-existing child-retention predicates visible to the retirement query planner. The
-index is created transactionally and blocks jobs writers while it builds. Busy or
-bloated databases can exceed the existing finite migration budget; failure rolls
-back that migration, and operators can retry after reducing contention. This is
-not an online-upgrade or universally bounded-latency promise. Existing clock,
-claim, live-reader/build-pin and irreversible-retirement checks remain required.
-Protected retirement still examines namespace candidates; a 64-row result limit
-does not mean only 64 candidates are examined. Tombstone accounting and namespace
-rotation requirements remain unchanged.
+An empty cache installs layout 4 directly and registers the configured namespace.
+For an existing cache, retain its owner, namespace and object prefix. Under one
+transaction lock the migrator adds only missing structures and installs the current
+functions. A DDL failure rolls back to the starting layout. Building the index locks
+writers; after a timeout or lost acknowledgement, read the version and retry.
 
-Version 4 adds explicit raw/zstd storage metadata and versioned read/publication
-functions. New readers retain legacy raw compatibility. Old raw readers skip
-compressed rows before acquiring a hold; this prevents interpreting a frame as
-application data, but does not promise mixed-version cache availability. Existing
-raw holds and safely fenced maintenance remain valid. Do not remove encoding
-metadata or rewrite immutable payload identities to make a downgrade appear safe.
-Migration cancellation uses bounded cleanup; an ambiguous committed outcome still
-requires rereading the schema version and retrying the idempotent upgrade path.
+To roll back the application, disable caching or give the old binary a
+separate compatible cache database, namespace and object prefix. Do not reset
+version numbers. Old readers can still hold raw payloads; they skip compressed
+rows. Retire the old namespace only after writers quiesce and read holds and
+deletion grace expire. A fresh database cannot authorize deletion of old objects.
 
 ### Verification and publication limits
 

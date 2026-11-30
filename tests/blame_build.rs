@@ -15,6 +15,35 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// Test against the real input layouts, independently pinned from the current installer.
+fn install_old_layout(admin: &Admin, version: usize) {
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("GIT_RS_TEST_LEGACY_SQL").expect("directory with pinned cache fixtures"),
+    );
+    let mut sql = String::from("SET ROLE git_rs_cache;\n");
+    for (index, expected) in [
+        "db928c8e51494599998c4ded184c6d7f5e1aadeda972f0de25ab1ae0b4c22e6e",
+        "65fbbbff22f8fc84226305c3ab781c446ede9cea072d9fe1fd76142adeed3a61",
+        "ee901bf3457c23cf7e5c872611441650be90cdba299ce57f1e4a2dc06864fde0",
+    ]
+    .into_iter()
+    .take(version)
+    .enumerate()
+    {
+        let path = dir.join(format!("{:03}.sql", index + 1));
+        let fixture = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            hex(&openssl::sha::sha256(fixture.as_bytes())),
+            expected,
+            "{}",
+            path.display()
+        );
+        sql.push_str(&fixture);
+    }
+    sql.push_str("RESET ROLE;");
+    admin.sql(&sql);
+}
+
 // Frozen raw SQL APIs, not the new runtime's v4 lookup/prepare on a v1/v2/v3 DB.
 fn seed_frozen_raw(admin: &Admin, config: &CacheConfig, name: &[u8], bytes: &[u8]) -> ArtifactKey {
     let key = key(name);
@@ -225,18 +254,11 @@ fn v2_index_migration_cancellation_and_failure_preserve_retryable_state() {
         "true",
         "dedicated migration fixture requires a fresh cache schema"
     );
-    // Bind the released fixtures to this sealed test binary. The runtime test
-    // image intentionally ships tests, not the repository's migration sources.
-    admin.sql(&format!(
-        "SET ROLE git_rs_cache;\n{}\n{}\nRESET ROLE;",
-        include_str!("../migrations/cache/001.sql"),
-        include_str!("../migrations/cache/002.sql"),
-    ));
+    install_old_layout(&admin, 2);
     assert_eq!(
         admin.scalar("SELECT version::text FROM git_rs_cache.schema_version"),
         "2"
     );
-    println!("installed embedded frozen cache migrations: 001 -> 002");
     let config = CacheConfig::new(id(), id());
     admin.sql(&format!("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog; SELECT git_rs_cache.register_namespace('{}','{}',{},{}); RESET ROLE;", config.namespace, config.owner, config.namespace_rows, config.namespace_bytes));
     let cache = DerivedCache::open(config.clone()).unwrap();
@@ -308,12 +330,7 @@ fn v3_encoding_migration_cancel_ddl_failure_and_concurrent_retry_preserve_raw_by
         "true",
         "dedicated empty cache DB only"
     );
-    admin.sql(&format!(
-        "SET ROLE git_rs_cache;\n{}\n{}\n{}\nRESET ROLE;",
-        include_str!("../migrations/cache/001.sql"),
-        include_str!("../migrations/cache/002.sql"),
-        include_str!("../migrations/cache/003.sql")
-    ));
+    install_old_layout(&admin, 3);
     let config = CacheConfig::new(id(), id());
     admin.sql(&format!("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog; SELECT git_rs_cache.register_namespace('{}','{}',{},{}); RESET ROLE", config.namespace, config.owner, config.namespace_rows, config.namespace_bytes));
     let bytes = b"\x28\xb5\x2f\xfdv3 raw magic must never be sniffed";

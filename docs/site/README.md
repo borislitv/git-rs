@@ -47,7 +47,7 @@ must be a new directory outside the repository, with an existing parent:
 ```sh
 node docs/site/build.cjs --out /tmp/git-rs-atlas-public
 node docs/site/build.cjs --out /tmp/git-rs-atlas-local --evidence /private/profile.json
-python3 -m http.server 8767 --bind :: --directory /tmp/git-rs-atlas-local
+python3 -m http.server --bind 127.0.0.1 --directory /tmp/git-rs-atlas-local
 ```
 
 The basic public build physically includes only nine static assets plus its manifest
@@ -57,15 +57,7 @@ shows a local-profile notice; it is not suitable for public hosting. Measurement
 appear automatically in Resources and on their associated request step. Clearing
 them changes page memory only; reloading restores the explicitly bundled profile.
 
-For access by the SSH host address, `--bind ::` serves IPv4 and IPv6 on port
-8767. Serve only the built directory. A transient systemd unit may keep this
-preview alive independently of the agent; it does not imply reboot persistence.
-Verify both address families and the actual served profile before delivery.
-
-The current preview uses `git-rs-architecture-20261117-a2.service` on the SSH
-host, port 8767. Inspect it with `systemctl status` and stop this exact unit
-with `systemctl stop git-rs-architecture-20261117-a2.service` when no longer needed.
-The server remains independent of the agent session, not of a host reboot.
+Run the atlas tests with:
 
 ```sh
 node --test docs/site/tests/*.test.cjs

@@ -532,13 +532,13 @@ class Fixture(OpaqueFixture):
         assert self.sql("SELECT count(*) FROM git_rs_cache.namespaces", fresh_admin) == "1"
         self.assert_source_proof(fresh_admin, "fresh-v2", fresh_source_before)
         self.results["migration_outcomes"] = [result.returncode for result in outcomes]
-        # The sealed dedicated test bootstraps exact released v1/v2 SQL into this
-        # fresh database; runtime images need no repository migration files.
+        # The contract checks the historical SQL digests before creating either input layout.
         v2 = "blame_v2_" + uuid.uuid4().hex
         self.sql(f"CREATE DATABASE {v2}; GRANT CREATE ON DATABASE {v2} TO git_rs_cache;")
         v2_admin = dict(self.env, PGDATABASE=v2)
         v2_source = self.prepare_source_proof(v2_admin, "v2-upgrade")
         v2_env = dict(env, GIT_RS_TEST_CACHE_ADMIN_DSN=self.admin_dsn(v2_admin),
+            GIT_RS_TEST_LEGACY_SQL=str(self.args.legacy_sql.resolve()),
             GIT_RS_CACHE_DSN=f"host=127.0.0.1 port={self.env['PGPORT']} user=git_rs_cache password=synthetic-cache-only dbname={v2}")
         result = run([self.args.build_contract_binary, "--ignored", "--exact",
             V2_MIGRATION_CONTRACT, "--nocapture"], env=v2_env, timeout=60)
@@ -550,12 +550,19 @@ class Fixture(OpaqueFixture):
         v3_admin = dict(self.env, PGDATABASE=v3)
         v3_source = self.prepare_source_proof(v3_admin, "v3-upgrade")
         v3_env = dict(env, GIT_RS_TEST_CACHE_ADMIN_DSN=self.admin_dsn(v3_admin),
+            GIT_RS_TEST_LEGACY_SQL=str(self.args.legacy_sql.resolve()),
             GIT_RS_CACHE_DSN=f"host=127.0.0.1 port={self.env['PGPORT']} user=git_rs_cache password=synthetic-cache-only dbname={v3}")
         result = run([self.args.build_contract_binary, "--ignored", "--exact",
             V3_MIGRATION_CONTRACT, "--nocapture"], env=v3_env, timeout=60)
         (self.base / "v3-upgrade.log").write_bytes(result.stdout + result.stderr)
         record_contracts(self.results, "blame_build", {V3_MIGRATION_CONTRACT}, result)
         self.assert_source_proof(v3_admin, "v3-upgraded", v3_source)
+        # Compare actual PostgreSQL definitions, including column order, functions,
+        # constraints, indexes, triggers, owners and grants; exclude fixture rows.
+        dump = ["pg_dump", "--schema-only", "--schema=git_rs_cache", "--restrict-key=CacheLayout"]
+        fresh_schema = run(dump, env=fresh_admin).stdout
+        for layout, database in ((1, admin), (2, v2_admin), (3, v3_admin)):
+            assert run(dump, env=database).stdout == fresh_schema, f"layout {layout} upgrade differs from a fresh install"
         if self.args.opaque_contract_binary:
             self.run_contracts()
         else:
@@ -567,7 +574,7 @@ class Fixture(OpaqueFixture):
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(run, [self.binary, "cache-migrate"], env=env, ok=False) for _ in range(2)]
             try:
-                wait_until(lambda: self.sql("SELECT count(*)=2 FROM pg_stat_activity WHERE datname=current_database() AND application_name='git-rs-cache' AND wait_event_type='Lock' AND query LIKE '%pg_advisory_lock%'", admin) == "t", "two actual independent migrators waiting on migration ownership", seconds=.9)
+                wait_until(lambda: self.sql("SELECT count(*)=2 FROM pg_stat_activity WHERE datname=current_database() AND application_name='git-rs-cache' AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock(91079170002)%'", admin) == "t", "two actual independent migrators waiting on migration ownership", seconds=.9)
             finally:
                 locker.close()
             outcomes = [future.result(timeout=35) for future in futures]
@@ -593,6 +600,8 @@ def main():
     parser.add_argument("--legacy-process-binary", type=Path)
     parser.add_argument("--legacy-sha256")
     parser.add_argument("--legacy-process-sha256")
+    parser.add_argument("--legacy-sql", type=Path, default=Path(".local/cache-layouts/migrations/cache"),
+                        help="pinned layout fixtures for the migration phase")
     parser.add_argument("--phase", choices=("contracts", "faults", "migration", "all"), default="all")
     parser.add_argument("--case", choices=("ambiguous_commits", "child_get_gc_races", "single_pool_outage", "narrow_caller_and_late_put", "checkpoint_roll", "checkpoint_gc_race"))
     parser.add_argument("--contract-filter")

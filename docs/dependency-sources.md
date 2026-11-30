@@ -2,15 +2,10 @@
 
 The Cargo manifests and `Cargo.lock` are the executable dependency definition.
 Prefer unmodified maintained upstream libraries, with registry checksums or full
-immutable revisions. The owned Gitoxide fork is approved for `NativeRootV1` blame.
-Other forked dependencies and non-blame callers remain migration targets. See the
-[dependency architecture decision](fork-free-architecture.md).
-
-The inventory below describes the current implementation, which still contains
-owned fork pins. The Gitoxide workspace pin also serves callers outside the
-approved blame path. There are currently no production path,
-branch, tag, `[patch]` or `[replace]` substitutions for these sources. The only
-application path dependency is the shared `crates/git-core` workspace member.
+immutable revisions. If a library needs changes, keep them and their tests in its
+`borislitv` fork, pin the full commit in Cargo and record its upstream base and
+licenses. Do not copy dependency code or patch files into this repository. The
+only local Cargo dependency is the application's own `crates/git-core`.
 
 ## Current source inventory
 
@@ -26,14 +21,15 @@ application path dependency is the shared `crates/git-core` workspace member.
 | quick-xml / serde | [tafia/quick-xml](https://github.com/tafia/quick-xml), [serde-rs/serde](https://github.com/serde-rs/serde) | Bounded S3 protocol response parsing; exact resolved versions/checksums in the lockfile |
 | kube-client / k8s-openapi | [kube-rs/kube](https://github.com/kube-rs/kube), [Arnavion/k8s-openapi](https://github.com/Arnavion/k8s-openapi) | Typed in-cluster TLS client and API objects; the compiled API feature does not replace qualification against the selected real Kubernetes server |
 
-Keep Gitoxide blame changes and their tests in the owned fork, with the exact
-revision, upstream base, patch scope and notices in `gitoxide-source.json` and
-the fork's provenance record. Do not copy a fork subtree into this application.
-Use public APIs, a different maintained library, or a smaller application contract
-instead of requiring a new upstream hook. An upstream pull request is neither an
-implicit delivery action nor a prerequisite for the migration.
-A pin update changes executable behavior and requires its own source, API,
-native-oracle and resource review.
+Gitoxide is the selected `NativeRootV1` blame engine. Stock Gitoxide lost a line on
+an independent-root merge; libgit2 preferred a rename over a same-path parent.
+The [archived standalone comparison][probe] contains the inputs, lockfile, commands
+and results. The [product regression](../crates/git-core/tests/blame.rs) compares
+both cases to native Git. Run it when changing the pin. For the other forks and
+non-blame callers, prefer a supported upstream API when it satisfies the same byte,
+resource and cancellation contracts. Do not reproduce a missing private API in the
+application. Codec replacements must also read existing artifacts; Lease changes
+must retain the PostgreSQL fence.
 The `gix-imara-diff` lock edge retains `hashbrown 0.16.1`; resolving another Gitoxide
 revision must not silently change that separately qualified diff dependency.
 
@@ -66,3 +62,5 @@ Production cache compression uses single-threaded API level `2` (`zstd -2`), wit
 its declared window/size/checksum/dictionary constraints. Keep
 `ZSTD_SYS_USE_PKG_CONFIG` absent, including an empty or `0` value; it must not select
 an unrecorded system codec. Source records and qualification remain revision-bound.
+
+[probe]: https://github.com/borislitv/git-rs/tree/ec0853e9411cef838b91454083fdd4d318aece3e/tests/upstream_probe
