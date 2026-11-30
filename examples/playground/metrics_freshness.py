@@ -30,7 +30,8 @@ PHASES = ("snapshot", "materialize", "scratch_init", "git", "pre_receive", "vali
 STAGES = ("sql_init", "sql_acquire", "sql_query", "sql_reset", "lease_commit", "catalog_read",
           "lease_release", "cache_fill", "cache_link", "object_hash", "restore_refs",
           "restore_head", "hook_setup", "git_input", "git_output", "git_wait", "ref_validate",
-          "tip_validate", "fast_forward", "scratch_cleanup", "process_spawn")
+          "tip_validate", "fast_forward", "scratch_cleanup", "process_spawn", "blame_preflight",
+          "blame_attribution", "blame_encode", "blame_send")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}\Z")
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\\n]|\\[\\"n])*)"')
 SAMPLE = re.compile(r'([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})? ([^ ]+)\Z')
@@ -226,6 +227,27 @@ def schema():
     families["git_rs_cache_wait_duration_seconds"] = ("histogram", {})
     families["git_rs_admission_rejections_total"] = ("counter", {"listener": ("ssh", "http", "health")})
     families["git_rs_s3_transferred_bytes_total"] = ("counter", {"direction": ("download", "upload")})
+    bootstrap = "git_rs_receive_bootstrap_"
+    stages = ("admission", "source", "body", "inventory", "inventory_checksum", "inventory_entries",
+              "inventory_sort", "graph", "index", "upload", "publish", "status")
+    families[bootstrap + "stage_active"] = ("gauge", {"stage": stages})
+    families[bootstrap + "stage_seconds_sum"] = ("counter", {"stage": stages})
+    families[bootstrap + "stage_total"] = ("counter", {"stage": stages, "outcome": ("failed", "completed")})
+    families[bootstrap + "verified_base_reuse_total"] = (
+        "counter", {"outcome": ("progress", "failed", "completed"), "unit": ("hits", "avoided_ancestor_bytes")})
+    families[bootstrap + "inventory_admission_failures_total"] = (
+        "counter", {"reason": ("decoder_checkpoints", "logical_bytes", "chain_depth", "chain_workspace", "object_bytes")})
+    families[bootstrap + "inventory_progress_total"] = ("counter", {"unit": ("objects", "logical_bytes", "decoder_checkpoints")})
+    for unit in ("pack_bytes", "objects", "logical_bytes", "decoder_checkpoints"):
+        families[bootstrap + unit + "_total"] = ("counter", {})
+    segment = "git_rs_blame_segment_"
+    stages = ("planning", "execute", "reduce", "encode", "fallback")
+    results = {"stage": stages, "outcome": ("completed", "declined", "failed", "stopped")}
+    families[segment + "stage_total"] = ("counter", results)
+    families[segment + "stage_seconds_sum"] = ("counter", results)
+    families[segment + "stage_active"] = ("gauge", {"stage": stages})
+    families[segment + "work_total"] = ("counter", {"unit": ("scanned_edges", "lanes", "lane_cpu_ns", "lane_cpu_samples")})
+    families[segment + "sampled_capacity_bytes_max"] = ("gauge", {})
     return families
 
 

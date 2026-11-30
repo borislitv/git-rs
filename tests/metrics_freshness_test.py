@@ -90,6 +90,29 @@ def serving_text(success=0, count=0, version=VERSION, start=START):
     histogram("git_rs_cache_wait_duration_seconds")
     family("git_rs_admission_rejections_total", "counter", [({"listener": v}, 0) for v in ("ssh", "http", "health")])
     family("git_rs_s3_transferred_bytes_total", "counter", [({"direction": v}, 0) for v in ("download", "upload")])
+    boot = "git_rs_receive_bootstrap_"
+    segment = "git_rs_blame_segment_"
+    for prefix, stages, outcomes in (
+        (boot, "admission source body inventory inventory_checksum inventory_entries inventory_sort graph index upload publish status",
+         ("failed", "completed")),
+        (segment, "planning execute reduce encode fallback", ("completed", "declined", "failed", "stopped")),
+    ):
+        active = [{"stage": stage} for stage in stages.split()]
+        completed = [dict(labels, outcome=o) for labels in active for o in outcomes]
+        family(prefix + "stage_active", "gauge", [(labels, 0) for labels in active])
+        family(prefix + "stage_total", "counter", [(labels, 1) for labels in completed])
+        family(prefix + "stage_seconds_sum", "counter", [(labels, 0.125) for labels in (active if prefix == boot else completed)])
+    family(boot + "verified_base_reuse_total", "counter", [
+        ({"outcome": o, "unit": u}, 0) for o in ("progress", "failed", "completed") for u in ("hits", "avoided_ancestor_bytes")])
+    for name, label, values in (
+        (boot + "inventory_admission_failures_total", "reason", "decoder_checkpoints logical_bytes chain_depth chain_workspace object_bytes"),
+        (boot + "inventory_progress_total", "unit", "objects logical_bytes decoder_checkpoints"),
+        (segment + "work_total", "unit", "scanned_edges lanes lane_cpu_ns lane_cpu_samples"),
+    ):
+        family(name, "counter", [({label: value}, 0) for value in values.split()])
+    for unit in ("pack_bytes", "objects", "logical_bytes", "decoder_checkpoints"):
+        family(boot + unit + "_total", "counter", [({}, 0)])
+    family(segment + "sampled_capacity_bytes_max", "gauge", [({}, 0)])
     return ("\n".join(lines) + "\n").encode()
 
 
@@ -247,6 +270,7 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(receipt["controlled_http_delta"], {"success": 1, "count": 1})
 
     def test_target_and_metric_protocol_failures_are_closed_and_bounded(self):
+        # stale_sample and frozen_sample have fresh query envelope timestamps.
         for mode in ("missing_target", "duplicate_target", "wrong_target", "identity_change",
                      "wrong_query_identity", "missing_sample", "duplicate_sample", "nonfinite_sample",
                      "wrong_version", "restart", "counter_reset", "future_target", "future_sample",
@@ -263,11 +287,6 @@ class FreshnessTests(unittest.TestCase):
                 self.assertLessEqual(clock.elapsed, settings.max_wait)
                 self.assertNotIn("private", str(error.exception))
                 self.assertNotIn("http", str(error.exception))
-
-    def test_query_envelope_time_does_not_rescue_frozen_or_stale_sample_values(self):
-        for mode in ("stale_sample", "frozen_sample"):
-            with self.subTest(mode=mode), self.assertRaises(probe.ProbeError):
-                self.run_fixture(mode)
 
     def test_sequential_get_latency_cannot_verify_expired_observation(self):
         # Every GET takes one second, below the two-second HTTP timeout. The

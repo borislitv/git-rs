@@ -40,6 +40,7 @@ workspace-check:
 	python3 -B tests/kubernetes_image_handoff_test.py
 	python3 -B tests/istio_artifacts_test.py
 	python3 -B tests/playground_test.py
+	python3 -B tests/metrics_freshness_test.py
 	python3 -B tests/cache_matrix_test.py
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
