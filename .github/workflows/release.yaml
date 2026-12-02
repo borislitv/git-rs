@@ -100,12 +100,17 @@ jobs:
             dist/release.json dist/SHA256SUMS dist/runtime-gitoxide.json dist/runtime-packages.tsv --clobber
       - name: Verify anonymous access and publish release
         run: |
-          mkdir -p "$RUNNER_TEMP/anonymous-docker" "$RUNNER_TEMP/anonymous-chart"
-          if ! docker --config "$RUNNER_TEMP/anonymous-docker" pull "$IMAGE@$IMAGE_DIGEST"; then
+          # Helm falls back to Docker's config. An explicitly empty GHCR entry
+          # also prevents both clients from auto-detecting native credential helpers.
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          export HELM_REGISTRY_CONFIG="$DOCKER_CONFIG/config.json"
+          mkdir -p "$DOCKER_CONFIG" "$RUNNER_TEMP/anonymous-chart"
+          printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$HELM_REGISTRY_CONFIG"
+          if ! docker pull "$IMAGE@$IMAGE_DIGEST"; then
             printf '%s\n' 'Set the GHCR container package visibility to public, then rerun this job. The GitHub release remains a draft.'
             exit 1
           fi
-          if ! helm --registry-config "$RUNNER_TEMP/anonymous-helm.json" pull \
+          if ! helm pull \
             "$CHART_REGISTRY/git-rs" --version "$VERSION" --destination "$RUNNER_TEMP/anonymous-chart"; then
             printf '%s\n' 'Set the GHCR charts/git-rs package visibility to public, then rerun this job. The GitHub release remains a draft.'
             exit 1

@@ -147,6 +147,7 @@ def repository_ha_contracts(helm):
                 for c in pod["initContainers"] + pod["containers"]:
                     assert c["image"] == "ghcr.io/borislitv/git-rs@" + digest
         spec = resource(packaged, "Deployment", "git-rs")["spec"]
+        assert "annotations" not in spec["template"]["metadata"]
         assert spec["strategy"]["rollingUpdate"] == no_route["rollingUpdate"]
         assert spec["template"]["metadata"]["labels"]["sidecar.istio.io/inject"] == "true"
         args = spec["template"]["spec"]["containers"][0]["args"]
