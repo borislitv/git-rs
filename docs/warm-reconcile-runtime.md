@@ -207,4 +207,51 @@ extending time or signing incomplete work.
   empty denial (`500` under the current fixed-principal handler). Rebinding the slot while
   Bob is ungranted publishes nothing. After granting Bob, the worker publishes a distinct
   principal-scoped key; Bob gets a native-exact hit and Alice remains denied. All read holds
-  drain and warm passes never change source publication state.
+   drain and warm passes never change source publication state.
+
+## Continuous repository discovery
+
+`git-rs warm-repository` is a long-lived process for one repository and Git principal. Configure
+the dedicated database login once with `git-rs init-source ROLE SLUG PRINCIPAL` as the source
+application owner. The command initializes an empty database, grants the scoped function API
+and records the binding; it grants no Git ACL. On the separate cache database run `git-rs
+init-cache` with the cache namespace, owner and quotas. Repeating either command on the current
+schema is supported. Existing earlier schemas require an explicit migration. The
+[`repository-ha` Helm profile](../charts/git-rs/examples/repository-ha.yaml) automates first
+installation and checks both databases before starting `serve`.
+
+Each sweep lists all `refs/heads/*` visible to the bound principal. Each reachable commit
+contributes at most once to each exact byte path it changes relative to its first parent (a root
+is compared to the empty tree); the walk follows **all** parents. Renames do not join names. A
+file with **more than** `GIT_RS_WARM_MIN_COMMITS` changes (default 1000) is selected on each
+distinct branch tip where it still exists. There is no configured path list or top-N. The worker
+can extend its RAM census by just the new commits when it proves all previous tips are still
+reachable. It recounts after restart, authority/epoch change or an unproven continuation.
+Exceeding a census bound fails the sweep instead of silently selecting a subset. In the log,
+`commits` is the index size, `census_new` the number merged into it this sweep, `selected` the
+number of (tip,path) attempts. File failures are counted and retried on a later sweep.
+
+A signed exact body, or a signed body from a physically proven unchanged immediate parent, is
+already usable. Otherwise the worker computes a local result under fresh source holds and
+publishes the body and, when available, an attribution map. A foreground GET after a push can
+use a prior map and compute only the changed suffix; it never re-signs imported attribution.
+Producing a new signed base on a **changed** file may therefore still traverse its history.
+The census and the durable attribution map are different things. Expired artifacts are misses;
+the all-PG worker runs a bounded, leased cache reclamation batch each sweep. Keep namespace
+row/byte headroom (retired identities remain), and size TTL for the full sweep. These budgets
+are not guarantees that every file will fit or that the first GET meets a latency target.
+
+To run the repository-wide contract, use the **fresh owned loopback fixtures** described above.
+For two PostgreSQL servers, create the cache owner and marked cache database on the second
+server and set `cache_pg_port` in the JSON (defaults to `pg_port`). Only the source server needs
+the read-only worker login. Cache S3 is unused. This contract prepares independent Git answers
+before the push, suspends the worker, reads the new SHA, its repeat and the old SHA to EOF,
+then resumes the same worker and verifies its incremental census and newly signed base.
+Instead of the slot harness run:
+
+```sh
+python3 -B tests/warm_repository_runtime.py --owned-loopback synthetic-only \
+  --config "$HOME/warm-fixture.json" --workdir "$HOME/warm-run" \
+  --git /absolute/native-git-2.56.0/bin/git --binary /absolute/git-rs \
+  --observer /absolute/examples/blame-http-fixture
+```

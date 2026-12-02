@@ -110,7 +110,12 @@ enum Slice {
     More(Option<gix::ObjectId>), // None means terminal summary; finalize in a new quantum
 }
 
-pub(super) fn run(env: &Environment, slot: u8, limits: Limits, end: Instant) -> Result<()> {
+pub(super) fn run(
+    env: &Environment,
+    slot: crate::metadata::warm::Target<'_>,
+    limits: Limits,
+    end: Instant,
+) -> Result<()> {
     let budget = CapacityBudget::new(limits.bytes);
     let read = env.resources.read_limits(&env.options);
     let mut receipt = LocalSegmentRun::default();
@@ -145,6 +150,42 @@ pub(super) fn run(env: &Environment, slot: u8, limits: Limits, end: Instant) -> 
                 return Ok(Slice::Skip);
             }
             let tip = gix::ObjectId::from(scope.query.commit.0);
+            // If the same foreground lookup can reuse a signed unchanged-parent
+            // body, this tip is already warm. Never re-sign or alias that body.
+            if index == 0 && matches!(slot, crate::metadata::warm::Target::Head(..)) {
+                let provider =
+                    crate::repository::blame_source::LazySnapshot::new_with_resource_profile(
+                        held.source.clone(),
+                        env.store.clone(),
+                        env.files.clone(),
+                        budget.clone(),
+                        read,
+                        env.resources,
+                        &control,
+                    )?;
+                let lookup_session = SnapshotSession::open(
+                    provider,
+                    &held.source.identity(),
+                    control.clone(),
+                    budget.clone(),
+                    read,
+                )?;
+                if lookup::parent_body(
+                    env,
+                    &held.source,
+                    &lookup_session,
+                    &held.principal,
+                    BlameRequest {
+                        commit: &tip,
+                        path: &held.path,
+                    },
+                    &control,
+                )?
+                .is_some()
+                {
+                    return Ok(Slice::Skip);
+                }
+            }
             let current = cursor.as_ref().unwrap_or(&tip);
             let request = BlameRequest {
                 commit: current,
@@ -372,7 +413,7 @@ fn is_ready(
 
 fn ordinary(
     env: &Environment,
-    slot: u8,
+    slot: crate::metadata::warm::Target<'_>,
     limits: Limits,
     end: Instant,
     target: Target,
@@ -399,7 +440,7 @@ fn ordinary(
 
 fn finalize(
     env: &Environment,
-    slot: u8,
+    slot: crate::metadata::warm::Target<'_>,
     limits: Limits,
     end: Instant,
     target: Target,

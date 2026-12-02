@@ -548,6 +548,17 @@ fn run() -> Result<()> {
         Some("ssh") => bridge(&args),
         Some("authorized-keys") => authorized_keys(&args),
         Some("migrate") => metadata::migrate(),
+        Some("init-source") if args.len() == 5 => git_rs::process::Operation::new(60)
+            .enter(|| metadata::initialize_repository_warmer(&args[2], &args[3], &args[4])),
+        Some("init-cache") if args.len() == 2 => git_rs::process::Operation::new(30)
+            .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.initialize()),
+        Some("schema-ready") if args.len() == 2 => {
+            git_rs::process::Operation::new(10).enter(|| {
+                metadata::source_initialized()?;
+                git_rs::derived_cache::DerivedCache::from_env()?.initialized()
+            })
+        }
+        Some("warm-repository") if args.len() == 2 => git_rs::blame::reconcile::run_repository(),
         Some("warm-reconcile") if args.len() == 2 || (args.len() == 3 && args[2] == "--once") => {
             git_rs::blame::reconcile::run(args.len() == 3)
         }

@@ -35,12 +35,12 @@ pub(crate) struct WarmSource {
 
 impl Source {
     pub(crate) fn acquire_warm(
-        slot: u8,
+        target: metadata::warm::Target<'_>,
         operation: Arc<process::Operation>,
         budget: &CapacityBudget,
     ) -> Result<Option<WarmSource>> {
         let capacity = budget.reservation(SOURCE_METADATA_BYTES)?;
-        let Some(target) = metadata::warm::acquire(slot)? else {
+        let Some(target) = metadata::warm::acquire(target)? else {
             return Ok(None);
         };
         // The read-only IAM policy is the outer boundary. Also reject a catalog

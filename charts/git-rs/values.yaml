@@ -1,10 +1,12 @@
 nameOverride: ""
 fullnameOverride: ""
 replicaCount: 2
+rollingUpdate: {} # Empty uses the Deployment defaults.
+listenHost: "0.0.0.0" # Use "[::]" for IPv6 HTTP and health listeners.
 image:
   repository: ghcr.io/borislitv/git-rs
   tag: "" # Defaults to Chart.appVersion.
-  digest: ""
+  digest: "" # The packaged release already carries its verified runtime digest.
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
@@ -16,6 +18,7 @@ serviceAccount:
   create: true
   name: ""
 podAnnotations: {}
+podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
@@ -118,6 +121,21 @@ postgresql:
   passwordKey: password
   serverCASecret: ""
   serverCAKey: ca.crt
+
+# Optional named CNPG instances. Each uses the same Cluster template as cnpg.
+pgClusters: {}
+repositoryWarmer:
+  enabled: false
+  repository: ""
+  principal: ""
+  sourceRole: git_rs_warm
+  pgSecret: ""
+  s3Secret: ""
+  minCommits: 1000 # Strictly more than this many distinct reachable commits.
+  intervalSeconds: 60
+  resources:
+    requests: {cpu: "4", memory: 4Gi}
+    limits: {cpu: "16", memory: 16Gi}
 
 cnpg:
   enabled: true

@@ -166,10 +166,12 @@ class Fixture:
                          GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", GIT_PROTOCOL_FROM_USER="0",
                          GIT_ALLOW_PROTOCOL="http", GIT_RS_DEV_HTTP="1", GIT_RS_OPERATION_SECONDS="30")
         pgport, s3port = (cfg[k] for k in ("pg_port", "s3_port"))
-        require(all(type(p) is int and 1024 <= p <= 65535 for p in (pgport, s3port)), "invalid loopback port")
+        cacheport = cfg.get("cache_pg_port", pgport)
+        require(all(type(p) is int and 1024 <= p <= 65535 for p in (pgport, cacheport, s3port)), "invalid loopback port")
         pg = dict(PGHOST="127.0.0.1", PGPORT=str(pgport), PGSSLMODE="disable", PGCONNECT_TIMEOUT="3")
         self.source = dict(self.base, **pg, PGDATABASE=src["database"], PGUSER=src["user"], PGPASSWORD=src["password"])
-        self.cache = dict(self.base, **pg, PGDATABASE=cache["database"], PGUSER=cache["user"], PGPASSWORD=cache["password"])
+        self.cache = dict(self.base, **(pg | {"PGPORT": str(cacheport)}),
+                          PGDATABASE=cache["database"], PGUSER=cache["user"], PGPASSWORD=cache["password"])
         self.reader = dict(self.source, PGUSER=warm["user"], PGPASSWORD=warm["password"])
         self.login = warm["user"]
         self.owner_tag = f"git-rs-warm-runtime:{self.repo}"

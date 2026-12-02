@@ -10,6 +10,7 @@ Chart/app version and the Cargo package version must match.
 | --- | --- | --- |
 | Application bucket and HTTPS route | `values-example.yaml` | CNPG and bucket provisioner/CRDs, existing retained bucket class and HTTPS object endpoint, SSH/HTTP/CA Secrets, existing Gateway API Gateway |
 | Existing services | `values-external.example.yaml` | TLS PostgreSQL primary, HTTPS S3 bucket, PostgreSQL/S3/SSH Secrets |
+| Repository-wide blame warming | [`examples/repository-ha.yaml`](examples/repository-ha.yaml) | Two CNPG clusters, Barman Cloud, Ceph RGW/OBC, Gateway and production Secrets; install as described below |
 
 Standard application resources require Kubernetes 1.30+; operators have their own Kubernetes
 compatibility requirements. Contract checks use the public schemas from CNPG v1.30.1, Rook
@@ -46,6 +47,54 @@ the credential source. Without a claim, supply `s3.bucket` and `s3.credentialsSe
 
 CNPG Cluster and bucket claims are kept on uninstall. Keep the platform retention policy and
 GitOps protections in place; annotations do not replace storage retention or backups.
+
+### Two PostgreSQL clusters and a continuous warmer
+
+`pgClusters` is a map of names to database, owner and CNPG spec. Each entry uses the same
+`templates/cnpg.yaml`; disable the implicit `cnpg` cluster when using the map. The example runs
+three instances of `git-source` and three of `git-cache` (required host anti-affinity, synchronous
+`ANY 1` in each). The single application `ClusterIP` selects only the three `serving` pods.
+`git-rs-warmer` is a separate, one-replica `Recreate` Deployment. Each backend and the warmer
+request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance requests
+2 CPU/4 GiB and has limits of 8 CPU/16 GiB.
+
+1. Copy the example values; set real endpoint, CA, Gateway, classes, bucket names, repository
+   slug and Git principal. Provide distinct, stable installation UUIDs for `haCache.namespace`
+   and `haCache.owner`. Provision the namespace, operators and HTTPS/mTLS path. The pack bucket
+   is separate from Barman's source-PG backup bucket. Restore source PostgreSQL **and** live pack
+   objects together; cache PostgreSQL can be rebuilt.
+2. Provision `git-http` (`credentials`), `git-rgw-ca` (`ca.crt`), `git-source-s3`,
+   `git-pg-backup-s3`, and `git-warm-s3` (the two `AWS_*` keys used by OBC). The warm key gets
+   only `GetObject` on `repos/<repository-UUID>/operations/*` in the source bucket. CNPG creates
+   both app and CA Secrets. Supply `git-warm-pg` as `kubernetes.io/basic-auth` with `username:
+   git_rs_warm` and a `password`; the **source** Cluster creates the matching `LOGIN NOINHERIT`
+   role. Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
+   and the warmer. Restart consumers when rotating the key.
+3. Use the `0.1.0-rc.3` or later OCI release. The package pins the matching server
+   digest for `serve`, bootstrap and the warmer. For a source checkout, set
+   `image.repository` and `image.digest` explicitly. With a released chart:
+
+   ```bash
+   chart=oci://ghcr.io/borislitv/charts/git-rs
+   values=/path/to/site-values.yaml
+   helm upgrade --install git-prod "$chart" --version 0.1.0-rc.3 -n git-prod -f "$values" \
+     --wait --wait-for-jobs --timeout 25m
+   ```
+
+   One normal Job initializes empty source and cache schemas, registers the cache namespace and
+   binds the dedicated worker login. `serve` starts after `schema-ready` succeeds. There is no
+   post-install hook waiting on a pod that itself needs migrations. On an existing older database
+   run the appropriate explicit migrations with compatible writers quiesced before upgrading.
+4. Create the actual repository and grant the configured Git principal at least read access
+   through normal administration. If its UUID was assigned at creation, bind the warm RGW key to
+   that prefix now. Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
+   1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
+   [Discovery, reuse, expiry and runtime test](../../docs/warm-reconcile-runtime.md#continuous-repository-discovery).
+
+All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this profile
+(8 MiB per payload, not per response). The example sets a 24-hour TTL, 20 GiB and 500,000 rows;
+measure whether every hot path fits those quotas and the sweep interval for your repository.
+`maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
 
 ### Durability is not failover proof
 
@@ -286,7 +335,11 @@ GIT_SSH_COMMAND='ssh -p 2222 -o StrictHostKeyChecking=yes' \
   git clone git-rs@127.0.0.1:team/project.git
 ```
 
-Set `image.digest` to deploy an exact published image. `image.tag` otherwise defaults to appVersion.
+The released chart uses its embedded runtime digest. An explicit `image.digest` takes
+precedence. Setting only `image.tag` selects that tag for a non-HA installation;
+an unpackaged source checkout defaults to `appVersion`. Use `listenHost: "[::]"`
+to bind HTTP and kubelet probes on IPv6. `rollingUpdate` and `podLabels` configure
+the serving Deployment without changing which pods the Service selects.
 Changing host keys requires a controlled pod rollout because the init container makes a private
 copy. Identity-map Secrets are read by the authorization helper on authentication; Secret projection
 updates follow Kubernetes propagation delays. Rotate database/S3 credentials with a controlled

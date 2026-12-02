@@ -84,6 +84,10 @@ impl DerivedCache {
 
     pub fn migrate(&self) -> Result<()> {
         self.inner.pg.migrate()?;
+        self.register_namespace()
+    }
+
+    fn register_namespace(&self) -> Result<()> {
         let c = &self.inner.config;
         self.inner.pg.query(
             "SELECT 1 FROM git_rs_cache.register_namespace($1::text::uuid,$2::text::uuid,$3,$4)",
@@ -96,6 +100,59 @@ impl DerivedCache {
             1,
             64,
         )?;
+        Ok(())
+    }
+
+    pub fn initialize(&self) -> Result<()> {
+        let rows =
+            self.inner
+                .pg
+                .query("SELECT to_regnamespace('git_rs_cache') IS NULL", &[], 1, 16)?;
+        if rows[0].try_get::<_, bool>(0)? {
+            return self.migrate();
+        }
+        self.check_version()?;
+        self.register_namespace()
+    }
+
+    fn check_version(&self) -> Result<()> {
+        let rows = self.inner.pg.query(
+            "SELECT version FROM git_rs_cache.schema_version WHERE singleton",
+            &[],
+            1,
+            16,
+        )?;
+        if rows
+            .first()
+            .map(|row| row.try_get::<_, i32>(0))
+            .transpose()?
+            != Some(4)
+        {
+            return Err(invalid(
+                "cache schema needs explicit initialization or upgrade",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn initialized(&self) -> Result<()> {
+        self.check_version()?;
+        let c = &self.inner.config;
+        let rows = self.inner.pg.query(
+            "SELECT 1 FROM git_rs_cache.namespaces WHERE id=$1::text::uuid AND owner=$2::text::uuid
+             AND owner_role=current_user AND state='active' AND max_rows=$3 AND max_bytes=$4",
+            &[
+                &c.namespace,
+                &c.owner,
+                &c.namespace_rows,
+                &c.namespace_bytes,
+            ],
+            1,
+            16,
+        )?;
+        if rows.is_empty() {
+            return Err(invalid("cache namespace not initialized"));
+        }
         Ok(())
     }
 

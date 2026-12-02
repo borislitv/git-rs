@@ -30,6 +30,15 @@ jobs:
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.3.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.verified_images }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified-images
+      - name: Load the exact images verified for this tag
+        run: |
+          python3 -B tests/blame_images.py load --directory "$RUNNER_TEMP/verified-images" \
+            --commit "$GITHUB_SHA" --env-file "$GITHUB_ENV"
       - name: Validate version and unpublished release
         run: |
           version=${GITHUB_REF_NAME#v}
@@ -51,19 +60,22 @@ jobs:
           printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Publish versioned runtime image
         run: |
-          docker build --target release --platform linux/amd64 \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --tag "$IMAGE:$VERSION" .
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$GIT_RS_TEST_RUNTIME_IMAGE")" = "$GITHUB_SHA"
+          test "$(docker inspect -f '{{index .Config.Labels "io.git-rs.role"}}' "$GIT_RS_TEST_RUNTIME_IMAGE")" = runtime
+          docker tag "$GIT_RS_TEST_RUNTIME_IMAGE" "$IMAGE:$VERSION"
           test "$(docker run --rm "$IMAGE:$VERSION" --version)" = "git-rs $VERSION"
+          docker run --rm --entrypoint /bin/sh "$IMAGE:$VERSION" -ec '! command -v git'
           docker push "$IMAGE:$VERSION"
-          digest=$(docker inspect "$IMAGE:$VERSION" --format '{{index .RepoDigests 0}}')
-          printf 'IMAGE_DIGEST=%s\n' "${digest##*@}" >> "$GITHUB_ENV"
+          ref=$(docker inspect "$IMAGE:$VERSION" --format '{{json .RepoDigests}}' |
+            jq -er --arg repo "$IMAGE@" 'map(select(startswith($repo))) | unique | select(length == 1) | first')
+          printf 'IMAGE_DIGEST=%s\n' "${ref##*@}" >> "$GITHUB_ENV"
       - name: Package and publish OCI chart
         run: |
           mkdir -p dist
-          helm package charts/git-rs --destination dist
+          bash scripts/package-release-chart.sh "$IMAGE_DIGEST" dist
+          helm template git-test "dist/git-rs-$VERSION.tgz" -f charts/git-rs/examples/repository-ha.yaml \
+            --kube-version 1.36.0 > "$RUNNER_TEMP/release-ha.yaml"
+          grep -Fq "$IMAGE@$IMAGE_DIGEST" "$RUNNER_TEMP/release-ha.yaml"
           if ! output=$(helm push "dist/git-rs-$VERSION.tgz" "$CHART_REGISTRY" 2>&1); then
             printf '%s\n' "$output"; exit 1
           fi
@@ -73,13 +85,11 @@ jobs:
       - name: Draft release with checksums and provenance
         run: |
           docker run --rm --entrypoint /bin/cat "$IMAGE:$VERSION" \
-            /usr/share/git-rs/git-source.txt > dist/runtime-git.txt
+            /usr/share/git-rs/sources/gitoxide-source.json > dist/runtime-gitoxide.json
           docker run --rm --entrypoint /bin/cat "$IMAGE:$VERSION" \
             /usr/share/git-rs/packages.tsv > dist/runtime-packages.tsv
-          runtime_git=$(docker run --rm --entrypoint /usr/bin/git "$IMAGE:$VERSION" --version)
           python3 scripts/release_metadata.py --directory dist --image-digest "$IMAGE_DIGEST" \
-            --chart-digest "$CHART_DIGEST" --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
-            --runtime-git "${runtime_git#git version }"
+            --chart-digest "$CHART_DIGEST" --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             flags=()
             if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
@@ -87,7 +97,7 @@ jobs:
               --title "git-rs $VERSION" --notes-file dist/NOTES.md
           fi
           gh release upload "$GITHUB_REF_NAME" "dist/git-rs-$VERSION.tgz" \
-            dist/release.json dist/SHA256SUMS dist/runtime-git.txt dist/runtime-packages.tsv --clobber
+            dist/release.json dist/SHA256SUMS dist/runtime-gitoxide.json dist/runtime-packages.tsv --clobber
       - name: Verify anonymous access and publish release
         run: |
           mkdir -p "$RUNNER_TEMP/anonymous-docker" "$RUNNER_TEMP/anonymous-chart"

@@ -56,8 +56,9 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
 
 ## Releases and Helm
 
-This branch prepares **0.1.0-rc.3**. Evaluate its HTTPRoute, authenticated HTTP and OBC-only
-configuration with an image built from this checkout and the local `charts/git-rs` chart.
+This branch prepares **0.1.0-rc.3**. Its [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
+bootstraps independent source and cache databases and runs a single repository-wide warmer.
+The release workflow pins the verified server image digest in the packaged chart.
 The latest published prerelease is **0.1.0-rc.2**:
 
 | Artifact | Location |

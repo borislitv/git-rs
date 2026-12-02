@@ -1,0 +1,260 @@
+//! Continuous branch-head reconciliation. Counts select work, never authorize
+//! a cache read or publication. Every file reacquires its live SQL scope.
+use super::{derive::Environment, initial, setting};
+use crate::{
+    Result,
+    derived_cache::CacheMaintenance,
+    invalid,
+    metadata::warm::{self, Head, Target},
+    object_source::Source,
+    process::Operation,
+    protocol::Oid,
+    repository::blame_source::LazySnapshot,
+};
+use git_rs_core::{CapacityBudget, Control, SnapshotSession};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[path = "blame_path_census.rs"]
+mod census;
+
+const COMMITS_PER_HOLD: usize = 256;
+const MAX_COMMITS: usize = 2_000_000;
+const MAX_EDGES: usize = 8_000_000;
+type Id = gix::ObjectId;
+
+#[derive(Default)]
+struct Counts {
+    changed: BTreeMap<Vec<u8>, u32>,
+    bytes: usize,
+}
+impl Counts {
+    fn add(&mut self, path: Vec<u8>, n: u32) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        match self.changed.entry(path) {
+            Entry::Occupied(mut entry) => *entry.get_mut() = entry.get().saturating_add(n),
+            Entry::Vacant(entry) => {
+                self.bytes += entry.key().len() + 96;
+                if self.bytes > census::PATH_BYTES {
+                    return Err(invalid("warm census path capacity exceeded"));
+                }
+                entry.insert(n);
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Index {
+    heads: Vec<Head>,
+    seen: BTreeSet<Id>,
+    counts: Counts,
+}
+
+fn with_snapshot<T>(
+    env: &Environment,
+    head: &Head,
+    seconds: u64,
+    f: impl FnOnce(&SnapshotSession<LazySnapshot>, &Control) -> Result<T>,
+) -> Result<T> {
+    let operation = Operation::new(seconds);
+    let control = Control::new(operation.deadline());
+    let budget = CapacityBudget::new(env.resources.job_bytes());
+    operation.enter(|| {
+        let held = Source::acquire_warm(Target::Head(head, &[]), operation.clone(), &budget)?
+            .ok_or_else(|| invalid("warm census head busy or changed"))?;
+        let limits = env.resources.read_limits(&env.options);
+        let provider = LazySnapshot::new_with_resource_profile(
+            held.source.clone(),
+            env.store.clone(),
+            env.files.clone(),
+            budget.clone(),
+            limits,
+            env.resources,
+            &control,
+        )?;
+        let s = SnapshotSession::open(
+            provider,
+            &held.source.identity(),
+            control.clone(),
+            budget,
+            limits,
+        )?;
+        let result = f(&s, &control)?;
+        held.source.check()?;
+        Ok(result)
+    })
+}
+
+// Stop at already-counted commits. Retaining old counts is sound only when
+// *every* old branch tip was encountered: their ancestry is then still reachable.
+fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Result<Option<Index>> {
+    let mut need: BTreeSet<Id> = base.heads.iter().map(|h| Id::from(h.tip.0)).collect();
+    let mut delta = Index::default();
+    let mut edges = 0;
+    let mut diff = census::state();
+    for head in heads {
+        let mut pending = vec![Id::from(head.tip.0)];
+        while !pending.is_empty() {
+            with_snapshot(env, head, seconds, |s, control| {
+                for _ in 0..COMMITS_PER_HOLD {
+                    let Some(id) = pending.pop() else { break };
+                    control.check()?;
+                    if base.seen.contains(&id) {
+                        need.remove(&id);
+                        continue;
+                    }
+                    if !delta.seen.insert(id) {
+                        continue;
+                    }
+                    if delta.seen.len() + base.seen.len() > MAX_COMMITS {
+                        return Err(invalid("warm census commit capacity exceeded"));
+                    }
+                    let (tree, parents) = census::commit(s, id)?;
+                    edges += parents.len();
+                    if edges > MAX_EDGES {
+                        return Err(invalid("warm census graph edge capacity exceeded"));
+                    }
+                    let old_tree = parents
+                        .first()
+                        .map(|p| census::commit(s, *p).map(|(t, _)| t))
+                        .transpose()?;
+                    for path in census::changed(s, old_tree, tree, &mut diff, control)? {
+                        delta.counts.add(path, 1)?;
+                    }
+                    pending.extend(parents);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(need.is_empty().then_some(delta))
+}
+
+fn pass(
+    env: &Environment,
+    index: &mut Index,
+    threshold: u32,
+    limits: initial::Limits,
+    seconds: u64,
+) -> Result<()> {
+    let list = || Operation::new(5).enter(warm::heads);
+    let heads = list()?;
+    let mut scanned = 0;
+    if heads != index.heads {
+        if !heads
+            .first()
+            .zip(index.heads.first())
+            .is_some_and(|(a, b)| {
+                (&a.repo, &a.principal, a.epoch) == (&b.repo, &b.principal, b.epoch)
+            })
+        {
+            *index = Index::default();
+        }
+        let mut delta = if let Some(new) = advance(env, &heads, index, seconds)? {
+            new
+        } else {
+            // Ref deletion, reset or a non-provable fast-forward: lose the cache
+            // of counts, never retain contributions from unreachable history.
+            *index = Index::default();
+            advance(env, &heads, index, seconds)?.expect("empty index has no previous tips")
+        };
+        if list()? != heads {
+            return Err(invalid("repository heads changed during census"));
+        }
+        // Fail before mutating the old index if the combined counts would not fit.
+        let extra: usize = delta
+            .counts
+            .changed
+            .keys()
+            .filter(|k| !index.counts.changed.contains_key(*k))
+            .map(|k| k.len() + 96)
+            .sum();
+        if index.counts.bytes + extra > census::PATH_BYTES {
+            return Err(invalid("warm census path capacity exceeded"));
+        }
+        for (path, n) in delta.counts.changed {
+            index.counts.add(path, n)?;
+        }
+        scanned = delta.seen.len();
+        index.seen.append(&mut delta.seen);
+        index.heads = heads.clone();
+    }
+    let mut attempted = 0usize;
+    let mut failures = 0usize;
+    let mut tips = BTreeSet::<Oid>::new();
+    let mut diff = census::state();
+    for head in &heads {
+        if !tips.insert(head.tip) {
+            continue;
+        }
+        let selected = with_snapshot(env, head, seconds, |s, control| {
+            let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
+            let mut paths = census::changed(s, None, tree, &mut diff, control)?;
+            paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
+            Ok(paths)
+        })?;
+        for path in selected {
+            attempted += 1;
+            if initial::run(
+                env,
+                Target::Head(head, &path),
+                limits,
+                Instant::now() + limits.total,
+            )
+            .is_err()
+            {
+                failures += 1; // One unsuitable file must not starve the rest.
+            }
+        }
+    }
+    eprintln!(
+        "repository_warm commits={} heads={} selected={} failures={} census_new={scanned}",
+        index.seen.len(),
+        heads.len(),
+        attempted,
+        failures
+    );
+    if failures != 0 {
+        return Err(invalid("repository warm targets will be retried"));
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    env: &Environment,
+    limits: initial::Limits,
+    seconds: u64,
+    interval: u64,
+) -> Result<()> {
+    let threshold = setting("GIT_RS_WARM_MIN_COMMITS", 1000, MAX_COMMITS as u64)? as u32;
+    let mut index = Index::default();
+    // This deployment owns an inline PostgreSQL namespace. Reuse the normal
+    // leased, grace-period-aware GC. Never use the source S3 key for cleanup.
+    let maintenance = env
+        .derived
+        .as_ref()
+        .filter(|_| std::env::var_os("GIT_RS_CACHE_S3_ENDPOINT").is_none())
+        .map(CacheMaintenance::new);
+    loop {
+        if let Some(maintenance) = &maintenance
+            && let Err(error) = Operation::new(10).enter(|| -> Result<()> {
+                if let Some(lease) = maintenance.claim()? {
+                    maintenance.expire_batch(&lease)?;
+                    maintenance.retire_payloads(&lease)?;
+                    maintenance.delete_retired(&lease)?;
+                }
+                Ok(())
+            })
+        {
+            eprintln!("repository warm cache reclamation incomplete: {error}");
+        }
+        if let Err(error) = pass(env, &mut index, threshold, limits, seconds) {
+            eprintln!("repository warm pass incomplete: {error}");
+        }
+        thread::sleep(Duration::from_secs(interval));
+    }
+}

@@ -1,0 +1,51 @@
+{{- if .Values.repositoryWarmer.enabled }}
+{{- $w := .Values.repositoryWarmer }}
+{{- $_ := required "repositoryWarmer requires image.digest or the packaged release chart" (include "git-rs.imageDigest" .) }}
+{{- if or (not .Values.haCache) (not .Values.haCache.serving) .Values.migration.enabled }}
+{{- fail "repositoryWarmer needs haCache.serving and migration.enabled=false: bootstrap initializes both empty databases" }}
+{{- end }}
+{{- if or (eq .Values.postgresql.host (printf "%s-rw" .Values.haCache.name)) (eq $w.sourceRole .Values.postgresql.username) (eq $w.pgSecret (include "git-rs.pgPasswordSecret" .)) (eq $w.s3Secret (default (include "git-rs.bucketClaim" .) .Values.s3.credentialsSecret)) }}
+{{- fail "repositoryWarmer requires separate source/cache clusters and dedicated read-only source credentials" }}
+{{- end }}
+{{- $pod := include "git-rs.bootstrapPod" . }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "git-rs.fullname" . | trunc 42 | trimSuffix "-" }}-init-{{ sha256sum $pod | trunc 12 }}
+spec:
+  backoffLimit: 12
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec: {{- $pod | nindent 6 }}
+{{- end }}
+
+{{- define "git-rs.bootstrapPod" -}}
+{{- $w := .Values.repositoryWarmer }}
+restartPolicy: OnFailure
+automountServiceAccountToken: false
+securityContext: {seccompProfile: {type: RuntimeDefault}}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets: {{ . | toJson }}
+{{- end }}
+initContainers:
+  - name: source
+    image: {{ include "git-rs.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    args: [init-source, {{ $w.sourceRole | quote }}, {{ required "set repositoryWarmer.repository" $w.repository | quote }}, {{ required "set repositoryWarmer.principal" $w.principal | quote }}]
+    securityContext: {{- include "ha.restricted" . | nindent 6 }}
+    env: {{- include "git-rs.pgEnv" . | nindent 6 }}
+    volumeMounts: [{name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}]
+containers:
+  - name: cache
+    image: {{ include "git-rs.image" . | quote }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    args: [init-cache]
+    securityContext: {{- include "ha.restricted" . | nindent 6 }}
+    env: {{- include "ha.cacheEnv" . | nindent 6 }}
+    volumeMounts: [{name: cache-ca, mountPath: /etc/git-rs/cache-ca, readOnly: true}]
+volumes:
+  {{- include "ha.sourceCA" . | nindent 2 }}
+  {{- include "ha.cacheCA" . | nindent 2 }}
+{{- end -}}

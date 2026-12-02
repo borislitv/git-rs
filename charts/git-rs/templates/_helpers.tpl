@@ -14,9 +14,17 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
-{{- define "git-rs.image" -}}
+{{- define "git-rs.imageDigest" -}}
 {{- if .Values.image.digest -}}
-{{ printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{ .Values.image.digest }}
+{{- else if not .Values.image.tag -}}
+{{ .Files.Get "release-image.digest" | trim }}
+{{- end -}}
+{{- end -}}
+
+{{- define "git-rs.image" -}}
+{{- with include "git-rs.imageDigest" . -}}
+{{ printf "%s@%s" $.Values.image.repository . }}
 {{- else -}}
 {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- end -}}

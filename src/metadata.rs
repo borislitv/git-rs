@@ -171,6 +171,51 @@ pub fn migrate() -> Result<()> {
     Ok(())
 }
 
+/// First installation. An existing older schema needs an explicit upgrade;
+/// normal startup and repository scans never perform DDL.
+pub fn initialize_repository_warmer(role: &str, slug: &str, principal: &str) -> Result<()> {
+    if role.is_empty()
+        || role.len() > 63
+        || !role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(invalid("invalid repository warm role"));
+    }
+    auth::repository(slug)?;
+    auth::principal(principal)?;
+    if sql("SELECT to_regnamespace('git_rs') IS NULL;")?.trim() == "t" {
+        migrate()?;
+    }
+    source_initialized()?;
+    // Only this explicitly configured non-owner login is allowed to discover.
+    // The Git principal's separate repository permission remains mandatory.
+    let worker = text(role);
+    sql(&format!("BEGIN;
+        DO $guard$ BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles r WHERE rolname={worker} AND rolcanlogin AND NOT rolsuper
+            AND NOT rolinherit AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication
+            AND NOT rolbypassrls AND rolname<>current_user
+            AND NOT EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid))
+          THEN RAISE EXCEPTION 'expected dedicated non-inheriting warm login'; END IF;
+          EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I',current_database(),{worker});
+        END $guard$;
+        INSERT INTO git_rs.warm_repositories(worker,slug,principal) VALUES({worker},{},{})
+        ON CONFLICT(worker) DO UPDATE SET slug=EXCLUDED.slug,principal=EXCLUDED.principal;
+        GRANT USAGE ON SCHEMA git_rs TO \"{role}\";
+        GRANT EXECUTE ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer),
+          git_rs.warm_identity(uuid),git_rs.warm_snapshot(uuid),git_rs.warm_release(uuid),
+          git_rs.warm_check(uuid,uuid,bigint,bigint,bytea) TO \"{role}\"; COMMIT;", text(slug), text(principal)))?;
+    Ok(())
+}
+
+pub fn source_initialized() -> Result<()> {
+    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "2" {
+        return Err(invalid("source schema is not initialized for repository warming"));
+    }
+    Ok(())
+}
+
 pub fn create(slug: &str, owner: &str) -> Result<()> {
     auth::repository(slug)?;
     auth::principal(owner)?;
