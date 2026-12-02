@@ -78,6 +78,7 @@
     "affinity": {"type": "object"},
     "resources": {"type": "object"},
     "cacheBytes": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+    "receiveProfile": {"enum": ["baseline-v1", "large-bootstrap-v1"]},
     "operationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
     "cpu": {"type": "object", "additionalProperties": false, "properties": {
       "concurrency": {"type": "integer", "minimum": 1, "maximum": 4},

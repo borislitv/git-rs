@@ -153,6 +153,11 @@ def repository_ha_contracts(helm):
         args = spec["template"]["spec"]["containers"][0]["args"]
         assert args[args.index("--http") + 1] == "[::]:8080"
         assert args[args.index("--health") + 1] == "[::]:8081"
+        initial = render(helm, no_route | {"receiveProfile": "large-bootstrap-v1"}, file=values, chart=package)
+        backend, = resource(initial, "Deployment", "git-rs")["spec"]["template"]["spec"]["containers"]
+        setting = {"name": "GIT_RS_RECEIVE_RESOURCE_PROFILE", "value": "large-bootstrap-v1"}
+        backend["env"].remove(setting)
+        assert initial == packaged, "the import profile must change only the serving backend"
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
@@ -280,6 +285,7 @@ def main():
     backend = next(c for c in pod["containers"] if c["name"] == "backend")
     env = {item["name"]: item for item in backend["env"]}
     assert env["GIT_RS_CACHE_BYTES"]["value"] == "67108864", env["GIT_RS_CACHE_BYTES"]
+    assert "GIT_RS_RECEIVE_RESOURCE_PROFILE" not in env
     assert "GIT_RS_PACK_THREADS" not in env
     assert env["GIT_RS_BLAME_CONCURRENCY"]["value"] == "1"
     assert env["GIT_RS_BLAME_WAITERS"]["value"] == "0"
@@ -410,8 +416,14 @@ def main():
     maintenance_contracts(args.helm)
     repository_ha = repository_ha_contracts(args.helm)
 
+    bootstrap = {"receiveProfile": "large-bootstrap-v1", "http": {"enabled": True, "credentialsSecret": "creds"}}
     invalid = [
         ({"cacheByte": 1}, "cacheByte"),
+        ({"receiveProfile": "unknown"}, "receiveProfile"),
+        ({"receiveProfile": "large-bootstrap-v1"}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cacheBytes": 67108865}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cpu": {"waiters": 1}}, "large-bootstrap-v1 requires"),
         ({"replicaCount": 0}, "replicaCount"),
         ({"operationSeconds": 0}, "operationSeconds"),
         ({"operationSeconds": 3601}, "operationSeconds"),

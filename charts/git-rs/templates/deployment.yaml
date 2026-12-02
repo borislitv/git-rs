@@ -131,6 +131,10 @@ spec:
             {{- end }}
             - name: GIT_RS_CACHE_BYTES
               value: {{ .Values.cacheBytes | int64 | quote }}
+            {{- if eq .Values.receiveProfile "large-bootstrap-v1" }}
+            - name: GIT_RS_RECEIVE_RESOURCE_PROFILE
+              value: {{ .Values.receiveProfile | quote }}
+            {{- end }}
             - name: GIT_RS_OPERATION_SECONDS
               value: {{ .Values.operationSeconds | quote }}
             - name: GIT_RS_BLAME_CONCURRENCY

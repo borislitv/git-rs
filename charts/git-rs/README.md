@@ -134,6 +134,14 @@ one-second lifetime. Align gateway timeouts with an explicitly increased request
 termination remains a crash-safe stop rather than graceful request draining. Per-object S3 and
 PostgreSQL limits are documented in [operations](../../OPERATIONS.md).
 
+`receiveProfile` defaults to `baseline-v1`. For an initial pack with more than 100,000
+objects, use `large-bootstrap-v1` on an empty repository over Smart HTTP. This sets the
+profile only on `serve`; it requires `http.enabled`, one CPU worker, zero waiters and at
+most 64 MiB of source cache. Size the pod and the operation deadline for the import.
+After the push, verify the refs and the pack's closure record, restore the original
+values and wait for the serving rollout before ordinary writes. See the
+[bootstrap protocol and resource bounds](../../docs/large-receive.md).
+
 `cpu.concurrency`/`cpu.waiters` configure the shared receive/upload/blame/history
 runtime: default one worker/no queue, maximum four total slots. Four transport
 admissions are not four independent CPU pools. These values do not increase pod,
