@@ -89,6 +89,9 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    through normal administration. If its UUID was assigned at creation, bind the warm RGW key to
    that prefix now. Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
+   `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
+   (default 256, range 1–16384). Use smaller windows if expensive historical revisions
+   cannot fit within the 300-second window deadline.
    [Discovery, reuse, expiry and runtime test](../../docs/warm-reconcile-runtime.md#continuous-repository-discovery).
 
 All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this profile

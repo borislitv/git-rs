@@ -134,6 +134,7 @@ repositoryWarmer:
   s3Secret: ""
   minCommits: 1000 # Strictly more than this many distinct reachable commits.
   intervalSeconds: 60
+  segmentEdges: 256 # Maximum history edges per initial-warm window.
   resources:
     requests: {cpu: "4", memory: 4Gi}
     limits: {cpu: "16", memory: 16Gi}

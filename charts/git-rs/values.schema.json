@@ -37,6 +37,7 @@
         "pgSecret":{"type":"string"},"s3Secret":{"type":"string"},
         "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
         "intervalSeconds":{"type":"integer","minimum":1,"maximum":3600},
+        "segmentEdges":{"type":"integer","minimum":1,"maximum":16384},
         "resources":{"type":"object"}
       }
     },

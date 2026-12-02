@@ -128,6 +128,9 @@ def repository_ha_contracts(helm):
         assert not any(k.startswith("GIT_RS_CACHE_S3_") for k in env)
         if cmd == "warm-repository":
             assert env["GIT_RS_WARM_MIN_COMMITS"] == "1000" and "--once" not in container["args"]
+            assert env["GIT_RS_WARM_SEGMENT_EDGES"] == "256"
+        else:
+            assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
     render(helm, file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
@@ -137,8 +140,11 @@ def repository_ha_contracts(helm):
         package, = Path(dist).glob("git-rs-*.tgz")
         no_route = {"httpRoute": {"enabled": False}, "listenHost": "[::]",
                     "pgClusters": {"git-source": {"backup": {"enabled": False}}},
-                    "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+                     "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+                     "repositoryWarmer": {"segmentEdges": 32}}
         packaged = render(helm, no_route, file=values, chart=package)
+        warmer, = resource(packaged, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]["containers"]
+        assert {"name": "GIT_RS_WARM_SEGMENT_EDGES", "value": "32"} in warmer["env"]
         assert not any(d["kind"] in {"HTTPRoute", "ScheduledBackup", "ObjectStore"} for d in packaged)
         assert all("plugins" not in d["spec"] for d in packaged if d["kind"] == "Cluster")
         for d in packaged:
@@ -420,6 +426,8 @@ def main():
     invalid = [
         ({"cacheByte": 1}, "cacheByte"),
         ({"receiveProfile": "unknown"}, "receiveProfile"),
+        ({"repositoryWarmer": {"segmentEdges": 0}}, "segmentEdges"),
+        ({"repositoryWarmer": {"segmentEdges": 16385}}, "segmentEdges"),
         ({"receiveProfile": "large-bootstrap-v1"}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cacheBytes": 67108865}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),

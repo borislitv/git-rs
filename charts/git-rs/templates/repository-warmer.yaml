@@ -42,6 +42,7 @@ spec:
             {{- include "ha.signedEnv" . | nindent 12 }}
             - {name: GIT_RS_WARM_MIN_COMMITS, value: {{ $w.minCommits | quote }}}
             - {name: GIT_RS_WARM_INTERVAL_SECONDS, value: {{ $w.intervalSeconds | quote }}}
+            - {name: GIT_RS_WARM_SEGMENT_EDGES, value: {{ $w.segmentEdges | quote }}}
             - {name: GIT_RS_WARM_INITIAL_SECONDS, value: "7200"}
             - {name: GIT_RS_WARM_JOB_SECONDS, value: "300"}
           volumeMounts:
