@@ -1,7 +1,48 @@
 //! Source credentials for this process may execute only the warm API. The DB
 //! binds the login to a durable slot and copies its exact target into the hold.
 use super::{Barrier, Snapshot, bytes, lease_seconds, read_snapshot, sql, text};
+use crate::protocol::{Oid, unhex};
 use crate::{Result, auth, invalid, metrics::Stage, process, repository, scratch};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub repo: String,
+    pub principal: String,
+    pub epoch: u64,
+    pub branch: Vec<u8>,
+    pub tip: Oid,
+}
+
+pub(crate) fn heads() -> Result<Vec<Head>> {
+    let mut heads = Vec::new();
+    super::snapshot_rows(&[("SELECT git_rs.warm_heads();", None)], |row| {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [repo, principal, epoch, branch, tip] = fields.as_slice() else {
+            return Err(invalid("invalid repository warm head"));
+        };
+        if heads.len() >= git_rs_core::MAX_REFS {
+            return Err(invalid("too many repository warm heads"));
+        }
+        let branch = unhex(branch.as_bytes())?;
+        repository::ref_name(&branch)?;
+        auth::principal(principal)?;
+        heads.push(Head {
+            repo: repo.to_string(),
+            principal: principal.to_string(),
+            epoch: epoch.parse()?,
+            branch,
+            tip: Oid::parse(tip.as_bytes())?,
+        });
+        Ok(())
+    })?;
+    Ok(heads)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Slot(u8),
+    Head(&'a Head, &'a [u8]),
+}
 
 pub(crate) fn slots() -> Result<Vec<u8>> {
     let mut slots = Vec::new();
@@ -22,7 +63,7 @@ pub(crate) struct HeldTarget {
     pub path: Vec<u8>,
 }
 
-pub(crate) fn acquire(slot: u8) -> Result<Option<HeldTarget>> {
+pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
     // Create the cleanup guard even before a possibly ambiguous implicit
     // commit. A failed release remains safe until the DB-clock expiry.
     let mut lease = Barrier {
@@ -32,9 +73,19 @@ pub(crate) fn acquire(slot: u8) -> Result<Option<HeldTarget>> {
     };
     let seconds = lease_seconds(process::remaining()?)?;
     let id = format!("{}::uuid", text(&lease.id));
-    let acquired = sql(&format!(
-        "SELECT git_rs.warm_acquire({slot},{id},{seconds});"
-    ))?;
+    let query = match target {
+        Target::Slot(slot) => format!("SELECT git_rs.warm_acquire({slot},{id},{seconds});"),
+        Target::Head(head, path) => format!(
+            "SELECT git_rs.warm_acquire_head({}::uuid,{},{},{},{},{},{id},{seconds});",
+            text(&head.repo),
+            text(&head.principal),
+            head.epoch,
+            bytes(&head.branch),
+            bytes(&head.tip.0),
+            bytes(path)
+        ),
+    };
+    let acquired = sql(&query)?;
     if acquired.trim().is_empty() {
         // NULL means the statement confirmed no hold was created.
         lease.id.clear();
@@ -56,6 +107,16 @@ pub(crate) fn acquire(slot: u8) -> Result<Option<HeldTarget>> {
         return Err(invalid("warm repository lease mismatch"));
     }
     repository::ref_name(&snapshot.default_ref)?;
+    if let Target::Head(head, requested) = target
+        && (snapshot.id != head.repo
+            || snapshot.storage_epoch != head.epoch
+            || principal != head.principal
+            || path != requested
+            || snapshot.default_ref != head.branch
+            || snapshot.refs.get(&head.branch) != Some(&head.tip))
+    {
+        return Err(invalid("repository warm scope changed"));
+    }
     Ok(Some(HeldTarget {
         snapshot,
         lease,

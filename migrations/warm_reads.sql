@@ -24,6 +24,24 @@ CREATE TABLE IF NOT EXISTS git_rs.warm_reader_holds (
 CREATE INDEX IF NOT EXISTS warm_reader_holds_target ON git_rs.warm_reader_holds(worker,slot);
 REVOKE ALL ON git_rs.warm_targets, git_rs.warm_reader_holds FROM PUBLIC;
 
+-- Repository-wide discovery is a separate, explicit grant. Slot zero is internal
+-- to these holds; it is never a configurable path slot. A scope may be installed
+-- before its repository exists; it cannot grant its Git principal read access.
+CREATE TABLE IF NOT EXISTS git_rs.warm_repositories (
+    worker name PRIMARY KEY,
+    slug text NOT NULL,
+    principal text NOT NULL
+);
+REVOKE ALL ON git_rs.warm_repositories FROM PUBLIC;
+CREATE OR REPLACE VIEW git_rs.warm_repository_heads AS
+SELECT r.id AS repo_id, r.generation, r.storage_epoch, w.principal, f.name AS branch, f.oid
+FROM git_rs.warm_repositories w
+JOIN git_rs.repositories r ON r.slug=w.slug
+JOIN git_rs.permissions p ON p.repo_id=r.id AND p.principal=w.principal
+JOIN git_rs.refs f ON f.repo_id=r.id AND substring(f.name FOR 11)=decode('726566732f68656164732f','hex')
+WHERE w.worker=session_user;
+REVOKE ALL ON git_rs.warm_repository_heads FROM PUBLIC;
+
 CREATE OR REPLACE VIEW git_rs.warm_live_scope AS
 SELECT l.id, l.repo_id, r.generation, r.storage_epoch, h.principal, h.branch, h.path, f.oid
 FROM git_rs.warm_reader_holds h
@@ -33,7 +51,13 @@ JOIN git_rs.warm_targets t ON t.worker=h.worker AND t.slot=h.slot AND t.repo_id=
 JOIN git_rs.repositories r ON r.id=l.repo_id
 JOIN git_rs.permissions p ON p.repo_id=r.id AND p.principal=h.principal
 JOIN git_rs.refs f ON f.repo_id=r.id AND f.name=h.branch
-WHERE h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp();
+WHERE h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp()
+UNION ALL
+SELECT l.id,l.repo_id,s.generation,s.storage_epoch,h.principal,h.branch,h.path,s.oid
+FROM git_rs.warm_reader_holds h
+JOIN git_rs.repository_leases l ON l.id=h.lease_id
+JOIN git_rs.warm_repository_heads s ON s.repo_id=l.repo_id AND s.branch=h.branch AND s.principal=h.principal
+WHERE h.slot=0 AND h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp();
 REVOKE ALL ON git_rs.warm_live_scope FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION git_rs.warm_slots() RETURNS SETOF integer
@@ -107,3 +131,32 @@ $$;
 REVOKE ALL ON FUNCTION git_rs.warm_slots(), git_rs.warm_acquire(integer,uuid,integer),
     git_rs.warm_identity(uuid), git_rs.warm_snapshot(uuid),
     git_rs.warm_check(uuid,uuid,bigint,bigint,bytea), git_rs.warm_release(uuid) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION git_rs.warm_heads()
+RETURNS SETOF text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT concat_ws(chr(9),repo_id,principal,storage_epoch,encode(branch,'hex'),encode(oid,'hex'))
+    FROM git_rs.warm_repository_heads ORDER BY branch LIMIT 10001;
+$$;
+
+CREATE OR REPLACE FUNCTION git_rs.warm_acquire_head(p_repo uuid,p_principal text,p_epoch bigint,
+    p_branch bytea,p_tip bytea,p_path bytea,p_lease uuid,p_seconds integer)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF p_lease IS NULL OR p_seconds IS NULL OR p_seconds NOT BETWEEN 30 AND 330
+       OR p_path IS NULL OR octet_length(p_path)>4096 THEN RAISE EXCEPTION 'invalid warm hold'; END IF;
+    -- Do not lock arbitrary repositories on behalf of the worker.
+    PERFORM r.id FROM git_rs.repositories r JOIN git_rs.warm_repository_heads s ON r.id=s.repo_id
+      WHERE r.id=p_repo AND s.principal=p_principal AND s.storage_epoch=p_epoch
+        AND s.branch=p_branch AND s.oid=p_tip FOR UPDATE OF r SKIP LOCKED;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF NOT EXISTS (SELECT FROM git_rs.warm_repository_heads WHERE repo_id=p_repo AND
+            principal=p_principal AND storage_epoch=p_epoch AND branch=p_branch AND oid=p_tip)
+       OR EXISTS (SELECT FROM git_rs.repository_leases WHERE repo_id=p_repo AND exclusive AND expires_at>clock_timestamp())
+       OR EXISTS (SELECT FROM git_rs.warm_reader_holds h JOIN git_rs.repository_leases l ON l.id=h.lease_id
+           WHERE h.worker=session_user AND h.slot=0 AND l.expires_at>clock_timestamp()) THEN RETURN NULL; END IF;
+    INSERT INTO git_rs.repository_leases VALUES (p_lease,p_repo,false,clock_timestamp()+make_interval(secs=>p_seconds));
+    INSERT INTO git_rs.warm_reader_holds VALUES (p_lease,session_user,0,p_principal,p_branch,p_path);
+    RETURN p_repo;
+END;
+$$;
+REVOKE ALL ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer) FROM PUBLIC;

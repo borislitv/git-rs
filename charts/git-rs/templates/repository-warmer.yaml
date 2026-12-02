@@ -1,0 +1,62 @@
+{{- if .Values.repositoryWarmer.enabled }}
+{{- $w := .Values.repositoryWarmer }}
+{{- $v := deepCopy .Values }}
+{{- $_ := set $v.postgresql "username" $w.sourceRole }}
+{{- $_ := set $v.postgresql "passwordSecret" (required "set repositoryWarmer.pgSecret" $w.pgSecret) }}
+{{- $_ := set $v.s3 "credentialsSecret" (required "set repositoryWarmer.s3Secret" $w.s3Secret) }}
+{{- $worker := dict "Values" $v "Chart" .Chart "Release" .Release }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "git-rs.fullname" . }}-warmer
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: &warmerLabels
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/name: git-rs-warmer
+      app.kubernetes.io/component: warmer
+  template:
+    metadata:
+      labels: *warmerLabels
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toJson }}
+      {{- end }}
+      initContainers:
+        {{- include "ha.signerInit" . | nindent 8 }}
+      containers:
+        - name: warmer
+          image: {{ include "git-rs.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [warm-repository]
+          resources: {{ $w.resources | toJson }}
+          securityContext: {{- include "ha.restricted" . | nindent 12 }}
+          env:
+            {{- include "git-rs.pgEnv" $worker | nindent 12 }}
+            {{- include "git-rs.s3Env" $worker | nindent 12 }}
+            {{- include "ha.signedEnv" . | nindent 12 }}
+            - {name: GIT_RS_WARM_MIN_COMMITS, value: {{ $w.minCommits | quote }}}
+            - {name: GIT_RS_WARM_INTERVAL_SECONDS, value: {{ $w.intervalSeconds | quote }}}
+            - {name: GIT_RS_WARM_SEGMENT_EDGES, value: {{ $w.segmentEdges | quote }}}
+            - {name: GIT_RS_WARM_INITIAL_SECONDS, value: "7200"}
+            - {name: GIT_RS_WARM_JOB_SECONDS, value: "300"}
+          volumeMounts:
+            {{- include "ha.signedMounts" . | nindent 12 }}
+            - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
+            {{- if .Values.s3.caSecret }}
+            - {name: s3-ca, mountPath: /etc/git-rs/s3-ca, readOnly: true}
+            {{- end }}
+      volumes:
+        {{- include "ha.signerVolumes" . | nindent 8 }}
+        {{- include "ha.cacheCA" . | nindent 8 }}
+        {{- include "ha.sourceCA" . | nindent 8 }}
+        {{- if .Values.s3.caSecret }}
+        - name: s3-ca
+          secret: {secretName: {{ .Values.s3.caSecret }}, items: [{key: {{ .Values.s3.caKey }}, path: ca.crt}]}
+        {{- end }}
+{{- end }}

@@ -6,6 +6,11 @@ metadata:
     {{- include "git-rs.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- with .Values.rollingUpdate }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {{- toYaml . | nindent 6 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "git-rs.selectorLabels" . | nindent 6 }}
@@ -14,6 +19,10 @@ spec:
       labels:
         {{- include "git-rs.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: serving
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.ssh.enabled .Values.podAnnotations }}
       annotations:
         {{- if .Values.ssh.enabled }}
         checksum/ssh-config: {{ include (print $.Template.BasePath "/ssh-config.yaml") . | sha256sum }}
@@ -21,6 +30,7 @@ spec:
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "git-rs.serviceAccount" . }}
       automountServiceAccountToken: false
@@ -34,6 +44,22 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
+        {{- if .Values.repositoryWarmer.enabled }}
+        - name: wait-for-schema
+          image: {{ include "git-rs.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [schema-ready]
+          securityContext: {{- include "ha.restricted" . | nindent 12 }}
+          env:
+            {{- include "git-rs.pgEnv" . | nindent 12 }}
+            {{- include "ha.cacheEnv" . | nindent 12 }}
+          volumeMounts:
+            - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
+            - {name: cache-ca, mountPath: /etc/git-rs/cache-ca, readOnly: true}
+        {{- end }}
+        {{- if and .Values.haCache .Values.haCache.serving }}
+        {{- include "ha.signerInit" . | nindent 8 }}
+        {{- end }}
         - name: private-directories
           image: {{ include "git-rs.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -82,10 +108,10 @@ spec:
             - --socket
             - /run/git-rs/private/ssh.sock
             - --health
-            - "0.0.0.0:8081"
+            - {{ printf "%s:8081" .Values.listenHost | quote }}
             {{- if .Values.http.enabled }}
             - --http
-            - {{ printf "0.0.0.0:%v" .Values.http.port | quote }}
+            - {{ printf "%s:%v" .Values.listenHost .Values.http.port | quote }}
             - --http-credentials
             - /etc/git-rs/http/credentials
             {{- end }}
@@ -100,8 +126,15 @@ spec:
           env:
             {{- include "git-rs.pgEnv" . | nindent 12 }}
             {{- include "git-rs.s3Env" . | nindent 12 }}
+            {{- if and .Values.haCache .Values.haCache.serving }}
+            {{- include "ha.signedEnv" . | nindent 12 }}
+            {{- end }}
             - name: GIT_RS_CACHE_BYTES
               value: {{ .Values.cacheBytes | int64 | quote }}
+            {{- if eq .Values.receiveProfile "large-bootstrap-v1" }}
+            - name: GIT_RS_RECEIVE_RESOURCE_PROFILE
+              value: {{ .Values.receiveProfile | quote }}
+            {{- end }}
             - name: GIT_RS_OPERATION_SECONDS
               value: {{ .Values.operationSeconds | quote }}
             - name: GIT_RS_BLAME_CONCURRENCY
@@ -132,6 +165,9 @@ spec:
             - {name: bridge, mountPath: /run/git-rs}
             - {name: temporary, mountPath: /tmp}
             - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
+            {{- if and .Values.haCache .Values.haCache.serving }}
+            {{- include "ha.signedMounts" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.http.enabled }}
             - {name: http-credentials, mountPath: /etc/git-rs/http, readOnly: true}
             {{- end }}
@@ -165,6 +201,10 @@ spec:
             - {name: authorized-keys, mountPath: /etc/git-rs/authorized, readOnly: true}
         {{- end }}
       volumes:
+        {{- if and .Values.haCache .Values.haCache.serving }}
+        {{- include "ha.cacheCA" . | nindent 8 }}
+        {{- include "ha.signerVolumes" . | nindent 8 }}
+        {{- end }}
         {{- if .Values.http.enabled }}
         - name: http-credentials
           secret:

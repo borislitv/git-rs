@@ -1,0 +1,128 @@
+# Install the released OCI chart, or supply a matching digest for a source checkout.
+fullnameOverride: git-rs
+replicaCount: 3
+podLabels: {sidecar.istio.io/inject: "true"}
+resources:
+  requests: {cpu: "4", memory: 4Gi, ephemeral-storage: 256Mi}
+  limits: {cpu: "16", memory: 16Gi, ephemeral-storage: 1Gi}
+cpu: {concurrency: 1, waiters: 0}
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        matchLabelKeys: [app.kubernetes.io/instance]
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: git-rs
+            app.kubernetes.io/component: serving
+
+# Both entries render through the same templates/cnpg.yaml.
+pgClusters:
+  git-source:
+    database: git_rs
+    username: git_rs
+    spec:
+      <<: &pgHA
+        instances: 3
+        imageName: ghcr.io/cloudnative-pg/postgresql:18.6-system-bookworm@sha256:605c6e45e733ce0e908505e9ac3c441637d6794d330ec0e9d8d6f631b6918b1e
+        resources:
+          requests: {cpu: "2", memory: 4Gi}
+          limits: {cpu: "8", memory: 16Gi}
+        affinity:
+          enablePodAntiAffinity: true
+          podAntiAffinityType: required
+          topologyKey: kubernetes.io/hostname
+        postgresql:
+          synchronous: {method: any, number: 1, dataDurability: required}
+      storage: {storageClass: ceph-block-retain, size: 100Gi}
+      managed:
+        roles:
+          - name: git_rs_warm
+            ensure: present
+            login: true
+            inherit: false
+            passwordSecret: {name: git-warm-pg}
+    # Only the authoritative DB archives WAL. Provision this backup bucket independently.
+    backup:
+      enabled: true
+      schedule: "0 0 2 * * *"
+      spec:
+        retentionPolicy: 30d
+        configuration:
+          destinationPath: s3://git-prod-example-pg-backups/git-source/
+          endpointURL: &rgw https://rgw.example.invalid
+          endpointCA: {name: git-rgw-ca, key: ca.crt}
+          s3Credentials:
+            accessKeyId: {name: git-pg-backup-s3, key: AWS_ACCESS_KEY_ID}
+            secretAccessKey: {name: git-pg-backup-s3, key: AWS_SECRET_ACCESS_KEY}
+  git-cache:
+    database: git_rs_cache
+    username: git_rs_cache
+    spec:
+      <<: *pgHA
+      storage: {storageClass: ceph-block-retain, size: 50Gi}
+
+# Use the chart's existing connection contract. Suppress its implicit third Cluster.
+cnpg: {enabled: false}
+postgresql:
+  host: git-source-rw
+  database: git_rs
+  username: git_rs
+  passwordSecret: git-source-app
+  serverCASecret: git-source-ca
+haCache:
+  name: git-cache
+  # Non-secret UUIDs: generate once per installation, then keep stable.
+  namespace: a1000000-0000-4000-8000-000000000001
+  owner: a1000000-0000-4000-8000-000000000002
+  signingSecret: git-blame-signer
+  serving: true
+  namespaceBytes: 21474836480
+  namespaceRows: 500000
+  ttlSeconds: 86400
+repositoryWarmer:
+  enabled: true
+  repository: team/project
+  principal: alice
+  sourceRole: git_rs_warm
+  pgSecret: git-warm-pg
+  s3Secret: git-warm-s3
+  minCommits: 1000
+  intervalSeconds: 60
+  resources:
+    requests: {cpu: "4", memory: 4Gi}
+    limits: {cpu: "16", memory: 16Gi}
+
+# The platform already runs RGW and the bucket provisioner. Source packs live here.
+objectBucket:
+  enabled: true
+  name: git-packs
+  storageClassName: ceph-bucket-retain
+  bucketName: git-prod-example-packs
+s3:
+  endpoint: *rgw
+  region: us-east-1
+  caSecret: git-rgw-ca
+  # A platform-issued source credential, separate from the warmer's read-only key.
+  credentialsSecret: git-source-s3
+ssh: {enabled: false}
+http: {enabled: true, credentialsSecret: git-http}
+httpRoute:
+  enabled: true
+  parentRefs: [{name: git-gateway, namespace: ingress, sectionName: https}]
+  hostnames: [git.example.invalid]
+service: {type: ClusterIP}
+migration: {enabled: false} # Empty databases are initialized by the normal bootstrap Job.
+
+# Enable only after the first source migration (see README).
+maintenance:
+  enabled: false
+  replicaCount: 2
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          matchLabelKeys: [app.kubernetes.io/instance]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: git-rs-maintenance

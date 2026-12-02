@@ -1,11 +1,54 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "intOrPercent": {"oneOf": [
+      {"type": "integer", "minimum": 0},
+      {"type": "string", "pattern": "^(100|[1-9]?[0-9])%$"}
+    ]}
+  },
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "pgClusters": {"type":"object","propertyNames":{"pattern":"^[a-z]([-a-z0-9]*[a-z0-9])?$","maxLength":50},
+      "additionalProperties":{"type":"object","additionalProperties":false,"required":["database","username","spec"],
+        "properties":{"database":{"type":"string","minLength":1},"username":{"type":"string","minLength":1},
+          "backup":{"type":"object","additionalProperties":false,"required":["enabled","schedule","spec"],"properties":{"enabled":{"type":"boolean"},"schedule":{"type":"string"},"spec":{"type":"object","minProperties":1}}},
+          "spec":{"type":"object","required":["instances","storage"]}}}},
+    "haCache": {
+      "type":"object","additionalProperties":false,
+      "required":["name","namespace","owner","signingSecret","serving"],
+      "properties":{
+        "name":{"type":"string","minLength":1},
+        "namespace":{"type":"string","format":"uuid","pattern":"^[a-f0-9-]{36}$"},
+        "owner":{"type":"string","format":"uuid","pattern":"^[a-f0-9-]{36}$"},
+        "signingSecret":{"type":"string","minLength":1},
+        "serving":{"type":"boolean"},
+        "ttlSeconds":{"type":"integer","minimum":1,"maximum":86400},
+        "namespaceBytes":{"type":"integer","minimum":8388608,"maximum":1099511627776},
+        "namespaceRows":{"type":"integer","minimum":16,"maximum":1000000}
+      }
+    },
+    "repositoryWarmer": {
+      "type":"object","additionalProperties":false,
+      "properties":{
+        "enabled":{"type":"boolean"},
+        "repository":{"type":"string"},"principal":{"type":"string"},
+        "sourceRole":{"type":"string","pattern":"^[a-z_][a-z0-9_]{0,62}$"},
+        "pgSecret":{"type":"string"},"s3Secret":{"type":"string"},
+        "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
+        "intervalSeconds":{"type":"integer","minimum":1,"maximum":3600},
+        "segmentEdges":{"type":"integer","minimum":1,"maximum":16384},
+        "resources":{"type":"object"}
+      }
+    },
     "nameOverride": {"type": "string"},
     "fullnameOverride": {"type": "string"},
     "replicaCount": {"type": "integer", "minimum": 1, "maximum": 32},
+    "rollingUpdate": {"type": "object", "additionalProperties": false, "properties": {
+      "maxSurge": {"$ref": "#/definitions/intOrPercent"},
+      "maxUnavailable": {"$ref": "#/definitions/intOrPercent"}
+    }},
+    "listenHost": {"enum": ["0.0.0.0", "[::]"]},
     "image": {
       "type": "object", "additionalProperties": false,
       "properties": {
@@ -29,11 +72,14 @@
       "properties": {"create": {"type": "boolean"}, "name": {"type": "string"}}
     },
     "podAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
+    "podLabels": {"type": "object", "additionalProperties": {"type": "string"},
+      "propertyNames": {"not": {"enum": ["app.kubernetes.io/name", "app.kubernetes.io/instance", "app.kubernetes.io/component"]}}},
     "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
     "tolerations": {"type": "array"},
     "affinity": {"type": "object"},
     "resources": {"type": "object"},
     "cacheBytes": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+    "receiveProfile": {"enum": ["baseline-v1", "large-bootstrap-v1"]},
     "operationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
     "cpu": {"type": "object", "additionalProperties": false, "properties": {
       "concurrency": {"type": "integer", "minimum": 1, "maximum": 4},

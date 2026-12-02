@@ -1,0 +1,11 @@
+{{- if and .Values.haCache (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: {{ include "git-rs.fullname" . }}-serving}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "git-rs.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: serving
+{{- end }}

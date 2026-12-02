@@ -19,6 +19,8 @@ use std::{
 
 #[path = "blame_initial_warm.rs"]
 mod initial;
+#[path = "blame_repository_warm.rs"]
+mod repository;
 
 const SQL_SECONDS: u64 = 5;
 
@@ -37,15 +39,23 @@ fn setting(name: &str, default: u64, max: u64) -> Result<u64> {
 /// One worker with no target queue and its own per-job budget and process.
 /// Only slot IDs survive a scan; every job acquires the live branch and ACL.
 pub fn run(once: bool) -> Result<()> {
+    runtime(once, false)
+}
+
+pub fn run_repository() -> Result<()> {
+    runtime(false, true)
+}
+
+fn runtime(once: bool, discover: bool) -> Result<()> {
     let seconds = setting("GIT_RS_WARM_JOB_SECONDS", 120, 300)?;
     let interval = setting("GIT_RS_WARM_INTERVAL_SECONDS", 60, 3600)?;
     let selected = std::env::var_os("GIT_RS_BLAME_RESOURCE_PROFILE");
     let resources = ResourceProfile::from_os_value(selected.as_deref())?;
     resources.validate_capacity(1, 0)?;
-    let initial = if std::env::var_os("GIT_RS_WARM_INITIAL_SECONDS").is_some() {
-        if !once || resources != ResourceProfile::LargeV1 {
+    let initial = if discover || std::env::var_os("GIT_RS_WARM_INITIAL_SECONDS").is_some() {
+        if (!once && !discover) || resources != ResourceProfile::LargeV1 {
             return Err(invalid(
-                "initial warm requires large-v1 warm-reconcile --once",
+                "initial warm requires large-v1 warm-reconcile --once or warm-repository",
             ));
         }
         Some(initial::Limits::load(seconds)?)
@@ -71,6 +81,14 @@ pub fn run(once: bool) -> Result<()> {
         reuse: true,
         body_lookup: true,
     };
+    if discover {
+        return repository::run(
+            &env,
+            initial.expect("repository warm limits"),
+            seconds,
+            interval,
+        );
+    }
     loop {
         match scan(&env, seconds, initial) {
             result if once => return result,
@@ -89,7 +107,7 @@ fn scan(env: &derive::Environment, seconds: u64, initial: Option<initial::Limits
             if Instant::now() >= deadline {
                 return Err(invalid("initial warm aggregate deadline exceeded"));
             }
-            if let Err(error) = initial::run(env, slot, limits, deadline) {
+            if let Err(error) = initial::run(env, warm::Target::Slot(slot), limits, deadline) {
                 if std::env::var_os("GIT_RS_DEBUG_TIMINGS").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 {
@@ -121,7 +139,7 @@ fn target(env: derive::Environment, slot: u8, operation: Arc<Operation>) -> Resu
         source,
         principal,
         path,
-    }) = Source::acquire_warm(slot, operation, &budget)?
+    }) = Source::acquire_warm(warm::Target::Slot(slot), operation, &budget)?
     else {
         return Ok(());
     };

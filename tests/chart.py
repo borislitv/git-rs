@@ -2,6 +2,7 @@
 """Render/contract tests for the independent application Helm chart."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -34,13 +35,13 @@ def vendor_source_contract():
                               {"expected": source, "actual": actual})
 
 
-def render(helm, values=None, *, file=None, error=None):
+def render(helm, values=None, *, file=None, error=None, chart=CHART):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
         base = Path(directory) / "base.json"
         base.write_text(json.dumps(ENDPOINT))
-        command = [helm, "template", "contract", str(CHART), "--namespace", "git-test",
+        command = [helm, "template", "contract", str(chart), "--namespace", "git-test",
                    "--kube-version", "1.37.0", "--values", str(base)]
         if file:
             command += ["--values", str(file)]
@@ -63,6 +64,113 @@ def resource(documents, kind, name=None):
              and (name is None or doc["metadata"]["name"] == name)]
     assert len(found) == 1, (kind, len(found))
     return found[0]
+
+
+def repository_ha_contracts(helm):
+    values = CHART / "examples/repository-ha.yaml"
+    digest = "sha256:" + "1" * 64  # render-only: no network or image pulls
+    profile = {"image": {"digest": digest}}
+    docs = render(helm, profile, file=values)
+    assert not any(doc["kind"] in {"CronJob", "Secret"} for doc in docs)
+    assert {doc["metadata"]["name"] for doc in docs if doc["kind"] == "Cluster"} == {"git-source", "git-cache"}
+    for name, owner in (("git-source", "git_rs"), ("git-cache", "git_rs_cache")):
+        pg = resource(docs, "Cluster", name)["spec"]
+        assert pg["bootstrap"]["initdb"] == {"database": owner, "owner": owner}
+        assert pg["instances"] == 3 and pg["postgresql"]["synchronous"] == {
+            "number": 1, "method": "any", "dataDurability": "required"}
+        assert pg["affinity"]["podAntiAffinityType"] == "required"
+        assert pg["resources"] == {"requests": {"cpu": "2", "memory": "4Gi"},
+                                   "limits": {"cpu": "8", "memory": "16Gi"}}
+    assert resource(docs, "Cluster", "git-source")["spec"]["managed"]["roles"][0] == {
+        "name": "git_rs_warm", "login": True, "inherit": False, "ensure": "present",
+        "passwordSecret": {"name": "git-warm-pg"}}
+    assert resource(docs, "ScheduledBackup")["spec"]["cluster"]["name"] == "git-source"
+    assert "plugins" not in resource(docs, "Cluster", "git-cache")["spec"]
+    assert resource(docs, "ObjectBucketClaim")["metadata"]["name"] == "git-packs"
+    svc = resource(docs, "Service")["spec"]
+    assert svc["type"] == "ClusterIP" and svc["ports"] == [{"name": "http", "port": 8080, "targetPort": "http"}]
+    selector = svc["selector"]
+    assert selector["app.kubernetes.io/component"] == "serving"
+    assert resource(docs, "PodDisruptionBudget")["spec"] == {"maxUnavailable": 1, "selector": {"matchLabels": selector}}
+    assert resource(docs, "HTTPRoute")["spec"]["rules"][0]["backendRefs"] == [{"name": "git-rs", "port": 8080}]
+    workloads = [d for d in docs if d["kind"] in {"Job", "Deployment"}]
+    selected = [d["metadata"]["name"] for d in workloads if all(
+        d["spec"]["template"]["metadata"].get("labels", {}).get(k) == v for k, v in selector.items())]
+    assert selected == ["git-rs"]
+    serve = resource(docs, "Deployment", "git-rs")["spec"]
+    worker = resource(docs, "Deployment", "git-rs-warmer")["spec"]
+    assert serve["replicas"] == 3 and worker["replicas"] == 1 and worker["strategy"] == {"type": "Recreate"}
+    assert len(workloads) == 3
+    bootstrap = resource(docs, "Job")
+    assert "helm.sh/hook" not in bootstrap["metadata"].get("annotations", {})
+    init = bootstrap["spec"]["template"]["spec"]
+    assert init["initContainers"][0]["args"] == ["init-source", "git_rs_warm", "team/project", "alice"]
+    assert init["containers"][0]["args"] == ["init-cache"]
+    assert serve["template"]["spec"]["initContainers"][0]["args"] == ["schema-ready"]
+    for d in workloads:
+        pod = d["spec"]["template"]["spec"]
+        assert not pod["automountServiceAccountToken"]
+        assert all(c["image"].endswith("@" + digest) for c in pod["initContainers"] + pod["containers"])
+    for deployment, cmd, pg_secret, s3_secret in ((serve, "serve", "git-source-app", "git-source-s3"),
+                                                  (worker, "warm-repository", "git-warm-pg", "git-warm-s3")):
+        pod = deployment["template"]["spec"]
+        container, = pod["containers"]
+        assert container["args"][0] == cmd
+        resources = container["resources"]
+        for key, cpu, memory in (("requests", "4", "4Gi"), ("limits", "16", "16Gi")):
+            assert resources[key]["cpu"] == cpu and resources[key]["memory"] == memory
+        env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+        assert env["PGHOST"] == "git-source-rw" and env["GIT_RS_CACHE_PGHOST"] == "git-cache-rw"
+        assert env["PGPASSWORD"]["secretKeyRef"]["name"] == pg_secret
+        assert env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"]["name"] == s3_secret
+        assert env["GIT_RS_CACHE_PGPASSWORD"]["secretKeyRef"]["name"] == "git-cache-app"
+        assert env["GIT_RS_CACHE_INLINE_BYTES"] == env["GIT_RS_CACHE_MAX_PAYLOAD_BYTES"] == "8388608"
+        assert not any(k.startswith("GIT_RS_CACHE_S3_") for k in env)
+        if cmd == "warm-repository":
+            assert env["GIT_RS_WARM_MIN_COMMITS"] == "1000" and "--once" not in container["args"]
+            assert env["GIT_RS_WARM_SEGMENT_EDGES"] == "256"
+        else:
+            assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
+    render(helm, file=values, error="requires image.digest")
+    # Argo/Helm consumers get a working HA install with only their site values.
+    # The release-build digest, not a local tag, must reach every init and sidecar.
+    with tempfile.TemporaryDirectory() as dist:
+        subprocess.run(["bash", ROOT / "scripts/package-release-chart.sh", digest, dist],
+                       env=dict(os.environ, HELM=helm), check=True)
+        package, = Path(dist).glob("git-rs-*.tgz")
+        no_route = {"httpRoute": {"enabled": False}, "listenHost": "[::]",
+                    "pgClusters": {"git-source": {"backup": {"enabled": False}}},
+                     "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+                     "repositoryWarmer": {"segmentEdges": 32}}
+        packaged = render(helm, no_route, file=values, chart=package)
+        warmer, = resource(packaged, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]["containers"]
+        assert {"name": "GIT_RS_WARM_SEGMENT_EDGES", "value": "32"} in warmer["env"]
+        assert not any(d["kind"] in {"HTTPRoute", "ScheduledBackup", "ObjectStore"} for d in packaged)
+        assert all("plugins" not in d["spec"] for d in packaged if d["kind"] == "Cluster")
+        for d in packaged:
+            if d["kind"] in {"Deployment", "Job"}:
+                pod = d["spec"]["template"]["spec"]
+                for c in pod["initContainers"] + pod["containers"]:
+                    assert c["image"] == "ghcr.io/borislitv/git-rs@" + digest
+        spec = resource(packaged, "Deployment", "git-rs")["spec"]
+        assert "annotations" not in spec["template"]["metadata"]
+        assert spec["strategy"]["rollingUpdate"] == no_route["rollingUpdate"]
+        assert spec["template"]["metadata"]["labels"]["sidecar.istio.io/inject"] == "true"
+        args = spec["template"]["spec"]["containers"][0]["args"]
+        assert args[args.index("--http") + 1] == "[::]:8080"
+        assert args[args.index("--health") + 1] == "[::]:8081"
+        initial = render(helm, no_route | {"receiveProfile": "large-bootstrap-v1"}, file=values, chart=package)
+        backend, = resource(initial, "Deployment", "git-rs")["spec"]["template"]["spec"]["containers"]
+        setting = {"name": "GIT_RS_RECEIVE_RESOURCE_PROFILE", "value": "large-bootstrap-v1"}
+        backend["env"].remove(setting)
+        assert initial == packaged, "the import profile must change only the serving backend"
+        render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
+               error="requires image.digest")
+    for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
+                              ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
+                              ({"cnpg": {"enabled": True}}, "implicit cnpg")):
+        render(helm, profile | override, file=values, error=message)
+    return docs
 
 
 def maintenance_contracts(helm):
@@ -183,6 +291,7 @@ def main():
     backend = next(c for c in pod["containers"] if c["name"] == "backend")
     env = {item["name"]: item for item in backend["env"]}
     assert env["GIT_RS_CACHE_BYTES"]["value"] == "67108864", env["GIT_RS_CACHE_BYTES"]
+    assert "GIT_RS_RECEIVE_RESOURCE_PROFILE" not in env
     assert "GIT_RS_PACK_THREADS" not in env
     assert env["GIT_RS_BLAME_CONCURRENCY"]["value"] == "1"
     assert env["GIT_RS_BLAME_WAITERS"]["value"] == "0"
@@ -311,9 +420,18 @@ def main():
     assert scheduled["method"] == "plugin" and scheduled["cluster"]["name"] == pg["metadata"]["name"]
 
     maintenance_contracts(args.helm)
+    repository_ha = repository_ha_contracts(args.helm)
 
+    bootstrap = {"receiveProfile": "large-bootstrap-v1", "http": {"enabled": True, "credentialsSecret": "creds"}}
     invalid = [
         ({"cacheByte": 1}, "cacheByte"),
+        ({"receiveProfile": "unknown"}, "receiveProfile"),
+        ({"repositoryWarmer": {"segmentEdges": 0}}, "segmentEdges"),
+        ({"repositoryWarmer": {"segmentEdges": 16385}}, "segmentEdges"),
+        ({"receiveProfile": "large-bootstrap-v1"}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cacheBytes": 67108865}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),
+        (bootstrap | {"cpu": {"waiters": 1}}, "large-bootstrap-v1 requires"),
         ({"replicaCount": 0}, "replicaCount"),
         ({"operationSeconds": 0}, "operationSeconds"),
         ({"operationSeconds": 3601}, "operationSeconds"),
@@ -367,9 +485,9 @@ def main():
     ]
     for values, message in invalid:
         render(args.helm, values, error=message)
-    print(f"Helm contracts passed: configured defaults, external, OBC, HTTP, Gateway, overrides, Barman, isolated maintenance; {len(invalid)} invalid profiles rejected")
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 4} invalid profiles rejected")
     if args.operator_schemas:
-        validate_operator_schemas([defaults, routed, backed_up])
+        validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 
 
 if __name__ == "__main__":

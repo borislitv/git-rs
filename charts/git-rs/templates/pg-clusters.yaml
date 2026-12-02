@@ -1,0 +1,17 @@
+{{- if and .Values.pgClusters .Values.cnpg.enabled }}
+{{- fail "use pgClusters or the implicit cnpg Cluster, not both" }}
+{{- end }}
+{{- range $name, $db := .Values.pgClusters }}
+{{- $v := deepCopy $.Values }}
+{{- $backup := default (dict "enabled" false) $db.backup }}
+{{- $_ := set $v "cnpg" (dict "enabled" true "name" $name "spec" $db.spec "backup" $backup) }}
+{{- $_ := set $v "postgresql" (dict "database" $db.database "username" $db.username) }}
+{{- $ctx := dict "Values" $v "Release" $.Release "Chart" $.Chart "Template" $.Template }}
+{{- $_ := include (print $.Template.BasePath "/validate.yaml") $ctx }}
+---
+{{ include (print $.Template.BasePath "/cnpg.yaml") $ctx }}
+{{- if $backup.enabled }}
+---
+{{ include (print $.Template.BasePath "/cnpg-backup.yaml") $ctx }}
+{{- end }}
+{{- end }}
