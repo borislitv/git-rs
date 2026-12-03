@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    auth::{HttpCredentials, ROOT_REPOSITORY, Service},
+    auth::{HttpCredentials, ROOT_REPOSITORY, Service, named_repository},
     engine::{Cgi, Engine},
     invalid,
     metrics::{self, Metric, Outcome, RequestTimer, Stage, Transport},
@@ -87,8 +87,10 @@ impl Request {
         let path = path
             .strip_prefix('/')
             .ok_or_else(|| invalid("invalid Git URL"))?;
-        let (slug, tail) = path.split_once(".git/").unwrap_or((ROOT_REPOSITORY, path));
-        crate::auth::repository(slug)?;
+        let (slug, tail) = match path.split_once(".git/") {
+            Some((slug, tail)) => (named_repository(slug)?, tail),
+            None => (ROOT_REPOSITORY, path),
+        };
         let blame = if *method == "GET" {
             tail.strip_prefix("blame/")
                 .map(|commit| crate::blame::Request::parse(commit, query))

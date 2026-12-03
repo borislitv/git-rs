@@ -166,7 +166,7 @@ pub fn repository(value: &str) -> Result<&str> {
     named_repository(value)
 }
 
-fn named_repository(value: &str) -> Result<&str> {
+pub(crate) fn named_repository(value: &str) -> Result<&str> {
     if value.len() > 200
         || value.split('/').any(|part| {
             part.is_empty()

@@ -64,7 +64,7 @@ fn root_routes_select_one_repository_and_require_the_same_authentication() {
         backend.assert_no_metadata_call();
     }
 
-    for prefix in ["/", "./", "team/project/", ".git/", "%2f/"] {
+    for prefix in ["/", "./", "team/project/", ".git/", "/.git/", "%2f/"] {
         let wire = request_at("GET", prefix, "info/refs?service=git-upload-pack", "");
         assert!(Request::parse(&mut Cursor::new(wire)).is_err(), "{prefix}");
     }
