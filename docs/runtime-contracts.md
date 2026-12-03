@@ -175,8 +175,8 @@ used as a substitute for the other.
 The metadata phase never runs Cargo. `make runtime-contracts-build` prepares the
 compiled inputs outside measurement and seals their revision, suite names and ELF
 hashes. `--target-dir` points at that handoff directory with `contracts.json` and
-`debug/deps`; changed, linked or mismatched executables are rejected. CI selects
-the compiled artifact by workflow/run/attempt and runs phases as serialized matrix
+`debug/deps`; changed, linked or mismatched executables are rejected. The manual
+CI qualification selects the compiled artifact by producer ID and runs phases as serialized matrix
 jobs, retaining the same 900-second per-unit and aggregate bounds. Production
 images are not used as native client images. Candidate tests use the selected
 prebuilt ELF and least-privilege credentials, not a hidden backend implementation.

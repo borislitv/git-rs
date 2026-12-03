@@ -32,7 +32,8 @@
       "type":"object","additionalProperties":false,
       "properties":{
         "enabled":{"type":"boolean"},
-        "repository":{"type":"string"},"principal":{"type":"string"},
+        "repository":{"type":"string","maxLength":200,"pattern":"^($|/|[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*)$"},
+        "principal":{"type":"string"},
         "sourceRole":{"type":"string","pattern":"^[a-z_][a-z0-9_]{0,62}$"},
         "pgSecret":{"type":"string"},"s3Secret":{"type":"string"},
         "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
@@ -195,7 +196,8 @@
     "s3": {
       "type": "object", "additionalProperties": false,
       "properties": {
-        "endpoint": {"type": "string", "pattern": "^$|^https://[^\\s]+$"},
+        "endpoint": {"type": "string", "pattern": "^$|^https?://[^\\s]+$"},
+        "allowInClusterHttp": {"type": "boolean"},
         "region": {"type": "string", "minLength": 1},
         "bucket": {"type": "string"},
         "credentialsSecret": {"type": "string"},

@@ -187,6 +187,9 @@ These checks do not qualify general Git derivation, serving integration or HA.
 
 ### Current CI coverage and publication gaps
 
+The full CI workflow runs on manual dispatch. The tag release instead requires the
+focused HTTP/S3 and Helm checks and a synthetic native push and clone on the exact
+release image; it does not certify the full runtime matrix or production deployment.
 The cache CI job invokes the independent `cache_gate.py` controller.
 `make check` does not execute ignored contracts. The separate blame gate discovers
 the exact ignored-test inventory from each compiled suite's `--ignored --list`,
@@ -224,9 +227,9 @@ must fit the same aggregate envelope. External clients never share their Git
 installation or repositories with a backend. See [runtime contracts](runtime-contracts.md).
 
 Root/checkpoint functional and actual-work reuse proofs do not establish general
-production performance. Qualify the complete implementation, real-image lifecycle,
-native semantics and performance before publication; deployment HA remains a
-separate acceptance scope. Do not present workflow wiring as executed coverage.
+production performance. Full qualification of the implementation, real-image
+lifecycle, native semantics and performance, and deployment HA acceptance remain
+separate. Do not present workflow wiring as executed coverage.
 
 PostgreSQL remains authoritative for refs, authorization, catalog and fencing;
 immutable S3 objects hold pack/index bytes. Computation changing from Git CLI to

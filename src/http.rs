@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    auth::{HttpCredentials, Service},
+    auth::{HttpCredentials, ROOT_REPOSITORY, Service, named_repository},
     engine::{Cgi, Engine},
     invalid,
     metrics::{self, Metric, Outcome, RequestTimer, Stage, Transport},
@@ -84,11 +84,13 @@ impl Request {
             return Err(invalid("HTTP Expect is unsupported"));
         }
         let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-        let (slug, tail) = path
+        let path = path
             .strip_prefix('/')
-            .and_then(|p| p.split_once(".git/"))
             .ok_or_else(|| invalid("invalid Git URL"))?;
-        crate::auth::repository(slug)?;
+        let (slug, tail) = match path.split_once(".git/") {
+            Some((slug, tail)) => (named_repository(slug)?, tail),
+            None => (ROOT_REPOSITORY, path),
+        };
         let blame = if *method == "GET" {
             tail.strip_prefix("blame/")
                 .map(|commit| crate::blame::Request::parse(commit, query))

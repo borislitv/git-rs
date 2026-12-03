@@ -6,6 +6,7 @@ use std::path::Path;
 const MAX_CREDENTIAL_FILE: u64 = 65536;
 const MAX_HTTP_IDENTITIES: usize = 256;
 const MAX_TOKEN: usize = 128;
+pub(crate) const ROOT_REPOSITORY: &str = "/";
 
 struct Token {
     bytes: [u8; MAX_TOKEN],
@@ -159,6 +160,13 @@ pub fn principal(value: &str) -> Result<&str> {
 }
 
 pub fn repository(value: &str) -> Result<&str> {
+    if value == ROOT_REPOSITORY {
+        return Ok(value);
+    }
+    named_repository(value)
+}
+
+pub(crate) fn named_repository(value: &str) -> Result<&str> {
     if value.len() > 200
         || value.split('/').any(|part| {
             part.is_empty()
@@ -209,7 +217,7 @@ pub fn ssh_command(command: &str) -> Result<(Service, &str)> {
     let slug = path
         .strip_suffix(".git")
         .ok_or_else(|| invalid(".git suffix required"))?;
-    Ok((Service::parse(service)?, repository(slug)?))
+    Ok((Service::parse(service)?, named_repository(slug)?))
 }
 
 /// Convert a server-owned principal/public-key map into a restricted OpenSSH

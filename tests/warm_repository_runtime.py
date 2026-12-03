@@ -17,6 +17,11 @@ BORDER = b"border"
 
 
 class Repository(Fixture):
+    def __init__(self, args):
+        super().__init__(args)
+        self.slug = "/" if args.root_repository else SLUG
+        self.path_prefix = "" if args.root_repository else f"/{SLUG}.git"
+
     def setup(self):
         marker = "SELECT shobj_description(oid,'pg_database') FROM pg_database WHERE datname=current_database()"
         require(all(self.sql(env, marker) == self.owner_tag for env in (self.source, self.cache)), "fixture markers")
@@ -25,10 +30,10 @@ class Repository(Fixture):
         require(run([self.git, "--version"], self.base, "native version").strip() == b"git version 2.56.0",
                 "expected independent Git 2.56.0")
         for _ in range(2):
-            run([self.cli, "init-source", self.login, SLUG, "alice"], self.source, "initialize source")
+            run([self.cli, "init-source", self.login, self.slug, "alice"], self.source, "initialize source")
             run([self.cli, "init-cache"], self.foreground, "initialize cache")
             run([self.cli, "schema-ready"], self.foreground, "read-only startup check")
-        self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES('{self.repo}','{SLUG}');"
+        self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES('{self.repo}','{self.slug}');"
                    f"INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES('{self.repo}','writer','owner');")
         self.grant("alice", "reader")
         require(self.admin("SELECT count(*) FROM git_rs.warm_targets") == "0", "no path slots")
@@ -84,7 +89,7 @@ class Repository(Fixture):
                            "--no-progress", "--diff-algorithm=myers", tip, "--", os.fsdecode(path))
 
     def exact(self, listener, tip, path, expected):
-        url = f"/{SLUG}.git/blame/{tip}?path={quote_from_bytes(path, safe='')}"
+        url = f"{self.path_prefix}/blame/{tip}?path={quote_from_bytes(path, safe='')}"
         require(complete_http(listener, url, 65536) == expected, "complete HTTP response != Git 2.56")
 
     def parity(self, listener, tip, paths):
@@ -103,9 +108,15 @@ class Repository(Fixture):
                     "--seconds", "90", "--concurrency", "1", "--waiters", "0", "--cache",
                     "--checkpoint-key-file", self.foreground["GIT_RS_BLAME_CHECKPOINT_KEY_FILE"]]
         with self.service("receive", args, dict(self.writer, GIT_RS_OPERATION_SECONDS="120")) as (_, push):
-            remote = f"http://127.0.0.1:{push}/{SLUG}.git"
+            remote = f"http://127.0.0.1:{push}{self.path_prefix or '/'}"
             self.native("push", "--quiet", remote, f"HEAD:{BRANCH}", "HEAD:refs/heads/topic")
             base = self.native("rev-parse", "HEAD").decode().strip()
+            if self.slug == "/":
+                fetch = self.directory / "native-readback"
+                run([self.git, "clone", "--quiet", "--no-tags", "--single-branch", "-b", "main", remote, fetch],
+                    self.base, "native clone from the origin root")
+                head = run([self.git, "-C", fetch, "rev-parse", "HEAD"], self.base, "readback tip")
+                require(head.decode().strip() == base, "wrong origin-root tip after native clone")
             with self.worker() as worker:
                 def ready(tip, paths):
                     for kind in (BODY_KIND, MAP_KIND):
@@ -158,7 +169,7 @@ class Repository(Fixture):
                     self.parity(get, base, HOT)
                     self.grant("alice", "none")
                     require(self.sql(self.reader, "SELECT git_rs.warm_heads()") == "", "revoked login sees heads")
-                    require(http(get, f"/{SLUG}.git/blame/{tip}?path=hot")[0] != 200, "revoked signed hit")
+                    require(http(get, f"{self.path_prefix}/blame/{tip}?path=hot")[0] != 200, "revoked signed hit")
                     self.evict()
                     eventually(lambda: self.pass_logged("heads=0 selected=0"),
                                "worker did not observe revocation")
@@ -188,6 +199,7 @@ if __name__ == "__main__":
     for name in ("config", "workdir", "git", "binary", "observer"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--owned-loopback", required=True, choices=["synthetic-only"])
+    parser.add_argument("--root-repository", action="store_true")
     args = parser.parse_args()
     args.cache_placement = "all-pg"
     os.umask(0o077)

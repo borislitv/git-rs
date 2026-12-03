@@ -91,6 +91,7 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `PGTARGETSESSIONATTRS=read-write` | select a writable primary |
 | `PGSSLCERT`, `PGSSLKEY` | optional client certificate and unencrypted PKCS#8 key, configured together |
 | `GIT_RS_S3_ENDPOINT`, `GIT_RS_S3_BUCKET`, `GIT_RS_S3_REGION` | HTTPS path-style S3 endpoint/bucket; default region `us-east-1` |
+| `GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP=1` | Opt into source S3 HTTP only at `<service>.<namespace>.svc.cluster.local`; off by default |
 | `GIT_RS_S3_ACCESS_KEY`, `GIT_RS_S3_SECRET_KEY` | service S3 credentials |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | custom S3 TLS trust roots for the in-process transport |
 | `GIT_RS_CACHE_BYTES` | reusable RAM cache capacity, default 67108864 bytes; `0` disables |
@@ -109,6 +110,11 @@ control. S3 requests use the in-process signed HTTP transport without proxies,
 redirects or automatic retries. Server paths do not execute native Git, client
 hooks/configuration or external worker programs. Dependency diagnostics suppress
 URLs, credentials and raw external responses.
+
+The source S3 HTTP opt-in is for trusted Kubernetes networks with an existing
+HTTP-only object Service. Requests are still signed, but their contents are not
+encrypted. It does not allow HTTP for separate cache endpoints or affect HTTPS
+certificate and hostname verification.
 
 SQL uses an eight-connection process-local deadpool-postgres pool and a two-worker Tokio runtime.
 Pool waits, connection establishment, query streaming and session reset share the operation's
@@ -317,8 +323,11 @@ deletion grace expire. A fresh database cannot authorize deletion of old objects
 
 ### Verification and publication limits
 
-CI defines bounded `tests/cache_gate.py` qualification, ordinary workspace checks
-and prebuilt actual-image integration. Separate `blame-images` and dependent `blame`
+The automatic release gate runs the focused HTTP/S3 and Helm checks and a native
+push/clone smoke with the exact image. It is not full runtime qualification.
+
+The manually dispatched **CI** workflow defines bounded `tests/cache_gate.py` qualification,
+ordinary workspace checks and prebuilt actual-image integration. Separate `blame-images` and dependent `blame`
 jobs transfer four exact image roles, then explicitly run the ignored
 blame contracts, `tests/blame_artifacts.py` contracts/faults/legacy-migration harness
 and focused `--blame-core-only` integration. Preparation and each measured phase

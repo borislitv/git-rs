@@ -56,33 +56,40 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
 
 ## Releases and Helm
 
-This branch prepares **0.1.0-rc.3**. Its [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
+This branch prepares **0.1.0-rc.4**, with an optional repository at the Smart HTTP
+origin root and opt-in access to an existing HTTP-only Kubernetes S3 Service.
+The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and runs a single repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-The latest published prerelease is **0.1.0-rc.2**:
+For example, the **0.1.0-rc.3** release provides:
 
 | Artifact | Location |
 | --- | --- |
-| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.2` |
+| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.3` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.2
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.2
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,
 Barman ObjectStore/ScheduledBackup and a namespaced ObjectBucketClaim. Ceph, RGW, its bucket
 StorageClass, operators and CRDs are existing platform infrastructure, not installed by this chart.
-Configure the HTTPS S3 endpoint explicitly and use a platform-managed Retain bucket class.
+Configure the S3 endpoint explicitly and use a platform-managed Retain bucket class.
+HTTPS remains the default.
 
 - [Chart configuration and installation](charts/git-rs/README.md).
 - [CNPG + existing Ceph/RGW bucket provisioning example](charts/git-rs/values-example.yaml).
 - [External TLS PostgreSQL/S3 example](charts/git-rs/values-external.example.yaml).
 
-The tag release workflow runs verification, publishes both GHCR packages and creates a draft
-GitHub Release. It publishes the release only after anonymous pulls succeed. First-time GHCR
+Pull requests run focused HTTP/S3 and Helm checks. Tags run those checks, build the exact runtime
+image and exercise a synthetic authenticated native push and clone at `/` with PostgreSQL and S3.
+The release workflow publishes both GHCR packages and creates a draft GitHub Release; it publishes
+the release only after anonymous pulls succeed. The full runtime qualification stays available
+via **Run workflow** in the CI workflow (`gh workflow run ci.yaml --ref <branch>`); it does not
+run on each push or tag. First-time GHCR
 packages may require their owner to select **public** visibility in package settings and rerun the
 failed release job. A public repository alone does not make new packages public. See
 [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)

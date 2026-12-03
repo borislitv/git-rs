@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use git_rs::{auth::HttpCredentials, http::Request};
+use git_rs::{
+    auth::{HttpCredentials, Service, repository, ssh_command},
+    http::Request,
+};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,15 +22,52 @@ const BOB: &str = "Basic Ym9iOmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi";
 const UNKNOWN: &str = "Basic dW5rbm93bjphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ==";
 
 fn request(method: &str, tail: &str, headers: &str) -> Vec<u8> {
+    request_at(method, "team/project.git/", tail, headers)
+}
+
+fn request_at(method: &str, prefix: &str, tail: &str, headers: &str) -> Vec<u8> {
     let framing = if method == "POST" {
         format!("Content-Type: application/x-{tail}-request\r\nContent-Length: 0\r\n")
     } else {
         String::new()
     };
-    format!(
-        "{method} /team/project.git/{tail} HTTP/1.1\r\nHost: localhost\r\n{headers}{framing}\r\n"
-    )
-    .into_bytes()
+    format!("{method} /{prefix}{tail} HTTP/1.1\r\nHost: localhost\r\n{headers}{framing}\r\n")
+        .into_bytes()
+}
+
+#[test]
+fn root_routes_select_one_repository_and_require_the_same_authentication() {
+    assert_eq!(repository("/").unwrap(), "/");
+    assert!(ssh_command("git-upload-pack '/.git'").is_err());
+    let backend = Backend::start();
+    for (method, route, service) in [
+        ("GET", "info/refs?service=git-upload-pack", Service::Upload),
+        (
+            "GET",
+            "info/refs?service=git-receive-pack",
+            Service::Receive,
+        ),
+        ("POST", "git-upload-pack", Service::Upload),
+        ("POST", "git-receive-pack", Service::Receive),
+        (
+            "GET",
+            "blame/1234567890abcdef1234567890abcdef12345678?path=file.txt",
+            Service::Upload,
+        ),
+    ] {
+        let wire = request_at(method, "", route, "");
+        let parsed = Request::parse(&mut Cursor::new(&wire)).unwrap();
+        assert_eq!((parsed.slug.as_str(), parsed.service), ("/", service));
+        let mut response = String::new();
+        backend.send(&wire).read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        backend.assert_no_metadata_call();
+    }
+
+    for prefix in ["/", "./", "team/project/", ".git/", "/.git/", "%2f/"] {
+        let wire = request_at("GET", prefix, "info/refs?service=git-upload-pack", "");
+        assert!(Request::parse(&mut Cursor::new(wire)).is_err(), "{prefix}");
+    }
 }
 
 #[test]

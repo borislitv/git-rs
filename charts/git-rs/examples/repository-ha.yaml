@@ -62,8 +62,7 @@ pgClusters:
       <<: *pgHA
       storage: {storageClass: ceph-block-retain, size: 50Gi}
 
-# Use the chart's existing connection contract. Suppress its implicit third Cluster.
-cnpg: {enabled: false}
+# Select the named source Cluster; pgClusters replaces the implicit single Cluster.
 postgresql:
   host: git-source-rw
   database: git_rs
