@@ -41,8 +41,14 @@ def main():
                                         "sha256": hashlib.sha256(inventory.read_bytes()).hexdigest()}},
         "chart": {"reference": chart, "version": version, "digest": args.chart_digest,
                   "package": package.name, "sha256": hashlib.sha256(package.read_bytes()).hexdigest()},
-        "verification": "Rust, native Git/SSH, PostgreSQL/S3 failure contracts, operator CRD schemas, Helm install/upgrade/restart",
-        "limitations": "Experimental prerelease; local tests are not production CNPG/Ceph HA certification.",
+        "verification": (
+            "Focused HTTP authentication and S3/TLS contracts, Helm 3/4 with operator schemas, "
+            "synthetic native Git push and clone at / on the release image, anonymous GHCR pulls"
+        ),
+        "limitations": (
+            "Experimental prerelease; full runtime qualification is separate. "
+            "The release smoke is not production CNPG/Ceph HA certification."
+        ),
     }
     report = args.directory / "release.json"
     report.write_text(json.dumps(metadata, indent=2) + "\n")
@@ -65,9 +71,10 @@ def main():
         f"helm pull {chart} --version {version}\n"
         f"docker pull {image}@{args.image_digest}\n"
         "```\n\n"
-        "Verification covers native Git/SSH, generated TLS dependencies, cold restart, concurrent "
-        "publication, transport faults and Helm install/upgrade. Production CNPG failover, Ceph "
-        "durability and coordinated PITR remain unverified. Read OPERATIONS.md before storing "
+        "The release gate covers Smart HTTP auth, S3/TLS, Helm schemas and one synthetic native push "
+        "and clone at `/` on the exact image with PostgreSQL and S3. Full runtime qualification, "
+        "including Kubernetes, Istio and failure recovery, is separate. Production CNPG failover, "
+        "Ceph durability and coordinated PITR remain unverified. Read OPERATIONS.md before storing "
         "important data.\n")
 
 

@@ -323,8 +323,11 @@ deletion grace expire. A fresh database cannot authorize deletion of old objects
 
 ### Verification and publication limits
 
-CI defines bounded `tests/cache_gate.py` qualification, ordinary workspace checks
-and prebuilt actual-image integration. Separate `blame-images` and dependent `blame`
+The automatic release gate runs the focused HTTP/S3 and Helm checks and a native
+push/clone smoke with the exact image. It is not full runtime qualification.
+
+The manually dispatched **CI** workflow defines bounded `tests/cache_gate.py` qualification,
+ordinary workspace checks and prebuilt actual-image integration. Separate `blame-images` and dependent `blame`
 jobs transfer four exact image roles, then explicitly run the ignored
 blame contracts, `tests/blame_artifacts.py` contracts/faults/legacy-migration harness
 and focused `--blame-core-only` integration. Preparation and each measured phase

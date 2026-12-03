@@ -61,7 +61,7 @@ origin root and opt-in access to an existing HTTP-only Kubernetes S3 Service.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and runs a single repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-The latest published prerelease is **0.1.0-rc.3**:
+For example, the **0.1.0-rc.3** release provides:
 
 | Artifact | Location |
 | --- | --- |
@@ -84,8 +84,12 @@ HTTPS remains the default.
 - [CNPG + existing Ceph/RGW bucket provisioning example](charts/git-rs/values-example.yaml).
 - [External TLS PostgreSQL/S3 example](charts/git-rs/values-external.example.yaml).
 
-The tag release workflow runs verification, publishes both GHCR packages and creates a draft
-GitHub Release. It publishes the release only after anonymous pulls succeed. First-time GHCR
+Pull requests run focused HTTP/S3 and Helm checks. Tags run those checks, build the exact runtime
+image and exercise a synthetic authenticated native push and clone at `/` with PostgreSQL and S3.
+The release workflow publishes both GHCR packages and creates a draft GitHub Release; it publishes
+the release only after anonymous pulls succeed. The full runtime qualification stays available
+via **Run workflow** in the CI workflow (`gh workflow run ci.yaml --ref <branch>`); it does not
+run on each push or tag. First-time GHCR
 packages may require their owner to select **public** visibility in package settings and rerun the
 failed release job. A public repository alone does not make new packages public. See
 [GitHub package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
