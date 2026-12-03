@@ -35,13 +35,13 @@ def vendor_source_contract():
                               {"expected": source, "actual": actual})
 
 
-def render(helm, values=None, *, file=None, error=None, chart=CHART):
+def render(helm, values=None, *, file=None, error=None, chart=CHART, release="contract"):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
         base = Path(directory) / "base.json"
         base.write_text(json.dumps(ENDPOINT))
-        command = [helm, "template", "contract", str(chart), "--namespace", "git-test",
+        command = [helm, "template", release, str(chart), "--namespace", "git-test",
                    "--kube-version", "1.37.0", "--values", str(base)]
         if file:
             command += ["--values", str(file)]
@@ -176,11 +176,20 @@ def repository_ha_contracts(helm):
             assert env["GIT_RS_S3_BUCKET"]["configMapKeyRef"] == {"name": "git-packs", "key": "BUCKET_NAME"}
             assert env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"]["name"] == secret
             assert "SSL_CERT_FILE" not in env and not any(v["name"] == "s3-ca" for v in pod["volumes"])
+        root_values = no_route | {"fullnameOverride": "", "repositoryWarmer": {"repository": "/"}}
+        root_docs = render(helm, root_values, file=values, chart=package, release="git-rs")
+        assert resource(root_docs, "Service")["metadata"]["name"] == "git-rs"
+        assert resource(root_docs, "Deployment", "git-rs")["metadata"]["name"] == "git-rs"
+        assert sorted(d["metadata"]["name"] for d in root_docs if d["kind"] == "Cluster") == [
+            "git-cache", "git-source"]
+        init, = resource(root_docs, "Job")["spec"]["template"]["spec"]["initContainers"]
+        assert init["args"] == ["init-source", "git_rs_warm", "/", "alice"]
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
-                              ({"cnpg": {"enabled": True}}, "implicit cnpg")):
+                              ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
+                              ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
         render(helm, profile | override, file=values, error=message)
     return docs
 

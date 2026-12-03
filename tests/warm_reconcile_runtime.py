@@ -138,6 +138,8 @@ def complete_http(port, path, maximum):
 
 
 class Fixture:
+    slug = SLUG
+
     def __init__(self, args):
         cfg = private_config(args.config)
         self.repo, self.namespace, self.owner = (uuid(cfg[k]) for k in ("repository", "namespace", "owner"))
@@ -219,7 +221,7 @@ class Fixture:
                 "require fresh disposable schemas; do not run over an existing installation")
         old = ["001.sql", "002_maintenance.sql", "current_functions.sql"]
         self.admin("BEGIN;\n" + "\n".join((ROOT / "migrations" / p).read_text() for p in old) + "\nCOMMIT;")
-        self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES ('{self.repo}','{SLUG}');"
+        self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES ('{self.repo}','{self.slug}');"
                    f"INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES ('{self.repo}','writer','owner');")
         before = self.source_state()
         require(self.admin("SELECT version FROM git_rs.schema_version") == "2"
@@ -253,7 +255,7 @@ class Fixture:
             self.admin(f"UPDATE git_rs.warm_targets SET principal='{principal}' WHERE worker='{self.login}' AND slot=1;")
 
     def grant(self, principal, role):
-        run([self.cli, "grant", SLUG, "writer", principal, role, "refs/"], self.writer, "change fixture ACL")
+        run([self.cli, "grant", self.slug, "writer", principal, role, "refs/"], self.writer, "change fixture ACL")
 
     def source_state(self):
         return self.admin(f"SELECT r.generation,r.storage_epoch,(SELECT count(*) FROM git_rs.operations "
@@ -306,7 +308,7 @@ class Fixture:
         self.native("add", "--", os.fsdecode(PATH))
         self.native("commit", "--quiet", "-m", label)
         tip = self.native("rev-parse", "HEAD").decode().strip()
-        self.native("push", "--quiet", f"http://127.0.0.1:{port}/{SLUG}.git", f"HEAD:{BRANCH}")
+        self.native("push", "--quiet", f"http://127.0.0.1:{port}/{self.slug}.git", f"HEAD:{BRANCH}")
         require(self.source_state().split("|")[-1] == tip, "native push did not publish expected tip")
         return tip
 
@@ -411,7 +413,7 @@ class Fixture:
                         "foreground did not take the expected exact cache path")
 
             check_counts(0)
-            path = f"/{SLUG}.git/blame/{tip}?path={quote_from_bytes(PATH, safe='')}"
+            path = f"/{self.slug}.git/blame/{tip}?path={quote_from_bytes(PATH, safe='')}"
             status, body = (200, complete_http(listener, path, maximum)) if self.all_pg and hit else http(listener, path, maximum)
             require((status, body) == (200 if hit or map_hit else 500, expected),
                     f"{label}: unexpected status/native bytes ({status})")

@@ -35,13 +35,14 @@
 {{- fail "maintenance terminationGracePeriodSeconds must exceed shutdownSeconds by more than five seconds" }}
 {{- end }}
 {{- end }}
-{{- if and .Values.cnpg.backup.enabled (not .Values.cnpg.enabled) }}
-{{- fail "cnpg.backup requires cnpg.enabled" }}
+{{- $defaultPg := include "git-rs.defaultPgEnabled" . }}
+{{- if and .Values.cnpg.backup.enabled (not $defaultPg) }}
+{{- fail "cnpg.backup requires the implicit cnpg Cluster; use pgClusters.<name>.backup for a named cluster" }}
 {{- end }}
 {{- if and .Values.cnpg.backup.enabled (empty .Values.cnpg.backup.spec) }}
 {{- fail "cnpg.backup.spec requires a Barman ObjectStore configuration" }}
 {{- end }}
-{{- if and .Values.cnpg.enabled (hasKey .Values.cnpg.spec "bootstrap") }}
+{{- if and $defaultPg (hasKey .Values.cnpg.spec "bootstrap") }}
 {{- with .Values.cnpg.spec.bootstrap.initdb }}
 {{- if or (ne .database $.Values.postgresql.database) (ne .owner $.Values.postgresql.username) }}
 {{- fail "CNPG initdb database/owner must match postgresql.database/username" }}

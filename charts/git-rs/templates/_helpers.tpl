@@ -1,5 +1,7 @@
 {{- define "git-rs.fullname" -}}
-{{- default (printf "%s-%s" .Release.Name (default .Chart.Name .Values.nameOverride)) .Values.fullnameOverride | trunc 48 | trimSuffix "-" -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- $fullname := ternary .Release.Name (printf "%s-%s" .Release.Name $name) (eq .Release.Name $name) -}}
+{{- default $fullname .Values.fullnameOverride | trunc 48 | trimSuffix "-" -}}
 {{- end -}}
 
 {{- define "git-rs.selectorLabels" -}}
@@ -62,6 +64,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+{{- define "git-rs.defaultPgEnabled" -}}
+{{- if and .Values.cnpg.enabled (empty .Values.pgClusters) -}}true{{- end -}}
+{{- end -}}
 {{- define "git-rs.pgName" -}}
 {{- default (printf "%s-pg" (include "git-rs.fullname" .)) .Values.cnpg.name -}}
 {{- end -}}
@@ -69,14 +74,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-packs" (include "git-rs.fullname" .)) .Values.objectBucket.name -}}
 {{- end -}}
 {{- define "git-rs.pgPasswordSecret" -}}
-{{- if .Values.cnpg.enabled -}}
+{{- if include "git-rs.defaultPgEnabled" . -}}
 {{ default (printf "%s-app" (include "git-rs.pgName" .)) .Values.postgresql.passwordSecret }}
 {{- else -}}
 {{ required "postgresql.passwordSecret is required for external PostgreSQL" .Values.postgresql.passwordSecret }}
 {{- end -}}
 {{- end -}}
 {{- define "git-rs.pgCASecret" -}}
-{{- if .Values.cnpg.enabled -}}
+{{- if include "git-rs.defaultPgEnabled" . -}}
 {{ default (printf "%s-ca" (include "git-rs.pgName" .)) .Values.postgresql.serverCASecret }}
 {{- else -}}
 {{ required "postgresql.serverCASecret is required for external PostgreSQL" .Values.postgresql.serverCASecret }}
@@ -85,7 +90,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "git-rs.pgEnv" -}}
 - name: PGHOST
-  {{- if .Values.cnpg.enabled }}
+  {{- if include "git-rs.defaultPgEnabled" . }}
   value: {{ default (printf "%s-rw" (include "git-rs.pgName" .)) .Values.postgresql.host | quote }}
   {{- else }}
   value: {{ required "postgresql.host is required for external PostgreSQL" .Values.postgresql.host | quote }}

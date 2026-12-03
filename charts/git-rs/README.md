@@ -56,8 +56,8 @@ GitOps protections in place; annotations do not replace storage retention or bac
 
 ### Two PostgreSQL clusters and a continuous warmer
 
-`pgClusters` is a map of names to database, owner and CNPG spec. Each entry uses the same
-`templates/cnpg.yaml`; disable the implicit `cnpg` cluster when using the map. The example runs
+`pgClusters` is a map of names to database, owner and CNPG spec. It replaces the optional
+implicit `cnpg` cluster; the chart does not install an operator. The example runs
 three instances of `git-source` and three of `git-cache` (required host anti-affinity, synchronous
 `ANY 1` in each). The single application `ClusterIP` selects only the three `serving` pods.
 `git-rs-warmer` is a separate, one-replica `Recreate` Deployment. Each backend and the warmer
@@ -76,14 +76,14 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    git_rs_warm` and a `password`; the **source** Cluster creates the matching `LOGIN NOINHERIT`
    role. Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.0-rc.3` or later OCI release. The package pins the matching server
+3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.0-rc.3 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.0-rc.4 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
@@ -92,7 +92,9 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    post-install hook waiting on a pod that itself needs migrations. On an existing older database
    run the appropriate explicit migrations with compatible writers quiesced before upgrading.
 4. Create the actual repository and grant the configured Git principal at least read access
-   through normal administration. If its UUID was assigned at creation, bind the warm RGW key to
+   through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
+   for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
+   If its UUID was assigned at creation, bind the warm RGW key to
    that prefix now. Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
    `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
@@ -214,6 +216,11 @@ The fixture sets `migration.podAnnotations.sidecar.istio.io/inject` to the strin
 alive. Its PostgreSQL connection still verifies TLS independently of the mesh.
 
 ### Breaking values migration
+
+With `rc.4`, an install whose Helm release is named `git-rs` uses `git-rs` as the
+resource name without an override. For an older installation using the inferred
+`git-rs-git-rs` name, set `fullnameOverride: git-rs-git-rs` before upgrading to
+keep the existing resource identities.
 
 The previous `rookCeph` values API is removed and rejected. Migrate application claims to
 `objectBucket` and set an explicit `s3.endpoint`. Storage platform resources must be managed

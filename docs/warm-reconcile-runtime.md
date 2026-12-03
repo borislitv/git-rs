@@ -220,6 +220,9 @@ schema is supported. Existing earlier schemas require an explicit migration. The
 [`repository-ha` Helm profile](../charts/git-rs/examples/repository-ha.yaml) automates first
 installation and checks both databases before starting `serve`.
 
+The slug `/` selects the exact repository served at the Smart HTTP origin root.
+It does not grant discovery or access to any named repository.
+
 Each sweep lists all `refs/heads/*` visible to the bound principal. Each reachable commit
 contributes at most once to each exact byte path it changes relative to its first parent (a root
 is compared to the empty tree); the walk follows **all** parents. Renames do not join names. A
