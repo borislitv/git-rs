@@ -111,7 +111,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "git-rs.s3Env" -}}
 - name: GIT_RS_S3_ENDPOINT
-  value: {{ required "s3.endpoint is required (explicit HTTPS endpoint)" .Values.s3.endpoint | quote }}
+  value: {{ required "s3.endpoint is required" .Values.s3.endpoint | quote }}
+{{- if .Values.s3.allowInClusterHttp }}
+- name: GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP
+  value: "1"
+{{- end }}
 - name: GIT_RS_S3_REGION
   value: {{ .Values.s3.region | quote }}
 - name: GIT_RS_S3_BUCKET

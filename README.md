@@ -56,26 +56,28 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
 
 ## Releases and Helm
 
-This branch prepares **0.1.0-rc.3**. Its [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
+This branch prepares **0.1.0-rc.4**, with opt-in direct access to an existing
+HTTP-only Kubernetes S3 Service. The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and runs a single repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-The latest published prerelease is **0.1.0-rc.2**:
+The latest published prerelease is **0.1.0-rc.3**:
 
 | Artifact | Location |
 | --- | --- |
-| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.2` |
+| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.3` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.2
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.2
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,
 Barman ObjectStore/ScheduledBackup and a namespaced ObjectBucketClaim. Ceph, RGW, its bucket
 StorageClass, operators and CRDs are existing platform infrastructure, not installed by this chart.
-Configure the HTTPS S3 endpoint explicitly and use a platform-managed Retain bucket class.
+Configure the S3 endpoint explicitly and use a platform-managed Retain bucket class.
+HTTPS remains the default.
 
 - [Chart configuration and installation](charts/git-rs/README.md).
 - [CNPG + existing Ceph/RGW bucket provisioning example](charts/git-rs/values-example.yaml).

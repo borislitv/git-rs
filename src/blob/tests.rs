@@ -365,6 +365,91 @@ fn malformed_or_recursive_policy_responses_fail_closed() {
 }
 
 #[test]
+fn cluster_http_is_explicit_and_limited_to_source_service_dns() {
+    let service = "http://objects.storage.svc.cluster.local:80";
+    for (endpoint, opt_in, dev, cache, accepted) in [
+        (service, true, false, false, true),
+        (service, false, false, false, false),
+        (service, false, true, false, false),
+        (service, true, false, true, false),
+        ("http://objects.example.invalid", true, false, false, false),
+        ("http://objects.storage.svc", true, false, false, false),
+        (
+            "http://objects.storage.svc.cluster.local.example.invalid",
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "http://-objects.storage.svc.cluster.local",
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "http://objects.storage.svc.cluster.local/path",
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "http://objects.storage.svc.cluster.local?query",
+            true,
+            false,
+            false,
+            false,
+        ),
+        ("http://127.0.0.1:8000", true, false, false, false),
+        ("http://127.0.0.1:8000", false, true, false, true),
+        ("https://objects.example.invalid", false, false, false, true),
+    ] {
+        let prefix = if cache {
+            "GIT_RS_CACHE_S3_"
+        } else {
+            "GIT_RS_S3_"
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--ignored", "--exact", "blob::tests::isolated_s3_endpoint"])
+            .env_clear()
+            .env(format!("{prefix}ENDPOINT"), endpoint)
+            .env(format!("{prefix}BUCKET"), "test-bucket")
+            .env(format!("{prefix}ACCESS_KEY"), "synthetic-access")
+            .env(format!("{prefix}SECRET_KEY"), "synthetic-secret")
+            .env("GIT_RS_TEST_S3_CACHE", u8::from(cache).to_string())
+            .env("GIT_RS_TEST_S3_ACCEPTED", u8::from(accepted).to_string());
+        if opt_in {
+            child.env("GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP", "1");
+        }
+        if dev {
+            child.env("GIT_RS_DEV_HTTP", "1");
+        }
+        let result = child.output().unwrap();
+        assert!(
+            result.status.success(),
+            "endpoint={endpoint} opt_in={opt_in} dev={dev} cache={cache}: {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "entry point for isolated S3 configuration"]
+fn isolated_s3_endpoint() {
+    let result = match std::env::var("GIT_RS_TEST_S3_CACHE").unwrap().as_str() {
+        "0" => Store::from_env(),
+        "1" => Store::from_cache_env(),
+        _ => panic!("missing S3 fixture mode"),
+    };
+    let accepted = std::env::var("GIT_RS_TEST_S3_ACCEPTED").unwrap() == "1";
+    assert_eq!(result.is_ok(), accepted, "{:?}", result.err());
+}
+
+#[test]
 #[ignore = "entry point for the isolated TLS fixture"]
 fn isolated_tls_client() {
     let expected = std::env::var("GIT_RS_TEST_TLS_SUCCESS").unwrap() == "1";

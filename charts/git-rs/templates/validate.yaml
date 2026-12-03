@@ -1,3 +1,17 @@
+{{- $s3 := .Values.s3 }}
+{{- if $s3.allowInClusterHttp }}
+{{- $label := "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" }}
+{{- $service := printf `^http://%s\.%s\.svc\.cluster\.local(:[1-9][0-9]{0,4})?/?$` $label $label }}
+{{- $port := regexFind `:[0-9]+/?$` $s3.endpoint | trimPrefix ":" | trimSuffix "/" | int }}
+{{- if or (not (regexMatch $service $s3.endpoint)) (gt $port 65535) }}
+{{- fail "s3.endpoint must be an HTTP Kubernetes Service URL when s3.allowInClusterHttp is enabled" }}
+{{- end }}
+{{- if $s3.caSecret }}
+{{- fail "s3.caSecret requires HTTPS and cannot be set with s3.allowInClusterHttp" }}
+{{- end }}
+{{- else if hasPrefix "http://" $s3.endpoint }}
+{{- fail "s3.endpoint requires HTTPS unless s3.allowInClusterHttp is enabled" }}
+{{- end }}
 {{- if gt (add (int .Values.cpu.concurrency) (int .Values.cpu.waiters)) 4 }}
 {{- fail "cpu.concurrency + cpu.waiters must be at most four" }}
 {{- end }}

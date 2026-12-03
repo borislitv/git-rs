@@ -123,6 +123,7 @@ def repository_ha_contracts(helm):
         assert env["PGHOST"] == "git-source-rw" and env["GIT_RS_CACHE_PGHOST"] == "git-cache-rw"
         assert env["PGPASSWORD"]["secretKeyRef"]["name"] == pg_secret
         assert env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"]["name"] == s3_secret
+        assert "GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP" not in env
         assert env["GIT_RS_CACHE_PGPASSWORD"]["secretKeyRef"]["name"] == "git-cache-app"
         assert env["GIT_RS_CACHE_INLINE_BYTES"] == env["GIT_RS_CACHE_MAX_PAYLOAD_BYTES"] == "8388608"
         assert not any(k.startswith("GIT_RS_CACHE_S3_") for k in env)
@@ -164,6 +165,17 @@ def repository_ha_contracts(helm):
         setting = {"name": "GIT_RS_RECEIVE_RESOURCE_PROFILE", "value": "large-bootstrap-v1"}
         backend["env"].remove(setting)
         assert initial == packaged, "the import profile must change only the serving backend"
+        endpoint = "http://objects.storage.svc.cluster.local:80"
+        direct = render(helm, no_route | {"s3": {
+            "endpoint": endpoint, "allowInClusterHttp": True, "caSecret": "", "credentialsSecret": "",
+        }}, file=values, chart=package)
+        for name, secret in (("git-rs", "git-packs"), ("git-rs-warmer", "git-warm-s3")):
+            pod = resource(direct, "Deployment", name)["spec"]["template"]["spec"]
+            env = {e["name"]: e.get("value", e.get("valueFrom")) for e in pod["containers"][0]["env"]}
+            assert env["GIT_RS_S3_ENDPOINT"] == endpoint and env["GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP"] == "1"
+            assert env["GIT_RS_S3_BUCKET"]["configMapKeyRef"] == {"name": "git-packs", "key": "BUCKET_NAME"}
+            assert env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"]["name"] == secret
+            assert "SSL_CERT_FILE" not in env and not any(v["name"] == "s3-ca" for v in pod["volumes"])
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
@@ -458,6 +470,13 @@ def main():
         ({"migration": {"podAnnotations": {"sidecar.istio.io/inject": False}}}, "sidecar.istio.io/inject"),
         ({"image": {"digest": "sha256:bad"}}, "digest"),
         ({"s3": {"endpoint": "http://s3.example.invalid"}}, "endpoint"),
+        ({"s3": {"endpoint": "http://objects.storage.svc.cluster.local"}}, "s3.endpoint"),
+        ({"s3": {"endpoint": "http://s3.example.invalid", "allowInClusterHttp": True}}, "endpoint"),
+        ({"s3": {"allowInClusterHttp": True}}, "s3.allowInClusterHttp"),
+        ({"s3": {"endpoint": "http://obj.store.svc.cluster.local:65536", "allowInClusterHttp": True}},
+         "s3.endpoint"),
+        ({"s3": {"endpoint": "http://obj.store.svc.cluster.local", "allowInClusterHttp": True,
+                 "caSecret": "unused"}}, "s3.caSecret"),
         ({"cnpg": {"enabled": False}}, "postgresql.host is required"),
         ({"s3": {"endpoint": ""}}, "s3.endpoint is required"),
         ({"objectBucket": {"enabled": False}}, "s3.bucket is required"),

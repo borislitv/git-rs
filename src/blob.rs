@@ -25,25 +25,51 @@ pub struct Store {
     secret: String,
 }
 
+fn is_kubernetes_service(host: &str) -> bool {
+    let Some((service, namespace)) = host
+        .strip_suffix(".svc.cluster.local")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    [service, namespace].into_iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    })
+}
+
 impl Store {
     pub fn from_env() -> Result<Self> {
-        Self::from_env_prefix("GIT_RS_S3_")
+        Self::from_env_prefix(
+            "GIT_RS_S3_",
+            std::env::var("GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP").as_deref() == Ok("1"),
+        )
     }
 
     pub(crate) fn from_cache_env() -> Result<Self> {
-        Self::from_env_prefix("GIT_RS_CACHE_S3_")
+        Self::from_env_prefix("GIT_RS_CACHE_S3_", false)
     }
 
-    fn from_env_prefix(prefix: &str) -> Result<Self> {
+    fn from_env_prefix(prefix: &str, allow_service_http: bool) -> Result<Self> {
         let setting = |name: &str| std::env::var(format!("{prefix}{name}"));
         let endpoint = setting("ENDPOINT")?;
         let url = reqwest::Url::parse(&endpoint).map_err(|_| invalid("invalid S3 endpoint"))?;
         let local_http = std::env::var("GIT_RS_DEV_HTTP").as_deref() == Ok("1")
             && url.scheme() == "http"
             && matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
-        if url.scheme() != "https" && !local_http {
+        let service_http = allow_service_http
+            && url.scheme() == "http"
+            && url.path() == "/"
+            && url.port() != Some(0)
+            && url.host_str().is_some_and(is_kubernetes_service);
+        if url.scheme() != "https" && !local_http && !service_http {
             return Err(invalid(
-                "S3 requires HTTPS (loopback development opt-in only)",
+                "S3 requires HTTPS (except opt-in loopback fixtures or source Kubernetes Services)",
             ));
         }
         if !url.username().is_empty()

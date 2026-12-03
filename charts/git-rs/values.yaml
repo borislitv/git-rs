@@ -162,8 +162,10 @@ cnpg:
     spec: {}
 
 s3:
-  # Required explicit HTTPS endpoint of the existing object service.
+  # Required explicit endpoint of the existing object service; HTTPS by default.
   endpoint: ""
+  # Opt in to plaintext to an existing <service>.<namespace>.svc.cluster.local endpoint.
+  allowInClusterHttp: false
   region: us-east-1
   # With objectBucket.enabled, BUCKET_NAME comes from its generated ConfigMap.
   bucket: ""

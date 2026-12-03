@@ -52,8 +52,9 @@ def main():
     (args.directory / "NOTES.md").write_text(
         f"## git-rs {version}\n\n"
         "Experimental stateless Git backend in safe Rust. PostgreSQL owns refs/catalog; "
-        "HTTPS S3 owns immutable native packs. The independent Helm chart has no dependencies "
-        "and renders optional CNPG/Barman resources and an ObjectBucketClaim for existing Ceph. "
+        "S3 owns immutable native packs and requires HTTPS by default. "
+        "The independent Helm chart has no dependencies and renders optional CNPG/Barman resources "
+        "and an ObjectBucketClaim for existing Ceph. "
         "The HA profile bootstraps separate source/cache databases and continuously warms hot paths. "
         "The chart selects this release's runtime by digest.\n\n"
         f"- Image: `{image}@{args.image_digest}` (Linux amd64; tag `{version}`).\n"

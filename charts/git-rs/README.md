@@ -23,7 +23,7 @@ the chart inserts `initdb` with `postgresql.database`/`username`. Explicit `boot
 through for recovery. Supply matching credentials and CA Secret overrides when restoring.
 
 `objectBucket.enabled` defaults to true. The chart creates only a namespaced ObjectBucketClaim;
-the storage platform, bucket class, provisioner and TLS object endpoint already exist. The
+the storage platform, bucket class, provisioner and object endpoint already exist. The
 platform-managed class **must use `reclaimPolicy: Retain`**. The chart cannot verify that policy
 offline: inspect the existing class before installing. It never installs storage infrastructure.
 
@@ -35,11 +35,17 @@ offline: inspect the existing class before installing. It never installs storage
 | `objectBucket.bucketName` | empty | Otherwise use `generateBucketName: <claim>` |
 | `objectBucket.additionalConfig` | `{}` | Provisioner-specific string map in claim spec |
 | `objectBucket.annotations` | `Prune=false,Delete=false` sync option | GitOps deletion protection; Helm keep is always added |
-| `s3.endpoint` | empty, **required** | Explicit HTTPS endpoint with a matching certificate; no endpoint is inferred |
+| `s3.endpoint` | empty, **required** | Explicit S3 endpoint; defaults to requiring HTTPS with a matching certificate |
+| `s3.allowInClusterHttp` | `false` | Allow HTTP only to a source S3 Service at `<service>.<namespace>.svc.cluster.local` |
 
 The claim-generated ConfigMap supplies `BUCKET_NAME`; its same-named Secret supplies
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. `s3.credentialsSecret` can explicitly override
 the credential source. Without a claim, supply `s3.bucket` and `s3.credentialsSecret`.
+
+Set `s3.allowInClusterHttp: true` only for an existing HTTP-only Service on a trusted
+cluster network. Use its fully qualified Service hostname and omit `s3.caSecret`.
+Requests are signed but the connection is not encrypted. This does not change TLS
+verification or the transport policy for separate cache S3 endpoints.
 
 - `cnpg.backup.enabled`: create a Barman ObjectStore/ScheduledBackup and attach its WAL archiver;
   install the plugin separately and provide a nonempty upstream ObjectStore spec. Use a dedicated

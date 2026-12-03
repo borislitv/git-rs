@@ -195,7 +195,8 @@
     "s3": {
       "type": "object", "additionalProperties": false,
       "properties": {
-        "endpoint": {"type": "string", "pattern": "^$|^https://[^\\s]+$"},
+        "endpoint": {"type": "string", "pattern": "^$|^https?://[^\\s]+$"},
+        "allowInClusterHttp": {"type": "boolean"},
         "region": {"type": "string", "minLength": 1},
         "bucket": {"type": "string"},
         "credentialsSecret": {"type": "string"},
