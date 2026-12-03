@@ -357,6 +357,8 @@ jobs:
     needs: preflight
     runs-on: ubuntu-26.04
     timeout-minutes: 35
+    outputs:
+      contracts_artifact_id: ${{ steps.contracts.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -395,6 +397,7 @@ jobs:
       - name: Seal the compiled SQL and candidate contract inputs
         run: python3 -B tests/runtime_gate.py export-contracts --destination .local/runtime-contracts
       - name: Transfer exact compiled contract identities
+        id: contracts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-contracts-${{ github.run_id }}-${{ github.run_attempt }}
@@ -423,9 +426,18 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/python"
           "$RUNNER_TEMP/python/bin/pip" install PyYAML==6.0.3 jsonschema==4.26.0
           printf '%s\n' "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
+      # Retried runtime jobs may reuse successful producers from an earlier attempt.
+      - name: Require exact artifact IDs from both producers
+        env:
+          CONTRACTS_ARTIFACT_ID: ${{ needs.verify.outputs.contracts_artifact_id }}
+          IMAGES_ARTIFACT_ID: ${{ needs.blame-images.outputs.artifact_id }}
+        run: |
+          [[ "$CONTRACTS_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$IMAGES_ARTIFACT_ID" =~ ^[0-9]+$ ]]
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: runtime-contracts-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.verify.outputs.contracts_artifact_id }}
+          merge-multiple: true
           path: .local/runtime-contracts
       - name: Restore executable bits for hash-verified ELF inputs
         run: chmod 0555 .local/runtime-contracts/debug/deps/*
@@ -435,7 +447,8 @@ jobs:
       - name: Download this run's immutable runtime and external oracle handoff
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: blame-images-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.blame-images.outputs.artifact_id }}
+          merge-multiple: true
           path: .local/blame-images
       - name: Verify image identities and fetch pinned disposable dependencies
         run: |
