@@ -1,0 +1,7 @@
+{{- range .Values.extraObjects }}
+{{- if has .kind (list "Secret" "List" "SecretList") }}
+{{- fail "extraObjects accepts individual non-Secret objects; use a credential operator" }}
+{{- end }}
+---
+{{ toYaml . }}
+{{- end }}

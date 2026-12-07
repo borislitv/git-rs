@@ -9,6 +9,8 @@ image:
   digest: "" # The packaged release already carries its verified runtime digest.
   pullPolicy: IfNotPresent
 imagePullSecrets: []
+# Additional Kubernetes objects, rendered literally. Use operator resources, not Secrets with credentials.
+extraObjects: []
 
 service:
   type: ClusterIP
@@ -131,6 +133,7 @@ repositoryWarmer:
   principal: ""
   sourceRole: git_rs_warm
   pgSecret: ""
+  pgClientCertSecret: "" # Alternative to pgSecret: a TLS Secret with tls.crt and tls.key.
   s3Secret: ""
   minCommits: 1000 # Strictly more than this many distinct reachable commits.
   intervalSeconds: 60

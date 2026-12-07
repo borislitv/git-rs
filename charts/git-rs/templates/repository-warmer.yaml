@@ -1,10 +1,13 @@
 {{- if .Values.repositoryWarmer.enabled }}
 {{- $w := .Values.repositoryWarmer }}
+{{- if eq (empty $w.pgSecret) (empty $w.pgClientCertSecret) }}
+{{- fail "set exactly one of repositoryWarmer.pgSecret and repositoryWarmer.pgClientCertSecret" }}
+{{- end }}
 {{- $v := deepCopy .Values }}
 {{- $_ := set $v.postgresql "username" $w.sourceRole }}
-{{- $_ := set $v.postgresql "passwordSecret" (required "set repositoryWarmer.pgSecret" $w.pgSecret) }}
+{{- $_ := set $v.postgresql "passwordSecret" $w.pgSecret }}
 {{- $_ := set $v.s3 "credentialsSecret" (required "set repositoryWarmer.s3Secret" $w.s3Secret) }}
-{{- $worker := dict "Values" $v "Chart" .Chart "Release" .Release }}
+{{- $worker := dict "Values" $v "Chart" .Chart "Release" .Release "pgClientCertSecret" $w.pgClientCertSecret }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,6 +32,24 @@ spec:
       {{- end }}
       initContainers:
         {{- include "ha.signerInit" . | nindent 8 }}
+        {{- if $w.pgClientCertSecret }}
+        - name: prepare-source-client
+          image: {{ include "git-rs.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              umask 077
+              openssl pkcs8 -topk8 -nocrypt -in /cert-input/tls.key -out /cert-output/tls.key
+              cp /cert-input/tls.crt /cert-output/tls.crt
+          securityContext: {{- include "ha.restricted" . | nindent 12 }}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - {name: source-client-cert, mountPath: /cert-input, readOnly: true}
+            - {name: source-client-pkcs8, mountPath: /cert-output}
+        {{- end }}
       containers:
         - name: warmer
           image: {{ include "git-rs.image" . | quote }}
@@ -48,6 +69,9 @@ spec:
           volumeMounts:
             {{- include "ha.signedMounts" . | nindent 12 }}
             - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
+            {{- if $w.pgClientCertSecret }}
+            - {name: source-client-pkcs8, mountPath: /etc/git-rs/source-client, readOnly: true}
+            {{- end }}
             {{- if .Values.s3.caSecret }}
             - {name: s3-ca, mountPath: /etc/git-rs/s3-ca, readOnly: true}
             {{- end }}
@@ -55,6 +79,15 @@ spec:
         {{- include "ha.signerVolumes" . | nindent 8 }}
         {{- include "ha.cacheCA" . | nindent 8 }}
         {{- include "ha.sourceCA" . | nindent 8 }}
+        {{- with $w.pgClientCertSecret }}
+        - name: source-client-cert
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 416 # 0640, readable by the Pod fsGroup
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        - name: source-client-pkcs8
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
         {{- if .Values.s3.caSecret }}
         - name: s3-ca
           secret: {secretName: {{ .Values.s3.caSecret }}, items: [{key: {{ .Values.s3.caKey }}, path: ca.crt}]}

@@ -184,6 +184,45 @@ def repository_ha_contracts(helm):
             "git-cache", "git-source"]
         init, = resource(root_docs, "Job")["spec"]["template"]["spec"]["initContainers"]
         assert init["args"] == ["init-source", "git_rs_warm", "/", "alice"]
+        issuer = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "DatabaseRole",
+                  "metadata": {"name": "warm-login"}, "spec": {
+                      "cluster": {"name": "git-source"}, "name": "git_rs_warm", "login": True,
+                      "inherit": False, "disablePassword": True, "clientCertificate": {"enabled": True}}}
+        generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                     "metadata": {"name": "external-credentials"}, "spec": {
+                         "target": {"template": {"data": {"key": "{{ .generated }}"}}}}}
+        cert_values = root_values | {
+            "repositoryWarmer": {"repository": "/", "pgSecret": "",
+                                 "pgClientCertSecret": "warm-login-client-cert"},
+            "extraObjects": [issuer, generated],
+        }
+        certificate = render(helm, cert_values, file=values, chart=package, release="git-rs")
+        assert resource(certificate, "DatabaseRole") == issuer
+        assert resource(certificate, "ExternalSecret") == generated
+        assert resource(certificate, "Deployment", "git-rs") == resource(root_docs, "Deployment", "git-rs")
+        new_bootstrap = resource(certificate, "Job")
+        assert new_bootstrap["metadata"]["name"] != resource(root_docs, "Job")["metadata"]["name"]
+        assert new_bootstrap["spec"] == resource(root_docs, "Job")["spec"]
+        warm_pod = resource(certificate, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]
+        warm_env = {e["name"]: e.get("value", e.get("valueFrom")) for e in warm_pod["containers"][0]["env"]}
+        assert "PGPASSWORD" not in warm_env
+        assert warm_env["PGSSLMODE"] == "verify-full" and warm_env["PGUSER"] == "git_rs_warm"
+        assert warm_env["PGSSLCERT"] == "/etc/git-rs/source-client/tls.crt"
+        assert warm_env["PGSSLKEY"] == "/etc/git-rs/source-client/tls.key"
+        assert warm_env["GIT_RS_CACHE_PGPASSWORD"]["secretKeyRef"]["name"] == "git-cache-app"
+        assert warm_env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"]["name"] == "git-warm-s3"
+        convert, = [c for c in warm_pod["initContainers"] if c["name"] == "prepare-source-client"]
+        assert convert["image"] == warm_pod["containers"][0]["image"] and convert["securityContext"]["readOnlyRootFilesystem"]
+        volumes = {v["name"]: v for v in warm_pod["volumes"]}
+        assert volumes["source-client-cert"]["secret"]["secretName"] == "warm-login-client-cert"
+        assert volumes["source-client-pkcs8"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "1Mi"}
+        for pg_secret, cert_secret in (("git-warm-pg", "warm-login-client-cert"), ("", "")):
+            auth = root_values["repositoryWarmer"] | {"pgSecret": pg_secret, "pgClientCertSecret": cert_secret}
+            render(helm, root_values | {"repositoryWarmer": auth}, file=values, chart=package,
+                   error="exactly one of repositoryWarmer.pgSecret and repositoryWarmer.pgClientCertSecret")
+        for kind in ("Secret", "List", "SecretList"):
+            render(helm, {"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
+                   error="extraObjects")
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
@@ -191,7 +230,7 @@ def repository_ha_contracts(helm):
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
         render(helm, profile | override, file=values, error=message)
-    return docs
+    return docs, certificate
 
 
 def maintenance_contracts(helm):
@@ -262,6 +301,7 @@ def validate_operator_schemas(profiles):
     # Explicit opt-in network contract test against pinned public operator CRDs.
     sources = [
         "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.1/config/crd/bases/postgresql.cnpg.io_clusters.yaml",
+        "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.1/config/crd/bases/postgresql.cnpg.io_databaseroles.yaml",
         "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.1/config/crd/bases/postgresql.cnpg.io_scheduledbackups.yaml",
         "https://raw.githubusercontent.com/cloudnative-pg/plugin-barman-cloud/v0.15.1/config/crd/bases/barmancloud.cnpg.io_objectstores.yaml",
         "https://raw.githubusercontent.com/rook/rook/v1.21.1/deploy/examples/crds.yaml",
@@ -283,7 +323,7 @@ def validate_operator_schemas(profiles):
             if key in schemas:
                 jsonschema.Draft4Validator(schemas[key]).validate(doc)
                 checked.add(doc["kind"])
-    assert {"Cluster", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"} <= checked, checked
+    assert {"Cluster", "DatabaseRole", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"} <= checked, checked
     print("Operator CRD schemas passed: " + ", ".join(sorted(checked)))
 
 
@@ -513,9 +553,9 @@ def main():
     ]
     for values, message in invalid:
         render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 4} invalid profiles rejected")
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 6} invalid profiles rejected")
     if args.operator_schemas:
-        validate_operator_schemas([defaults, routed, backed_up, repository_ha])
+        validate_operator_schemas([defaults, routed, backed_up, *repository_ha])
 
 
 if __name__ == "__main__":

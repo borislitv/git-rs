@@ -8,10 +8,15 @@
 {{- fail "repositoryWarmer requires separate source/cache clusters and dedicated read-only source credentials" }}
 {{- end }}
 {{- $pod := include "git-rs.bootstrapPod" . }}
+{{- $identity := $pod }}
+{{- with $w.pgClientCertSecret }}
+{{- /* A change of source role provisioning can make a previously failed bootstrap runnable. */ -}}
+{{- $identity = printf "%s\nclientCertificateSecret:%s" $pod . }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "git-rs.fullname" . | trunc 42 | trimSuffix "-" }}-init-{{ sha256sum $pod | trunc 12 }}
+  name: {{ include "git-rs.fullname" . | trunc 42 | trimSuffix "-" }}-init-{{ sha256sum $identity | trunc 12 }}
 spec:
   backoffLimit: 12
   activeDeadlineSeconds: 1200

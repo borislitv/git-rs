@@ -35,7 +35,7 @@
         "repository":{"type":"string","maxLength":200,"pattern":"^($|/|[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*)$"},
         "principal":{"type":"string"},
         "sourceRole":{"type":"string","pattern":"^[a-z_][a-z0-9_]{0,62}$"},
-        "pgSecret":{"type":"string"},"s3Secret":{"type":"string"},
+        "pgSecret":{"type":"string"},"pgClientCertSecret":{"type":"string"},"s3Secret":{"type":"string"},
         "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
         "intervalSeconds":{"type":"integer","minimum":1,"maximum":3600},
         "segmentEdges":{"type":"integer","minimum":1,"maximum":16384},
@@ -60,6 +60,10 @@
       }
     },
     "imagePullSecrets": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string", "minLength": 1}}, "additionalProperties": false}},
+    "extraObjects": {"type":"array","items":{"type":"object","required":["apiVersion","kind","metadata"],"properties":{
+      "apiVersion":{"type":"string","minLength":1},"kind":{"type":"string","minLength":1,"not":{"enum":["Secret","List","SecretList"]}},
+      "metadata":{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}
+    }}},
     "service": {
       "type": "object", "additionalProperties": false,
       "properties": {

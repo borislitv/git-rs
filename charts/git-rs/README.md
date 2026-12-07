@@ -72,9 +72,10 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
 2. Provision `git-http` (`credentials`), `git-rgw-ca` (`ca.crt`), `git-source-s3`,
    `git-pg-backup-s3`, and `git-warm-s3` (the two `AWS_*` keys used by OBC). The warm key gets
    only `GetObject` on `repos/<repository-UUID>/operations/*` in the source bucket. CNPG creates
-   both app and CA Secrets. Supply `git-warm-pg` as `kubernetes.io/basic-auth` with `username:
-   git_rs_warm` and a `password`; the **source** Cluster creates the matching `LOGIN NOINHERIT`
-   role. Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
+   both app and CA Secrets. In password mode, supply `git-warm-pg` as `kubernetes.io/basic-auth`
+   with `username: git_rs_warm` and a `password`; the **source** Cluster creates the matching
+   `LOGIN NOINHERIT` role. Alternatively use [an operator-issued client certificate](#warmer-client-certificates).
+   Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
 3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
@@ -94,8 +95,8 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
 4. Create the actual repository and grant the configured Git principal at least read access
    through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
    for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
-   If its UUID was assigned at creation, bind the warm RGW key to
-   that prefix now. Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
+   Bind the warm RGW key to the UUID assigned at creation before publishing packs.
+   Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
    `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
    (default 256, range 1–16384). Use smaller windows if expensive historical revisions
@@ -106,6 +107,56 @@ All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this
 (8 MiB per payload, not per response). The example sets a 24-hour TTL, 20 GiB and 500,000 rows;
 measure whether every hot path fits those quotas and the sweep interval for your repository.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
+
+#### Warmer client certificates
+
+With `0.1.0-rc.5` or later, set exactly one of `repositoryWarmer.pgSecret` and
+`repositoryWarmer.pgClientCertSecret` (both default to the empty string). In certificate mode,
+the named Secret is in the release namespace and must contain `tls.crt` and `tls.key`. Issue
+the certificate for `repositoryWarmer.sourceRole` and configure the source PostgreSQL server
+to authenticate that login with `cert`. Keep the source server CA and hostname verification
+in place. Serving, bootstrap, and the warmer's cache connection still use their usual passwords.
+
+For example, with CNPG `DatabaseRole` support, this overlay can be applied on top of
+`examples/repository-ha.yaml` in the same namespace as the source Cluster:
+
+```yaml
+repositoryWarmer:
+  pgSecret: ""
+  pgClientCertSecret: git-rs-warm-client-cert
+pgClusters:
+  git-source:
+    spec:
+      managed: {roles: []}
+      postgresql:
+        pg_hba: ["hostssl git_rs git_rs_warm all cert"]
+extraObjects:
+  - apiVersion: postgresql.cnpg.io/v1
+    kind: DatabaseRole
+    metadata: {name: git-rs-warm}
+    spec:
+      cluster: {name: git-source}
+      name: git_rs_warm
+      login: true
+      inherit: false
+      disablePassword: true
+      clientCertificate: {enabled: true}
+```
+
+Manage the login through one API only. The init container converts the operator's key to
+PKCS#8 in a private memory-backed volume. Recreate the warmer pod after certificate rotation,
+before the old copy expires; the init container snapshots the certificate at pod startup.
+Switching to certificate mode also changes the bootstrap Job name so that a previously failed
+Job does not prevent initialization with the new role provisioning.
+
+#### Additional operator resources
+
+`extraObjects` is an optional list of Kubernetes objects (default `[]`). The chart renders each
+object literally, preserving expressions like `{{ .generated }}` for the operator that consumes
+it. Supply `apiVersion`, `kind` and `metadata.name`; omit `metadata.namespace` for the release's
+namespace, or set it explicitly for resources in another namespace. Operators and CRDs must
+already be installed. Direct `Secret` and list wrapper objects are not accepted. Use only references
+and non-secret configuration; do not put credential material in values.
 
 ### Durability is not failover proof
 
