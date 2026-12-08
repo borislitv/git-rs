@@ -101,16 +101,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.postgresql.database | quote }}
 - name: PGUSER
   value: {{ .Values.postgresql.username | quote }}
-{{- if .pgClientCertSecret }}
-- {name: PGSSLCERT, value: /etc/git-rs/source-client/tls.crt}
-- {name: PGSSLKEY, value: /etc/git-rs/source-client/tls.key}
-{{- else }}
 - name: PGPASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ include "git-rs.pgPasswordSecret" . }}
       key: {{ .Values.postgresql.passwordKey }}
-{{- end }}
 - name: PGSSLMODE
   value: verify-full
 - name: PGTARGETSESSIONATTRS

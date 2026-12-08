@@ -173,12 +173,13 @@ pub fn migrate() -> Result<()> {
 
 /// First installation. An existing older schema needs an explicit upgrade;
 /// normal startup and repository scans never perform DDL.
-pub fn initialize_repository_warmer(role: &str, slug: &str, principal: &str) -> Result<()> {
-    if role.is_empty()
-        || role.len() > 63
-        || !role
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &str) -> Result<()> {
+    if let Some(role) = role
+        && (role.is_empty()
+            || role.len() > 63
+            || !role
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
     {
         return Err(invalid("invalid repository warm role"));
     }
@@ -188,8 +189,17 @@ pub fn initialize_repository_warmer(role: &str, slug: &str, principal: &str) -> 
         migrate()?;
     }
     source_initialized()?;
-    // Only this explicitly configured non-owner login is allowed to discover.
-    // The Git principal's separate repository permission remains mandatory.
+    // Sharing the application login is explicit and needs no grants. Discovery
+    // still requires repository access for the configured Git principal.
+    let Some(role) = role else {
+        sql(&format!(
+            "INSERT INTO git_rs.warm_repositories(worker,slug,principal) VALUES(session_user,{},{})
+             ON CONFLICT(worker) DO UPDATE SET slug=EXCLUDED.slug,principal=EXCLUDED.principal;",
+            text(slug),
+            text(principal)
+        ))?;
+        return Ok(());
+    };
     let worker = text(role);
     sql(&format!("BEGIN;
         DO $guard$ BEGIN

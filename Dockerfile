@@ -16,7 +16,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
        build-essential ca-certificates curl xz-utils libssl-dev pkg-config \
        libcurl4-openssl-dev libexpat1-dev zlib1g-dev gettext \
-        coreutils gnu-coreutils openssh-server openssl tini libcurl4t64 libexpat1 libssl3t64 zlib1g perl \
+       coreutils gnu-coreutils openssh-server tini libcurl4t64 libexpat1 libssl3t64 zlib1g perl \
        python3 python3-venv postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
      && rm -f /etc/ssh/ssh_host_* \
@@ -28,7 +28,7 @@ FROM codec-base AS runtime-base
 RUN apt-mark showmanual > /tmp/manual-packages \
     && xargs -r apt-mark auto < /tmp/manual-packages \
     && apt-mark manual ca-certificates coreutils gnu-coreutils libcurl4t64 libexpat1 \
-        libssl3t64 zlib1g openssh-server openssl tini libgcc-s1 passwd \
+        libssl3t64 zlib1g openssh-server tini libgcc-s1 passwd \
     && DEBIAN_FRONTEND=noninteractive apt-get --no-download autoremove --purge -y \
     && rm /tmp/manual-packages \
     && dpkg-query -W -f='${Package}\t${Version}\n' libc6 libc-bin libssl3t64 > /tmp/abi-packages.tsv \

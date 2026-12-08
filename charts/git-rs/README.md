@@ -74,7 +74,7 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    only `GetObject` on `repos/<repository-UUID>/operations/*` in the source bucket. CNPG creates
    both app and CA Secrets. In password mode, supply `git-warm-pg` as `kubernetes.io/basic-auth`
    with `username: git_rs_warm` and a `password`; the **source** Cluster creates the matching
-   `LOGIN NOINHERIT` role. Alternatively use [an operator-issued client certificate](#warmer-client-certificates).
+   `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
 3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
@@ -95,7 +95,7 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
 4. Create the actual repository and grant the configured Git principal at least read access
    through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
    for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
-   Bind the warm RGW key to the UUID assigned at creation before publishing packs.
+   If using a separate warm RGW key, bind it to the UUID assigned at creation before publishing packs.
    Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
    `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
@@ -108,46 +108,34 @@ All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this
 measure whether every hot path fits those quotas and the sweep interval for your repository.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
 
-#### Warmer client certificates
+#### Reuse application credentials
 
-With `0.1.0-rc.5` or later, set exactly one of `repositoryWarmer.pgSecret` and
-`repositoryWarmer.pgClientCertSecret` (both default to the empty string). In certificate mode,
-the named Secret is in the release namespace and must contain `tls.crt` and `tls.key`. Issue
-the certificate for `repositoryWarmer.sourceRole` and configure the source PostgreSQL server
-to authenticate that login with `cert`. Keep the source server CA and hostname verification
-in place. Serving, bootstrap, and the warmer's cache connection still use their usual passwords.
+With `0.1.0-rc.5` or later, set `repositoryWarmer.useAppCredentials: true` (default `false`)
+to use the same PostgreSQL and S3 Secret references as `serve`. With CNPG and an object bucket
+claim this can use the generated `<source>-app`, `<cache>-app` and claim Secrets directly.
+PostgreSQL still verifies the server certificate. The warmer has the application's source
+database and bucket permissions; use this mode only when both workloads are equally trusted.
+The configured repository and Git principal still limit what the warmer processes.
 
-For example, with CNPG `DatabaseRole` support, this overlay can be applied on top of
-`examples/repository-ha.yaml` in the same namespace as the source Cluster:
+To enable this mode over `examples/repository-ha.yaml`, clear the separate warmer Secrets
+and source role configuration. Clear `s3.credentialsSecret` to use the claim Secret:
 
 ```yaml
 repositoryWarmer:
+  useAppCredentials: true
   pgSecret: ""
-  pgClientCertSecret: git-rs-warm-client-cert
+  s3Secret: ""
+s3:
+  credentialsSecret: ""
 pgClusters:
   git-source:
     spec:
       managed: {roles: []}
-      postgresql:
-        pg_hba: ["hostssl git_rs git_rs_warm all cert"]
-extraObjects:
-  - apiVersion: postgresql.cnpg.io/v1
-    kind: DatabaseRole
-    metadata: {name: git-rs-warm}
-    spec:
-      cluster: {name: git-source}
-      name: git_rs_warm
-      login: true
-      inherit: false
-      disablePassword: true
-      clientCertificate: {enabled: true}
 ```
 
-Manage the login through one API only. The init container converts the operator's key to
-PKCS#8 in a private memory-backed volume. Recreate the warmer pod after certificate rotation,
-before the old copy expires; the init container snapshots the certificate at pod startup.
-Switching to certificate mode also changes the bootstrap Job name so that a previously failed
-Job does not prevent initialization with the new role provisioning.
+`repositoryWarmer.sourceRole` only applies to the dedicated login mode. The shared mode
+changes the bootstrap Job name because its arguments change. Recreate the consuming pods
+after a password or S3 key rotation if they take those values from Secret-backed environment variables.
 
 #### Additional operator resources
 

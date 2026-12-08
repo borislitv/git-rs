@@ -131,9 +131,9 @@ repositoryWarmer:
   enabled: false
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.
   principal: ""
+  useAppCredentials: false # Opt in to the serving application's PostgreSQL and S3 credentials.
   sourceRole: git_rs_warm
   pgSecret: ""
-  pgClientCertSecret: "" # Alternative to pgSecret: a TLS Secret with tls.crt and tls.key.
   s3Secret: ""
   minCommits: 1000 # Strictly more than this many distinct reachable commits.
   intervalSeconds: 60

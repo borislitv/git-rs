@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Push and clone one synthetic commit at / using the exact Git-free release image."""
+"""Push, clone and warm a tiny repository at / on the exact Git-free release image."""
 import argparse
 import base64
 from contextlib import ExitStack
@@ -20,11 +20,17 @@ BUCKET = "release-smoke"
 PAYLOAD = b"synthetic release smoke\n"
 
 
+def dispose(container):
+    # Give the fixture's entrypoint time to exit and reap its children before removal.
+    run(["docker", "stop", "--time", "5", container], timeout=30)
+    run(["docker", "rm", "-v", container], timeout=30)
+
+
 def start(stack, network, image, options, *arguments):
     container = run(["docker", "create", "--pull=never", "--network", network,
                      "--cpus", "2", "--memory", "768m", "--pids-limit", "128",
                      *options, image, *arguments]).stdout.decode().strip()
-    stack.callback(run, ["docker", "rm", "-fv", container], timeout=30)
+    stack.callback(dispose, container)
     run(["docker", "start", container])
     return container
 
@@ -64,9 +70,10 @@ def push_and_clone(directory, listener, token):
     source, clone = directory / "source", directory / "clone"
     remote = f"http://127.0.0.1:{listener}/"
     git("init", "--quiet", "-b", "main", source)
-    (source / "file.txt").write_bytes(PAYLOAD)
-    git("-C", source, "add", "file.txt")
-    git("-C", source, "commit", "--quiet", "-m", "Synthetic release smoke")
+    for data in (b"first revision\n", PAYLOAD):
+        (source / "file.txt").write_bytes(data)
+        git("-C", source, "add", "file.txt")
+        git("-C", source, "commit", "--quiet", "-m", "Synthetic release smoke")
     git("-C", source, "push", "--quiet", remote, "HEAD:refs/heads/main")
     git("clone", "--quiet", "--single-branch", "-b", "main", remote, clone)
     assert git("-C", clone, "rev-parse", "HEAD") == git("-C", source, "rev-parse", "HEAD")
@@ -75,7 +82,7 @@ def push_and_clone(directory, listener, token):
 
 def smoke(image):
     env = {
-        "PGHOST": "postgres", "PGUSER": "postgres", "PGDATABASE": "git_rs",
+        "PGHOST": "postgres", "PGUSER": "git_rs", "PGDATABASE": "git_rs",
         "PGPASSWORD": secrets.token_hex(24), "PGSSLMODE": "verify-full",
         "PGSSLROOTCERT": "/fixture/postgres.crt",
         "GIT_RS_S3_ENDPOINT": f"http://{S3_HOST}:7070", "GIT_RS_S3_BUCKET": BUCKET,
@@ -93,16 +100,30 @@ def smoke(image):
         network = run(["docker", "network", "create", f"git-rs-smoke-{uuid.uuid4().hex}"]).stdout.decode().strip()
         stack.callback(run, ["docker", "network", "rm", network])
         pg = start(stack, network, PG_IMAGE, [
-            "--network-alias", "postgres", "-e", "POSTGRES_DB=git_rs",
-            "-e", f"POSTGRES_PASSWORD={env['PGPASSWORD']}", "--tmpfs", "/var/lib/postgresql:rw,size=256m",
+            "--network-alias", "postgres", "-e", f"POSTGRES_PASSWORD={secrets.token_hex(24)}",
+            "--tmpfs", "/var/lib/postgresql:rw,size=256m",
             *cert_mount, "--mount", f"type=bind,src={key},dst=/fixture/postgres.key,readonly",
             "--entrypoint", "/bin/sh",
         ], "-ec", "install -o postgres -g postgres -m 0600 /fixture/postgres.key /tmp/postgres.key\n"
                    "exec docker-entrypoint.sh postgres -c ssl=on "
                    "-c ssl_cert_file=/fixture/postgres.crt -c ssl_key_file=/tmp/postgres.key")
         wait_for(lambda: run(["docker", "exec", pg, "pg_isready", "-h", "127.0.0.1",
-                              "-U", "postgres", "-d", "git_rs"], ok=False).returncode == 0,
+                              "-U", "postgres", "-d", "postgres"], ok=False).returncode == 0,
                  "disposable PostgreSQL")
+        cache_password = secrets.token_hex(24)
+        run(["docker", "exec", "-i", pg, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "postgres"],
+            input=(f"CREATE ROLE git_rs LOGIN PASSWORD '{env['PGPASSWORD']}';\n"
+                   f"CREATE ROLE git_rs_cache LOGIN PASSWORD '{cache_password}';\n"
+                   "CREATE DATABASE git_rs OWNER git_rs;\n"
+                   "CREATE DATABASE git_rs_cache OWNER git_rs_cache;\n").encode())
+        env.update(
+            GIT_RS_CACHE_PGHOST=env["PGHOST"], GIT_RS_CACHE_PGSSLMODE=env["PGSSLMODE"],
+            GIT_RS_CACHE_PGSSLROOTCERT=env["PGSSLROOTCERT"],
+            GIT_RS_CACHE_PGUSER="git_rs_cache", GIT_RS_CACHE_PGDATABASE="git_rs_cache",
+            GIT_RS_CACHE_PGPASSWORD=cache_password, GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()),
+            GIT_RS_CACHE_OWNER=str(uuid.uuid4()), GIT_RS_CACHE_INLINE_BYTES="8388608",
+            GIT_RS_CACHE_MAX_PAYLOAD_BYTES="8388608",
+        )
         s3 = start(stack, network, S3_IMAGE, [
             "--network-alias", S3_HOST, "-p", "127.0.0.1::7070",
             "-e", f"ROOT_ACCESS_KEY_ID={env['GIT_RS_S3_ACCESS_KEY']}",
@@ -116,8 +137,18 @@ def smoke(image):
                  "disposable signed S3 bucket")
         flags = [part for key, value in env.items() for part in ("--env", f"{key}={value}")]
         cli = ["docker", "run", "--rm", "--pull=never", "--network", network, *flags, *cert_mount, image]
-        run([*cli, "migrate"], timeout=45)
+        for _ in range(2):
+            run([*cli, "init-source", "--use-app-credentials", "/", "reader"], timeout=45)
+            run([*cli, "init-cache"])
+        rejected = run([*cli, "init-source", "git_rs", "/", "other-reader"], ok=False)
+        # The CLI redacts database error text. Check the precise guard in the
+        # disposable server log and use the accepted scope in the warm pass below.
+        assert rejected.returncode == 1 and b"SQLSTATE P0001" in rejected.stderr
+        pg_logs = run(["docker", "logs", "--tail", "20", pg])
+        assert b"ERROR:  expected dedicated non-inheriting warm login" in pg_logs.stderr
+        run([*cli, "schema-ready"])
         run([*cli, "create", "/", "writer"])
+        run([*cli, "grant", "/", "writer", "reader", "reader", "refs/"])
         token = secrets.token_urlsafe(32)
         credentials = directory / "credentials"
         credentials.write_text(f"writer {token}\n")
@@ -145,7 +176,27 @@ def smoke(image):
         index, pack = keys
         assert index.startswith("repos/") and "/operations/" in index and index.endswith(".idx")
         assert pack == index.removesuffix(".idx") + ".pack"
-        print("Exact release image: authenticated root push/clone and matching signed S3 pack/index.")
+        signing_key = directory / "signing-key"
+        signing_key.write_bytes(secrets.token_bytes(32))
+        signing_key.chmod(0o444)
+        warmer = start(stack, network, image, [
+            *flags, *cert_mount, "--read-only",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001",
+            "--mount", f"type=bind,src={signing_key},dst=/fixture/signing-key,readonly",
+            "-e", "GIT_RS_BLAME_CHECKPOINT_KEY_FILE=/tmp/signing-key",
+            "-e", "GIT_RS_BLAME_RESOURCE_PROFILE=large-v1", "-e", "GIT_RS_WARM_MIN_COMMITS=1",
+            "--entrypoint", "/usr/bin/tini",
+        ], "--", "/bin/sh", "-ec",
+            "install -m 0400 /fixture/signing-key /tmp/signing-key; exec /usr/local/bin/git-rs warm-repository")
+        try:
+            wait_for(lambda: b"commits=2 heads=1 selected=1 failures=0" in
+                     run(["docker", "logs", "--tail", "20", warmer]).stderr,
+                     "one warmed path with the application's PostgreSQL and S3 credentials")
+        except Exception as error:
+            logs = run(["docker", "logs", "--tail", "20", warmer], ok=False)
+            error.add_note((logs.stdout + logs.stderr).decode(errors="replace")[-2000:])
+            raise
+    print("Runtime smoke passed: shared-credential bootstrap and warmer, authenticated root push/clone, S3 pack/index.")
 
 
 if __name__ == "__main__":

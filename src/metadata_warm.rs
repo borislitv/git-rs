@@ -1,5 +1,5 @@
-//! Source credentials for this process may execute only the warm API. The DB
-//! binds the login to a durable slot and copies its exact target into the hold.
+//! The worker uses only the warm source API. The DB binds the login to a scope
+//! and copies the exact target into the hold.
 use super::{Barrier, Snapshot, bytes, lease_seconds, read_snapshot, sql, text};
 use crate::protocol::{Oid, unhex};
 use crate::{Result, auth, invalid, metrics::Stage, process, repository, scratch};

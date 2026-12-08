@@ -56,8 +56,8 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
 
 ## Releases and Helm
 
-This branch prepares **0.1.0-rc.5**, adding PostgreSQL client certificates for the
-repository warmer and literal `extraObjects` for site-specific operator resources.
+This branch prepares **0.1.0-rc.5**, allowing the repository warmer to reuse the
+application's PostgreSQL and S3 credentials and adding literal `extraObjects` for operator resources.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and runs a single repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
