@@ -1,5 +1,5 @@
 -- Additive capability of source schema 2, installed under the metadata lock.
--- Worker access is opt-in by GRANT.
+-- Non-owner logins get worker access only by GRANT.
 CREATE TABLE IF NOT EXISTS git_rs.warm_targets (
     worker name NOT NULL,
     slot integer NOT NULL CHECK (slot BETWEEN 1 AND 64),

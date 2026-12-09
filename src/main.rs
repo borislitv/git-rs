@@ -548,8 +548,11 @@ fn run() -> Result<()> {
         Some("ssh") => bridge(&args),
         Some("authorized-keys") => authorized_keys(&args),
         Some("migrate") => metadata::migrate(),
-        Some("init-source") if args.len() == 5 => git_rs::process::Operation::new(60)
-            .enter(|| metadata::initialize_repository_warmer(&args[2], &args[3], &args[4])),
+        Some("init-source") if args.len() == 5 => {
+            let role = (args[2] != "--use-app-credentials").then_some(args[2].as_str());
+            git_rs::process::Operation::new(60)
+                .enter(|| metadata::initialize_repository_warmer(role, &args[3], &args[4]))
+        }
         Some("init-cache") if args.len() == 2 => git_rs::process::Operation::new(30)
             .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.initialize()),
         Some("schema-ready") if args.len() == 2 => {

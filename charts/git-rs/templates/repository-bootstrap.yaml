@@ -4,8 +4,15 @@
 {{- if or (not .Values.haCache) (not .Values.haCache.serving) .Values.migration.enabled }}
 {{- fail "repositoryWarmer needs haCache.serving and migration.enabled=false: bootstrap initializes both empty databases" }}
 {{- end }}
-{{- if or (eq .Values.postgresql.host (printf "%s-rw" .Values.haCache.name)) (eq $w.sourceRole .Values.postgresql.username) (eq $w.pgSecret (include "git-rs.pgPasswordSecret" .)) (eq $w.s3Secret (default (include "git-rs.bucketClaim" .) .Values.s3.credentialsSecret)) }}
-{{- fail "repositoryWarmer requires separate source/cache clusters and dedicated read-only source credentials" }}
+{{- if eq .Values.postgresql.host (printf "%s-rw" .Values.haCache.name) }}
+{{- fail "repositoryWarmer requires separate source/cache clusters" }}
+{{- end }}
+{{- if $w.useAppCredentials }}
+{{- if or $w.pgSecret $w.s3Secret }}
+{{- fail "repositoryWarmer.useAppCredentials cannot be combined with pgSecret or s3Secret" }}
+{{- end }}
+{{- else if or (eq $w.sourceRole .Values.postgresql.username) (eq $w.pgSecret (include "git-rs.pgPasswordSecret" .)) (eq $w.s3Secret (default (include "git-rs.bucketClaim" .) .Values.s3.credentialsSecret)) }}
+{{- fail "repositoryWarmer requires dedicated read-only source credentials unless useAppCredentials is set" }}
 {{- end }}
 {{- $pod := include "git-rs.bootstrapPod" . }}
 apiVersion: batch/v1
@@ -33,7 +40,7 @@ initContainers:
   - name: source
     image: {{ include "git-rs.image" . | quote }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
-    args: [init-source, {{ $w.sourceRole | quote }}, {{ required "set repositoryWarmer.repository" $w.repository | quote }}, {{ required "set repositoryWarmer.principal" $w.principal | quote }}]
+    args: [init-source, {{ ternary "--use-app-credentials" $w.sourceRole $w.useAppCredentials | quote }}, {{ required "set repositoryWarmer.repository" $w.repository | quote }}, {{ required "set repositoryWarmer.principal" $w.principal | quote }}]
     securityContext: {{- include "ha.restricted" . | nindent 6 }}
     env: {{- include "git-rs.pgEnv" . | nindent 6 }}
     volumeMounts: [{name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}]

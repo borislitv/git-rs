@@ -221,7 +221,7 @@ jobs:
         run: |
           python3 -B tests/blame_images.py load --directory .local/release-images \
             --commit "$GITHUB_SHA" --env-file "$GITHUB_ENV"
-      - name: Synthetic authenticated root push and clone on the release image
+      - name: Synthetic bootstrap, root push/clone and warmer on the release image
         id: smoke
         run: |
           python3 -B tests/release_smoke.py --image "$GIT_RS_TEST_RUNTIME_IMAGE" \

@@ -9,6 +9,8 @@ image:
   digest: "" # The packaged release already carries its verified runtime digest.
   pullPolicy: IfNotPresent
 imagePullSecrets: []
+# Additional Kubernetes objects, rendered literally. Use operator resources, not Secrets with credentials.
+extraObjects: []
 
 service:
   type: ClusterIP
@@ -129,6 +131,7 @@ repositoryWarmer:
   enabled: false
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.
   principal: ""
+  useAppCredentials: false # Opt in to the serving application's PostgreSQL and S3 credentials.
   sourceRole: git_rs_warm
   pgSecret: ""
   s3Secret: ""

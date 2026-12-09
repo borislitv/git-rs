@@ -220,6 +220,12 @@ schema is supported. Existing earlier schemas require an explicit migration. The
 [`repository-ha` Helm profile](../charts/git-rs/examples/repository-ha.yaml) automates first
 installation and checks both databases before starting `serve`.
 
+For a worker in the same trust boundary as `serve`, run `git-rs init-source
+--use-app-credentials SLUG PRINCIPAL` as the application owner and use the same source
+PostgreSQL and S3 credentials in both workloads. The command binds the current login
+without issuing any grants. This mode does not restrict what those credentials can do
+outside the warmer. The Git principal's repository ACL is still required for warming.
+
 The slug `/` selects the exact repository served at the Smart HTTP origin root.
 It does not grant discovery or access to any named repository.
 

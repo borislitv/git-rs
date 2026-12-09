@@ -1,10 +1,13 @@
 {{- if .Values.repositoryWarmer.enabled }}
 {{- $w := .Values.repositoryWarmer }}
+{{- $worker := . }}
+{{- if not $w.useAppCredentials }}
 {{- $v := deepCopy .Values }}
 {{- $_ := set $v.postgresql "username" $w.sourceRole }}
 {{- $_ := set $v.postgresql "passwordSecret" (required "set repositoryWarmer.pgSecret" $w.pgSecret) }}
 {{- $_ := set $v.s3 "credentialsSecret" (required "set repositoryWarmer.s3Secret" $w.s3Secret) }}
-{{- $worker := dict "Values" $v "Chart" .Chart "Release" .Release }}
+{{- $worker = dict "Values" $v "Chart" .Chart "Release" .Release }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -72,9 +72,10 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
 2. Provision `git-http` (`credentials`), `git-rgw-ca` (`ca.crt`), `git-source-s3`,
    `git-pg-backup-s3`, and `git-warm-s3` (the two `AWS_*` keys used by OBC). The warm key gets
    only `GetObject` on `repos/<repository-UUID>/operations/*` in the source bucket. CNPG creates
-   both app and CA Secrets. Supply `git-warm-pg` as `kubernetes.io/basic-auth` with `username:
-   git_rs_warm` and a `password`; the **source** Cluster creates the matching `LOGIN NOINHERIT`
-   role. Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
+   both app and CA Secrets. In password mode, supply `git-warm-pg` as `kubernetes.io/basic-auth`
+   with `username: git_rs_warm` and a `password`; the **source** Cluster creates the matching
+   `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
+   Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
 3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
@@ -94,8 +95,8 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
 4. Create the actual repository and grant the configured Git principal at least read access
    through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
    for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
-   If its UUID was assigned at creation, bind the warm RGW key to
-   that prefix now. Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
+   If using a separate warm RGW key, bind it to the UUID assigned at creation before publishing packs.
+   Push normally. Watch `kubectl -n git-prod logs deploy/git-rs-warmer -c warmer`:
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
    `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
    (default 256, range 1–16384). Use smaller windows if expensive historical revisions
@@ -106,6 +107,44 @@ All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this
 (8 MiB per payload, not per response). The example sets a 24-hour TTL, 20 GiB and 500,000 rows;
 measure whether every hot path fits those quotas and the sweep interval for your repository.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
+
+#### Reuse application credentials
+
+With `0.1.0-rc.5` or later, set `repositoryWarmer.useAppCredentials: true` (default `false`)
+to use the same PostgreSQL and S3 Secret references as `serve`. With CNPG and an object bucket
+claim this can use the generated `<source>-app`, `<cache>-app` and claim Secrets directly.
+PostgreSQL still verifies the server certificate. The warmer has the application's source
+database and bucket permissions; use this mode only when both workloads are equally trusted.
+The configured repository and Git principal still limit what the warmer processes.
+
+To enable this mode over `examples/repository-ha.yaml`, clear the separate warmer Secrets
+and source role configuration. Clear `s3.credentialsSecret` to use the claim Secret:
+
+```yaml
+repositoryWarmer:
+  useAppCredentials: true
+  pgSecret: ""
+  s3Secret: ""
+s3:
+  credentialsSecret: ""
+pgClusters:
+  git-source:
+    spec:
+      managed: {roles: []}
+```
+
+`repositoryWarmer.sourceRole` only applies to the dedicated login mode. The shared mode
+changes the bootstrap Job name because its arguments change. Recreate the consuming pods
+after a password or S3 key rotation if they take those values from Secret-backed environment variables.
+
+#### Additional operator resources
+
+`extraObjects` is an optional list of Kubernetes objects (default `[]`). The chart renders each
+object literally, preserving expressions like `{{ .generated }}` for the operator that consumes
+it. Supply `apiVersion`, `kind` and `metadata.name`; omit `metadata.namespace` for the release's
+namespace, or set it explicitly for resources in another namespace. Operators and CRDs must
+already be installed. Direct `Secret` and list wrapper objects are not accepted. Use only references
+and non-secret configuration; do not put credential material in values.
 
 ### Durability is not failover proof
 

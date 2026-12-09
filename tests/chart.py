@@ -184,6 +184,39 @@ def repository_ha_contracts(helm):
             "git-cache", "git-source"]
         init, = resource(root_docs, "Job")["spec"]["template"]["spec"]["initContainers"]
         assert init["args"] == ["init-source", "git_rs_warm", "/", "alice"]
+        generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
+                     "metadata": {"name": "external-credentials"}, "spec": {
+                         "target": {"template": {"data": {"key": "{{ .generated }}"}}}}}
+        shared_values = root_values | {
+            "pgClusters": {"git-source": {"backup": {"enabled": False}, "spec": {"managed": {"roles": []}}}},
+            "s3": {"credentialsSecret": ""},
+            "repositoryWarmer": {"repository": "/", "useAppCredentials": True, "pgSecret": "", "s3Secret": ""},
+            "extraObjects": [generated],
+        }
+        shared = render(helm, shared_values, file=values, chart=package, release="git-rs")
+        assert resource(shared, "ExternalSecret") == generated
+        assert not any(d["kind"] in {"Secret", "DatabaseRole", "CephObjectStoreUser"} for d in shared)
+        assert resource(shared, "Cluster", "git-source")["spec"]["managed"]["roles"] == []
+        new_bootstrap = resource(shared, "Job")
+        assert new_bootstrap["metadata"]["name"] != resource(root_docs, "Job")["metadata"]["name"]
+        source_init, = new_bootstrap["spec"]["template"]["spec"]["initContainers"]
+        assert source_init["args"] == ["init-source", "--use-app-credentials", "/", "alice"]
+        for name in ("git-rs", "git-rs-warmer"):
+            pod = resource(shared, "Deployment", name)["spec"]["template"]["spec"]
+            env = {e["name"]: e.get("value", e.get("valueFrom")) for e in pod["containers"][0]["env"]}
+            assert env["PGUSER"] == "git_rs" and env["PGSSLMODE"] == "verify-full"
+            assert env["PGPASSWORD"]["secretKeyRef"] == {"name": "git-source-app", "key": "password"}
+            assert env["GIT_RS_CACHE_PGPASSWORD"]["secretKeyRef"] == {"name": "git-cache-app", "key": "password"}
+            assert env["GIT_RS_S3_ACCESS_KEY"]["secretKeyRef"] == {"name": "git-packs", "key": "AWS_ACCESS_KEY_ID"}
+            assert env["GIT_RS_S3_SECRET_KEY"]["secretKeyRef"] == {"name": "git-packs", "key": "AWS_SECRET_ACCESS_KEY"}
+            assert not ({"PGSSLCERT", "PGSSLKEY"} & env.keys())
+        for secret in ("pgSecret", "s3Secret"):
+            auth = shared_values["repositoryWarmer"] | {secret: "unexpected-secret"}
+            render(helm, shared_values | {"repositoryWarmer": auth}, file=values, chart=package,
+                   error="useAppCredentials cannot be combined with pgSecret or s3Secret")
+        for kind in ("Secret", "List", "SecretList"):
+            render(helm, {"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
+                   error="extraObjects")
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
@@ -513,7 +546,7 @@ def main():
     ]
     for values, message in invalid:
         render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 4} invalid profiles rejected")
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 6} invalid profiles rejected")
     if args.operator_schemas:
         validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 
