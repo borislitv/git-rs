@@ -21,6 +21,60 @@ const MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = (MAX_BYTES / PART_BYTES as u64) as usize;
 const METADATA_BYTES: usize = 2 * 1024 * 1024;
 
+impl Store {
+    /// Upload the admitted, already validated bytes under an existing durable
+    /// staging intent. The caller advances that intent only after readback.
+    pub(super) fn upload_multipart_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: &str,
+        control: &Control,
+        budget: &CapacityBudget,
+    ) -> Result<()> {
+        validate_key(key)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
+            return Err(invalid("multipart pack size out of bounds"));
+        }
+        let mut output = Multipart::new(self.clone(), key, control.clone(), budget)?;
+        output.write_all(bytes)?;
+        let (size, digest) = output.finish()?;
+        if size != bytes.len() as u64 || digest != expected {
+            return Err(invalid("multipart pack length or digest mismatch"));
+        }
+        self.verify_multipart(key, size, expected, control, budget)
+    }
+
+    fn verify_multipart(
+        &self,
+        key: &str,
+        size: u64,
+        expected: &str,
+        control: &Control,
+        budget: &CapacityBudget,
+    ) -> Result<()> {
+        let mut buffer = budget.buffer(PART_BYTES)?;
+        let mut hash = Sha256::new();
+        let mut position = 0;
+        while position < size {
+            control.check()?;
+            let length = (size - position).min(PART_BYTES as u64) as usize;
+            buffer.resize_controlled(length, 0, control)?;
+            self.source_range(key, size, position, buffer.as_mut_slice(), control)?;
+            for chunk in buffer.as_slice().chunks(32 * 1024) {
+                control.check()?;
+                hash.update(chunk);
+            }
+            position += length as u64;
+        }
+        if crate::protocol::hex(&hash.finish()) != expected {
+            return Err(invalid("multipart readback digest mismatch"));
+        }
+        control.check()?;
+        Ok(())
+    }
+}
+
 pub(crate) struct UploadPlan {
     store: Store,
     pub repo: String,
@@ -112,14 +166,14 @@ impl UploadPlan {
         };
         // Re-read every uploaded byte before accepting it as a publication input.
         // A multipart ETag is opaque and is never treated as a content digest.
-        self.verify(
+        self.store.verify_multipart(
             &pack.pack_key,
             pack.pack_size,
             &pack.pack_digest,
             control,
             budget,
         )?;
-        self.verify(
+        self.store.verify_multipart(
             &pack.idx_key,
             pack.idx_size,
             &pack.idx_digest,
@@ -127,36 +181,6 @@ impl UploadPlan {
             budget,
         )?;
         Ok(pack)
-    }
-
-    fn verify(
-        &self,
-        key: &str,
-        size: u64,
-        expected: &str,
-        control: &Control,
-        budget: &CapacityBudget,
-    ) -> Result<()> {
-        let mut buffer = budget.buffer(PART_BYTES)?;
-        let mut hash = Sha256::new();
-        let mut position = 0;
-        while position < size {
-            control.check()?;
-            let length = (size - position).min(PART_BYTES as u64) as usize;
-            buffer.resize_controlled(length, 0, control)?;
-            self.store
-                .source_range(key, size, position, buffer.as_mut_slice(), control)?;
-            for chunk in buffer.as_slice().chunks(32 * 1024) {
-                control.check()?;
-                hash.update(chunk);
-            }
-            position += length as u64;
-        }
-        if crate::protocol::hex(&hash.finish()) != expected {
-            return Err(invalid("multipart readback digest mismatch"));
-        }
-        control.check()?;
-        Ok(())
     }
 
     /// Called by the non-CPU publication owner. Planned evidence is deliberately

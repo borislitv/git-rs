@@ -30,7 +30,23 @@ duplicate object IDs, or extending existing history; it supports native full
 objects and backward `OFS_DELTA` entries only. Normal updates use the same
 baseline admission and incoming-pack validation, including SSH.
 
-| Resource | Large bootstrap bound |
+Set `GIT_RS_RECEIVE_RESOURCE_PROFILE=multipart-bootstrap-v1` on a separate
+listener to remove the fixed HTTP receive body limit. Admission still charges
+the compressed pack backing, old/new allocation overlap during growth, and
+validation workspace against a **13 GiB** per-job memory budget. The body
+framing, object validation and deadline rules still apply. Budget separately
+for allocator retention, transport and shared caches; measure the cgroup peak
+before relying on a pod memory limit.
+
+In this profile the validated pack is sent as 8 MiB S3 multipart uploads;
+the index uses the usual PUT. The receiver verifies the completed pack via
+bounded ranges and its SHA-256 before marking it uploaded. The gateway must
+support signed multipart initiation, part PUTs, completion, and range readback.
+The maintenance cleanup also needs to list and abort pending multipart uploads.
+The intent is durable before upload starts, including when a successful
+initiation or completion response is lost. Failed readback does not publish refs.
+
+| Resource | `large-bootstrap-v1` bound |
 | --- | ---: |
 | Framed HTTP body including commands | 4,608 MiB |
 | Simultaneous receive/job/result owners on the shared pool | 1 |
@@ -169,7 +185,10 @@ stay in `crates/git-core/src/receive/{walk,semantics}.rs`. The existing pinned
 source inventory in `docs/gitoxide-source.json` already covers the admitted pack
 decoder, pack memory seam, maintained index writer, and controlled zlib hook.
 
-Qualification is separate from this implementation. The optional
+The receive integration fixture exercises a multipart pack spanning two parts,
+loss of initiation and completion responses, a completion error, and corrupted
+readback. It checks retained intents, successful publication and a native clone.
+The optional
 `GIT_RS_TEST_LARGE_RECEIVE=1` lane of the existing receive integration fixture
 generates a synthetic native repack above the baseline count cap, pushes it to
 an empty repository, checks the exact published ref and pack object inventory,

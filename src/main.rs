@@ -330,18 +330,16 @@ fn serve(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    if receive == git_rs::receive::ResourceProfile::LargeBootstrapV1 && http.is_none() {
-        return Err(invalid("large-bootstrap-v1 requires a Smart HTTP listener"));
+    if receive.is_bootstrap() && http.is_none() {
+        return Err(invalid("bootstrap receive requires a Smart HTTP listener"));
     }
     let socket = PathBuf::from(option(args, "--socket")?);
     let cache_bytes = std::env::var("GIT_RS_CACHE_BYTES")
         .unwrap_or_else(|_| "67108864".into())
         .parse()?;
-    if receive == git_rs::receive::ResourceProfile::LargeBootstrapV1
-        && cache_bytes > 64 * 1024 * 1024
-    {
+    if receive.is_bootstrap() && cache_bytes > 64 * 1024 * 1024 {
         return Err(invalid(
-            "large-bootstrap-v1 requires GIT_RS_CACHE_BYTES <= 67108864",
+            "bootstrap receive requires GIT_RS_CACHE_BYTES <= 67108864",
         ));
     }
     let engine = Arc::new(Engine {

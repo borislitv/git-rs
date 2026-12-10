@@ -79,7 +79,7 @@ impl Engine {
             output.flush()?;
             return Ok(());
         }
-        let bootstrap = cpu.receive_profile() == crate::receive::ResourceProfile::LargeBootstrapV1;
+        let bootstrap = cpu.receive_profile().is_bootstrap();
         let admission_stage = crate::metrics::BootstrapStage::Admission.start(bootstrap);
         let admission = cpu
             .try_admit_receive_http(operation)?

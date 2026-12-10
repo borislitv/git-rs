@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import signal
 import socket
@@ -605,7 +606,7 @@ def fault_cases(f, port, tip, tree, commands, gateway, commit_gateway):
     f.results["publication_old_oid_acl_epoch_live_lease_fences"] = True
 
 
-def bootstrap_publication(f, commit_gateway):
+def bootstrap_publication(f, commit_gateway, gateway):
     """Exercise atomic closure publication through the production serve entrypoint."""
     f.cli("migrate")
     slug = "team/receive-closure"
@@ -613,7 +614,10 @@ def bootstrap_publication(f, commit_gateway):
     source = f.base / "closure-source"
     f.git(f.base, "init", "-b", "main", source)
     (source / "file").write_text("first\n")
+    # Incompressible data forces a full 8 MiB part and a short final part.
+    (source / "payload").write_bytes(random.Random(4731).randbytes(9 << 20))
     f.git(source, "add", "file")
+    f.git(source, "add", "payload")
     f.git(source, "commit", "-m", "bootstrap")
 
     def publication():
@@ -638,13 +642,35 @@ def bootstrap_publication(f, commit_gateway):
                 = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size)
         """)
 
-    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "large-bootstrap-v1"
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "multipart-bootstrap-v1"
     try:
         _, port = f.start("closure-bootstrap")
     finally:
         del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
     url = f"http://127.0.0.1:{port}/{slug}.git"
     before = publication()
+    def staged():
+        return set(f.sql("SELECT object_key,state FROM git_rs.staged_objects WHERE retired_at IS NULL").splitlines())
+
+    for mode in ("unknown-multipart-init", "multipart-complete-error", "unknown-pack-complete", "corrupt-get"):
+        prior_intents = staged()
+        gateway.arm(mode)
+        try:
+            rejected = f.git(source, "push", "--porcelain", url, "main", ok=False)
+            assert rejected.returncode != 0 and publication() == before, rejected.stderr
+            assert not f.git(source, "ls-remote", "--refs", url).stdout
+            if mode == "corrupt-get":
+                assert gateway.pack_gets > 0, "multipart did not read back the completed pack"
+            else:
+                assert gateway.reached.is_set(), (mode, "multipart did not reach its fault boundary")
+        finally:
+            gateway.reset()
+        new_intents = staged() - prior_intents
+        assert len(new_intents) == 2 and prior_intents <= staged(), (mode, new_intents)
+        assert sorted(row.rsplit(".", 1)[1] for row in new_intents) == ["idx|planned", "pack|planned"]
+        if mode in ("unknown-pack-complete", "corrupt-get"):
+            failed_pack = next(row.removesuffix("|planned") for row in new_intents if row.endswith(".pack|planned"))
+            assert f.s3("HEAD", failed_pack).stdout == b"200", "completed pack lost its reconciliation intent"
     marker_write = b"INSERT INTO receive_closed_packs "
     commit_gateway.arm("before", operation=marker_write)
     rejected = f.git(source, "push", "--porcelain", url, "main", ok=False)
@@ -655,8 +681,11 @@ def bootstrap_publication(f, commit_gateway):
     commit_gateway.arm("after", operation=marker_write)
     f.git(source, "push", url, "main")
     assert commit_gateway.dropped.wait(2), "closure publication transaction did not reach post-COMMIT gate"
-    assert closure() == "3|t", "expected one proven pack, confirmed after losing the COMMIT reply"
+    assert closure() == "4|t", "expected one proven pack, confirmed after losing the COMMIT reply"
     assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
+    pack_key, pack_size, pack_digest = f.sql("SELECT pack_key, pack_size, pack_digest FROM git_rs.packs").split("|")
+    stored = f.s3("GET", pack_key).stdout
+    assert len(stored) == int(pack_size) > (8 << 20) and hashlib.sha256(stored).hexdigest() == pack_digest
     old_tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     assert f.git(source, "ls-remote", "--refs", url).stdout == old_tip + b"\trefs/heads/main\n"
     f.stop("closure-bootstrap")
@@ -666,6 +695,11 @@ def bootstrap_publication(f, commit_gateway):
     assert publication() == before, "reapplying migration changed publication"
     _, port = f.start("closure-baseline")
     url = f"http://127.0.0.1:{port}/{slug}.git"
+    restored = f.base / "closure-restored.git"
+    f.git(source, "clone", "--mirror", url, restored)
+    f.git(restored, "fsck", "--strict", "--full")
+    assert f.git(restored, "rev-parse", "refs/heads/main").stdout.strip() == old_tip
+    assert f.git(restored, "cat-file", "blob", "refs/heads/main:payload").stdout == (source / "payload").read_bytes()
     (source / "file").write_text("first\nsecond\n")
     f.git(source, "commit", "-am", "incremental")
     f.git(source, "push", url, "main")
@@ -673,9 +707,10 @@ def bootstrap_publication(f, commit_gateway):
     assert f.git(source, "ls-remote", "--refs", url).stdout == tip + b"\trefs/heads/main\n"
     assert f.sql("SELECT count(*) FROM git_rs.packs") == "2"
     assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
-    assert closure() == "3|t", "ordinary push must not create or invalidate the bootstrap proof"
+    assert closure() == "4|t", "ordinary push must not create or invalidate the bootstrap proof"
     f.stop("closure-baseline")
     f.results["bootstrap_closure_commit_rollback_confirmation_and_restart"] = True
+    f.results["multipart_bootstrap_pack_readback_and_failed_upload_intents"] = True
 
 
 def large_bootstrap(f, helper):
@@ -789,7 +824,7 @@ def run(args):
             cache_outage = CacheOutage(("127.0.0.1", 0), CacheUnavailable)
             f.env["GIT_RS_S3_ENDPOINT"] = gateway.endpoint
             f.env["PGPORT"] = str(commit_gateway.server_address[1])
-            bootstrap_publication(f, commit_gateway)
+            bootstrap_publication(f, commit_gateway, gateway)
             f.env.update(GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()),
                          GIT_RS_CACHE_PGPORT=str(cache_outage.server_address[1]))
             helper = str(args.receive_fixture_binary.resolve()) if args.receive_fixture_binary else None

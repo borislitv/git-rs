@@ -283,6 +283,9 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
         elif mode == "unknown-idx-complete" and complete and target.path.endswith(".idx") and status < 300:
             self.server.reached.set()
             self.reply(503, b"injected lost successful multipart completion response\n")
+        elif mode == "unknown-pack-complete" and complete and target.path.endswith(".pack") and status < 300:
+            self.server.reached.set()
+            self.reply(503, b"injected lost successful multipart completion response\n")
         elif mode == "unknown-idx-put" and self.command == "PUT" and self.path.endswith(".idx") and status < 300:
             self.reply(503, b"injected lost successful PUT response\n")
         elif mode == "corrupt-get" and pack_get and status in (200, 206):

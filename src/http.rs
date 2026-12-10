@@ -19,6 +19,7 @@ pub struct Request {
     pub protocol: String,
     pub action: Action,
     chunked: bool,
+    body_limit: Option<u64>,
     authorization: Option<String>,
 }
 
@@ -109,6 +110,11 @@ impl Request {
                 _ => return Err(invalid("unsupported Smart HTTP route")),
             }
         };
+        let body_limit = if service == Service::Receive && *method == "POST" {
+            profile.body_limit()
+        } else {
+            Some(MAX_BODY)
+        };
         let length: Option<u64> = headers
             .get("content-length")
             .map(|value| {
@@ -116,12 +122,7 @@ impl Request {
                     return Err(invalid("invalid Content-Length"));
                 }
                 let length = value.parse()?;
-                let limit = if service == Service::Receive && *method == "POST" {
-                    profile.body_bytes()
-                } else {
-                    MAX_BODY
-                };
-                if length > limit {
+                if body_limit.is_some_and(|limit| length > limit) {
                     return Err(invalid("HTTP body too large"));
                 }
                 Ok(length)
@@ -164,6 +165,7 @@ impl Request {
             protocol: headers.remove("git-protocol").unwrap_or_default(),
             action,
             chunked,
+            body_limit,
             authorization: headers.remove("authorization"),
         })
     }
@@ -173,14 +175,6 @@ impl Request {
     }
 
     pub fn body<'a, R: BufRead>(&self, input: &'a mut R) -> Body<'a, R> {
-        self.body_with_limit(input, MAX_BODY)
-    }
-
-    pub(crate) fn body_with_limit<'a, R: BufRead>(
-        &self,
-        input: &'a mut R,
-        limit: u64,
-    ) -> Body<'a, R> {
         Body {
             input,
             chunked: self.chunked,
@@ -193,7 +187,7 @@ impl Request {
                 }
             },
             total: 0,
-            limit,
+            limit: self.body_limit,
             done: false,
         }
     }
@@ -204,7 +198,7 @@ pub struct Body<'a, R> {
     chunked: bool,
     remaining: u64,
     total: u64,
-    limit: u64,
+    limit: Option<u64>,
     done: bool,
 }
 
@@ -233,7 +227,11 @@ impl<R: BufRead> Read for Body<'_, R> {
                 return Ok(0);
             }
         }
-        if self.remaining > self.limit.saturating_sub(self.total) {
+        if self
+            .total
+            .checked_add(self.remaining)
+            .is_none_or(|end| self.limit.is_some_and(|limit| end > limit))
+        {
             return Err(bad());
         }
         if self.remaining == 0 {

@@ -244,6 +244,7 @@ impl Store {
         index_bytes: &[u8],
         control: &git_rs_core::Control,
         capacity: &git_rs_core::CapacityBudget,
+        multipart: bool,
     ) -> Result<Pack> {
         // Sender, single-slot channel and transport-owned chunks are bounded;
         // this guard covers application/SDK buffering, not the kernel or RSS.
@@ -254,7 +255,7 @@ impl Store {
             native_hash,
             pack_bytes,
             index_bytes,
-            Some((control, process::MAX_OPERATION_SECONDS)),
+            Some((control, capacity, multipart)),
         )
     }
 
@@ -265,14 +266,14 @@ impl Store {
         native_hash: &str,
         pack_bytes: &[u8],
         index_bytes: &[u8],
-        controlled: Option<(&git_rs_core::Control, u64)>,
+        bootstrap: Option<(&git_rs_core::Control, &git_rs_core::CapacityBudget, bool)>,
     ) -> Result<Pack> {
         crate::protocol::Oid::parse(native_hash.as_bytes())?;
         let digest = |bytes: &[u8]| -> Result<String> {
             let mut hash = Sha256::new();
             for chunk in bytes.chunks(32 * 1024) {
                 process::check_operation()?;
-                if let Some((control, _)) = controlled {
+                if let Some((control, _, _)) = bootstrap {
                     control.check()?;
                 }
                 hash.update(chunk);
@@ -300,14 +301,29 @@ impl Store {
             crate::metadata::text(operation),
             crate::metadata::text(&pack.idx_key),
         ))?;
-        for (key, bytes, hash) in [
-            (&pack.pack_key, pack_bytes, &pack.pack_digest),
-            (&pack.idx_key, index_bytes, &pack.idx_digest),
+        for (key, bytes, hash, is_pack) in [
+            (&pack.pack_key, pack_bytes, &pack.pack_digest, true),
+            (&pack.idx_key, index_bytes, &pack.idx_digest, false),
         ] {
-            metrics::measure(Metric::Dependency(Dependency::S3Put), || {
-                let url = format!("{}/{}/{}", self.endpoint, self.bucket, key);
-                if let Some((control, seconds)) = controlled {
-                    return self.request_memory_controlled(
+            if let Some((control, budget, true)) = bootstrap.filter(|_| is_pack) {
+                self.upload_multipart_bytes(key, bytes, hash, control, budget)?;
+            } else {
+                metrics::measure(Metric::Dependency(Dependency::S3Put), || {
+                    let url = format!("{}/{}/{}", self.endpoint, self.bucket, key);
+                    if let Some((control, _, _)) = bootstrap {
+                        return self.request_memory_controlled(
+                            reqwest::Method::PUT,
+                            &url,
+                            Some(hash),
+                            Some(bytes),
+                            None,
+                            &mut std::io::sink(),
+                            4096,
+                            process::MAX_OPERATION_SECONDS,
+                            control,
+                        );
+                    }
+                    self.request_memory(
                         reqwest::Method::PUT,
                         &url,
                         Some(hash),
@@ -315,22 +331,11 @@ impl Store {
                         None,
                         &mut std::io::sink(),
                         4096,
-                        seconds,
-                        control,
-                    );
-                }
-                self.request_memory(
-                    reqwest::Method::PUT,
-                    &url,
-                    Some(hash),
-                    Some(bytes),
-                    None,
-                    &mut std::io::sink(),
-                    4096,
-                    110,
-                )
-            })?;
-            metrics::global().transferred(Direction::Upload, bytes.len() as u64);
+                        110,
+                    )
+                })?;
+                metrics::global().transferred(Direction::Upload, bytes.len() as u64);
+            }
             let updated = crate::metadata::sql(&format!(
                 "BEGIN; SET LOCAL synchronous_commit=on; UPDATE staged_objects s SET state='uploaded' WHERE repo_id={}::uuid AND operation_id={}::uuid AND object_key={} AND retired_at IS NULL AND NOT EXISTS(SELECT 1 FROM retired_objects t WHERE t.object_key=s.object_key) RETURNING 1; COMMIT;",
                 crate::metadata::text(repo),

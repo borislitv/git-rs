@@ -56,8 +56,10 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
 
 ## Releases and Helm
 
-This branch prepares **0.1.0-rc.5**, allowing the repository warmer to reuse the
-application's PostgreSQL and S3 credentials and adding literal `extraObjects` for operator resources.
+**0.1.0-rc.6** adds an [opt-in multipart bootstrap profile](docs/large-receive.md)
+for the first Smart HTTP push to an empty repository. It drops the fixed HTTP
+receive body ceiling for that profile and verifies the stored pack before
+publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and runs a single repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
