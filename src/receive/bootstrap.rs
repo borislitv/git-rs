@@ -27,10 +27,7 @@ pub(super) fn run_http(
     let control = io.control();
     let capacity = session.admitted.budget();
     let reader_capacity = capacity.reservation(32 * 1024)?;
-    let mut body = BufReader::with_capacity(
-        32 * 1024,
-        request.body_with_limit(input, profile.body_bytes()),
-    );
+    let mut body = BufReader::with_capacity(32 * 1024, request.body(input));
     let section = CommandSection::read(
         &mut body,
         control,
@@ -49,17 +46,17 @@ pub(super) fn run_http(
         if count as usize > profile.limits().1.max_incoming_objects {
             return Err(invalid("large receive pack count exceeds profile"));
         }
-        let limit = usize::try_from(profile.body_bytes())?;
+        let limit = profile.body_limit().map(usize::try_from).transpose()?;
         bytes = capacity.buffer(32 * 1024)?;
         bytes.extend_from_slice(&header)?;
-        transport::copy_bounded(
+        transport::copy_controlled(
             &mut body,
             &mut transport::MemoryOutput {
                 bytes: &mut bytes,
                 control,
-                limit,
+                limit: limit.unwrap_or(isize::MAX as usize),
             },
-            profile.body_bytes() - HEADER as u64,
+            None, // The HTTP body reader owns the framed byte policy, including commands.
             &|| {
                 io.operation().check()?;
                 control.check()?;

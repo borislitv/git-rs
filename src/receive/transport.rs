@@ -44,6 +44,15 @@ pub(crate) fn copy_bounded(
     max: u64,
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
+    copy_controlled(input, output, Some(max), check)
+}
+
+pub(crate) fn copy_controlled(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    max: Option<u64>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let mut bytes = [0; 32 * 1024];
     let mut total = 0u64;
     loop {
@@ -55,7 +64,7 @@ pub(crate) fn copy_bounded(
         }
         total = total
             .checked_add(count as u64)
-            .filter(|total| *total <= max)
+            .filter(|total| max.is_none_or(|limit| *total <= limit))
             .ok_or_else(|| invalid("receive body byte limit exceeded"))?;
         output.write_all(&bytes[..count])?;
     }

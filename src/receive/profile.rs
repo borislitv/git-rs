@@ -46,12 +46,13 @@ impl ResourceProfile {
         }
     }
 
-    pub(crate) const fn body_bytes(self) -> u64 {
+    pub(crate) const fn body_limit(self) -> Option<u64> {
         match self {
-            Self::BaselineV1 => crate::http::MAX_BODY,
+            Self::BaselineV1 => Some(crate::http::MAX_BODY),
             // Below the S3 single-PUT ceiling, even if measured in decimal GB.
-            Self::LargeBootstrapV1 => 4608u64 << 20,
-            Self::MultipartBootstrapV1 => 7u64 << 30,
+            Self::LargeBootstrapV1 => Some(4608u64 << 20),
+            // Framing has no byte ceiling; the job still charges every backing allocation.
+            Self::MultipartBootstrapV1 => None,
         }
     }
 

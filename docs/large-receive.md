@@ -31,10 +31,11 @@ objects and backward `OFS_DELTA` entries only. Normal updates use the same
 baseline admission and incoming-pack validation, including SSH.
 
 Set `GIT_RS_RECEIVE_RESOURCE_PROFILE=multipart-bootstrap-v1` on a separate
-listener to admit a **7 GiB** framed body and **13 GiB** of charged capacity.
-This covers up to 4 GiB old + 7 GiB new backing during the last growth step.
-Other validation limits and deadline rules are the same. Budget separately for
-allocator retention, transport and shared caches; measure the cgroup peak
+listener to remove the fixed HTTP receive body limit. Admission still charges
+the compressed pack backing, old/new allocation overlap during growth, and
+validation workspace against a **13 GiB** per-job memory budget. The body
+framing, object validation and deadline rules still apply. Budget separately
+for allocator retention, transport and shared caches; measure the cgroup peak
 before relying on a pod memory limit.
 
 In this profile the validated pack is sent as 8 MiB S3 multipart uploads;
