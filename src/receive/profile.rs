@@ -7,6 +7,7 @@ pub enum ResourceProfile {
     #[default]
     BaselineV1,
     LargeBootstrapV1,
+    MultipartBootstrapV1,
 }
 
 impl ResourceProfile {
@@ -15,17 +16,22 @@ impl ResourceProfile {
             None => Ok(Self::BaselineV1),
             Some(v) if v == "baseline-v1" => Ok(Self::BaselineV1),
             Some(v) if v == "large-bootstrap-v1" => Ok(Self::LargeBootstrapV1),
+            Some(v) if v == "multipart-bootstrap-v1" => Ok(Self::MultipartBootstrapV1),
             _ => Err(invalid("unknown GIT_RS_RECEIVE_RESOURCE_PROFILE")),
         }
     }
 
     pub fn validate_capacity(self, workers: usize, queued: usize) -> Result<()> {
-        if self == Self::LargeBootstrapV1 && (workers != 1 || queued != 0 || usize::BITS < 64) {
+        if self.is_bootstrap() && (workers != 1 || queued != 0 || usize::BITS < 64) {
             return Err(invalid(
-                "large-bootstrap-v1 requires one worker, zero waiters and 64-bit Rust",
+                "bootstrap receive profiles require one worker, zero waiters and 64-bit Rust",
             ));
         }
         Ok(())
+    }
+
+    pub fn is_bootstrap(self) -> bool {
+        self != Self::BaselineV1
     }
 
     pub(crate) fn job_bytes(self) -> usize {
@@ -33,6 +39,9 @@ impl ResourceProfile {
             Self::BaselineV1 => crate::cpu_jobs::JOB_BYTES,
             Self::LargeBootstrapV1 => {
                 usize::try_from(10u64 << 30).expect("validated 64-bit profile")
+            }
+            Self::MultipartBootstrapV1 => {
+                usize::try_from(13u64 << 30).expect("validated 64-bit profile")
             }
         }
     }
@@ -42,13 +51,14 @@ impl ResourceProfile {
             Self::BaselineV1 => crate::http::MAX_BODY,
             // Below the S3 single-PUT ceiling, even if measured in decimal GB.
             Self::LargeBootstrapV1 => 4608u64 << 20,
+            Self::MultipartBootstrapV1 => 7u64 << 30,
         }
     }
 
     pub(super) fn limits(self) -> (ReadLimits, ReceiveLimits) {
         match self {
             Self::BaselineV1 => (ReadLimits::default(), ReceiveLimits::default()),
-            Self::LargeBootstrapV1 => (
+            Self::LargeBootstrapV1 | Self::MultipartBootstrapV1 => (
                 ReadLimits {
                     max_graph_objects: 600_000,
                     max_graph_edges: 64_000_000,

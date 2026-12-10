@@ -149,7 +149,7 @@ impl<'cpu> ReceiveSession<'cpu> {
             return Err(invalid("unsupported direct receive HTTP request"));
         }
         let encoding = transport::Encoding::parse(&cgi.encoding)?;
-        if profile == ResourceProfile::LargeBootstrapV1 {
+        if profile.is_bootstrap() {
             return bootstrap::run_http(self, request, input, encoding, profile);
         }
         let io = self.admitted.io_control();
@@ -300,6 +300,7 @@ struct PackBytes {
     hash: String,
     pack: PackBacking,
     index: PackBacking,
+    multipart: bool,
 }
 
 enum PackBacking {
@@ -605,6 +606,7 @@ fn validate(
             hash: outcome.outcome.data_hash.to_string(),
             pack: PackBacking::Normalized(outcome.pack.into_owned(budget.clone())?),
             index: PackBacking::Normalized(outcome.index.into_owned(budget.clone())?),
+            multipart: false,
         })
     };
     control.check()?;
@@ -678,6 +680,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                     pack.index.bytes(),
                     &prepared.control,
                     &prepared.capacity,
+                    pack.multipart,
                 )
             })?);
             stage.complete();

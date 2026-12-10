@@ -15,9 +15,9 @@
 {{- if gt (add (int .Values.cpu.concurrency) (int .Values.cpu.waiters)) 4 }}
 {{- fail "cpu.concurrency + cpu.waiters must be at most four" }}
 {{- end }}
-{{- if eq .Values.receiveProfile "large-bootstrap-v1" }}
+{{- if ne .Values.receiveProfile "baseline-v1" }}
 {{- if or (not .Values.http.enabled) (ne (int .Values.cpu.concurrency) 1) (ne (int .Values.cpu.waiters) 0) (gt (int64 .Values.cacheBytes) 67108864) }}
-{{- fail "large-bootstrap-v1 requires http.enabled, cpu.concurrency=1, cpu.waiters=0 and cacheBytes <= 67108864" }}
+{{- fail (printf "%s requires http.enabled, cpu.concurrency=1, cpu.waiters=0 and cacheBytes <= 67108864" .Values.receiveProfile) }}
 {{- end }}
 {{- end }}
 {{- if .Values.maintenance.enabled }}

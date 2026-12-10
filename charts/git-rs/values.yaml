@@ -34,7 +34,7 @@ resources:
     memory: 4Gi
     ephemeral-storage: 1Gi
 cacheBytes: 67108864
-receiveProfile: baseline-v1 # Use large-bootstrap-v1 only for the first HTTP push to an empty repo.
+receiveProfile: baseline-v1 # Bootstrap profiles are only for the first HTTP push to an empty repo.
 operationSeconds: 120 # Absolute Git request budget, configurable from 1 to 3600 seconds.
 cpu:
   concurrency: 1

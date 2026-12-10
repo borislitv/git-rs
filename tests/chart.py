@@ -160,11 +160,11 @@ def repository_ha_contracts(helm):
         args = spec["template"]["spec"]["containers"][0]["args"]
         assert args[args.index("--http") + 1] == "[::]:8080"
         assert args[args.index("--health") + 1] == "[::]:8081"
-        initial = render(helm, no_route | {"receiveProfile": "large-bootstrap-v1"}, file=values, chart=package)
-        backend, = resource(initial, "Deployment", "git-rs")["spec"]["template"]["spec"]["containers"]
-        setting = {"name": "GIT_RS_RECEIVE_RESOURCE_PROFILE", "value": "large-bootstrap-v1"}
-        backend["env"].remove(setting)
-        assert initial == packaged, "the import profile must change only the serving backend"
+        for receive_profile in ("large-bootstrap-v1", "multipart-bootstrap-v1"):
+            initial = render(helm, no_route | {"receiveProfile": receive_profile}, file=values, chart=package)
+            backend, = resource(initial, "Deployment", "git-rs")["spec"]["template"]["spec"]["containers"]
+            backend["env"].remove({"name": "GIT_RS_RECEIVE_RESOURCE_PROFILE", "value": receive_profile})
+            assert initial == packaged, "the import profile must change only the serving backend"
         endpoint = "http://objects.storage.svc.cluster.local:80"
         direct = render(helm, no_route | {"s3": {
             "endpoint": endpoint, "allowInClusterHttp": True, "caSecret": "", "credentialsSecret": "",
@@ -483,6 +483,7 @@ def main():
         ({"repositoryWarmer": {"segmentEdges": 0}}, "segmentEdges"),
         ({"repositoryWarmer": {"segmentEdges": 16385}}, "segmentEdges"),
         ({"receiveProfile": "large-bootstrap-v1"}, "large-bootstrap-v1 requires"),
+        ({"receiveProfile": "multipart-bootstrap-v1"}, "multipart-bootstrap-v1 requires"),
         (bootstrap | {"cacheBytes": 67108865}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cpu": {"waiters": 1}}, "large-bootstrap-v1 requires"),

@@ -256,6 +256,7 @@ fn validate(
             hash,
             pack: PackBacking::Packed(bytes),
             index: PackBacking::Packed(index),
+            multipart: profile == ResourceProfile::MultipartBootstrapV1,
         }),
         fast_forward,
         closed_entries,
