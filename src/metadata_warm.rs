@@ -13,9 +13,25 @@ pub(crate) struct Head {
     pub tip: Oid,
 }
 
-pub(crate) fn heads() -> Result<Vec<Head>> {
+pub(crate) fn repositories(after: Option<&str>) -> Result<Vec<String>> {
+    let cursor = after.map_or_else(|| "NULL".to_owned(), text);
+    let query = format!("SELECT git_rs.warm_repository_page({cursor}::uuid);");
+    let mut repos = Vec::<String>::new();
+    super::snapshot_rows(&[(&query, None)], |repo| {
+        let last = repos.last().map(String::as_str).or(after);
+        if repos.len() >= 128 || last.is_some_and(|id| id >= repo) {
+            return Err(invalid("invalid repository discovery page"));
+        }
+        repos.push(repo.to_owned());
+        Ok(())
+    })?;
+    Ok(repos)
+}
+
+pub(crate) fn heads(repository: &str) -> Result<Vec<Head>> {
+    let query = format!("SELECT git_rs.warm_heads_for({}::uuid);", text(repository));
     let mut heads = Vec::new();
-    super::snapshot_rows(&[("SELECT git_rs.warm_heads();", None)], |row| {
+    super::snapshot_rows(&[(&query, None)], |row| {
         let fields: Vec<_> = row.split('\t').collect();
         let [repo, principal, epoch, branch, tip] = fields.as_slice() else {
             return Err(invalid("invalid repository warm head"));
@@ -26,13 +42,23 @@ pub(crate) fn heads() -> Result<Vec<Head>> {
         let branch = unhex(branch.as_bytes())?;
         repository::ref_name(&branch)?;
         auth::principal(principal)?;
-        heads.push(Head {
+        let head = Head {
             repo: repo.to_string(),
             principal: principal.to_string(),
             epoch: epoch.parse()?,
             branch,
             tip: Oid::parse(tip.as_bytes())?,
-        });
+        };
+        if head.repo != repository
+            || heads.last().is_some_and(|last: &Head| {
+                last.principal != head.principal
+                    || last.epoch != head.epoch
+                    || last.branch >= head.branch
+            })
+        {
+            return Err(invalid("inconsistent repository warm scope"));
+        }
+        heads.push(head);
         Ok(())
     })?;
     Ok(heads)

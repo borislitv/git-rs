@@ -32,24 +32,40 @@ mod census;
 const MAX_COMMITS: usize = 2_000_000;
 const MAX_EDGES: usize = 8_000_000;
 const SELECTION_BYTES: usize = 8 << 20;
+const RETAINED_BYTES: usize = 512 << 20;
 type Id = gix::ObjectId;
 
 #[derive(Default)]
 struct Counts {
     changed: BTreeMap<Vec<u8>, u32>,
+    hot: BTreeSet<Vec<u8>>,
     bytes: usize,
 }
 impl Counts {
-    fn add(&mut self, path: Vec<u8>, n: u32) -> Result<()> {
+    fn add(&mut self, path: Vec<u8>, n: u32, threshold: u32) -> Result<()> {
         use std::collections::btree_map::Entry;
+        if self.hot.contains(&path) {
+            return Ok(());
+        }
+        // Counts can only increase in a proven continuation. On crossing the
+        // threshold move the key, keeping just one charged copy per path.
         match self.changed.entry(path) {
-            Entry::Occupied(mut entry) => *entry.get_mut() = entry.get().saturating_add(n),
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() = entry.get().saturating_add(n);
+                if *entry.get() > threshold {
+                    self.hot.insert(entry.remove_entry().0);
+                }
+            }
             Entry::Vacant(entry) => {
                 self.bytes += entry.key().len() + 96;
                 if self.bytes > census::PATH_BYTES {
                     return Err(invalid("warm census path capacity exceeded"));
                 }
-                entry.insert(n);
+                if n > threshold {
+                    self.hot.insert(entry.into_key());
+                } else {
+                    entry.insert(n);
+                }
             }
         }
         Ok(())
@@ -74,6 +90,21 @@ struct Selection {
 }
 
 impl Selection {
+    fn retain(&mut self, heads: &[Head]) {
+        let live: BTreeSet<_> = heads.iter().map(|h| h.tip).collect();
+        self.tips.retain(|tip, paths| {
+            if live.contains(tip) {
+                return true;
+            }
+            self.bytes -= Self::cost(paths);
+            false
+        });
+    }
+
+    fn cost(paths: &BTreeSet<Vec<u8>>) -> usize {
+        192 + paths.iter().map(|p| p.len() + 96).sum::<usize>()
+    }
+
     fn paths(
         &mut self,
         tip: Oid,
@@ -84,7 +115,7 @@ impl Selection {
             Entry::Occupied(entry) => Ok(Cow::Borrowed(entry.into_mut())),
             Entry::Vacant(entry) => {
                 let paths = scan()?;
-                let bytes = 192 + paths.iter().map(|p| p.len() + 96).sum::<usize>();
+                let bytes = Self::cost(&paths);
                 if self.bytes + bytes > SELECTION_BYTES {
                     // This is an optimization, never a limit on eligible work.
                     return Ok(Cow::Owned(paths));
@@ -275,7 +306,7 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                     if local && let Some(store) = &store {
                         for path in &row.files {
                             control.check()?;
-                            delta.counts.add(path.clone(), 1)?;
+                            delta.counts.add(path.clone(), 1, u32::MAX)?;
                         }
                         if let Some(full) = fresh.push(row) {
                             store.save(full, control)?;
@@ -283,7 +314,7 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                     } else {
                         for path in row.files {
                             control.check()?;
-                            delta.counts.add(path, 1)?;
+                            delta.counts.add(path, 1, u32::MAX)?;
                         }
                     }
                     if end {
@@ -302,17 +333,17 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
 
 fn pass(
     env: &Environment,
+    repo: &str,
     index: &mut Index,
     threshold: u32,
     limits: initial::Limits,
     seconds: u64,
 ) -> Result<()> {
-    let list = || Operation::new(5).enter(warm::heads);
+    let list = || Operation::new(5).enter(|| warm::heads(repo));
     let heads = list()?;
     let mut scanned = 0;
     let mut restored = 0;
     if heads != index.heads {
-        index.selection = Selection::default();
         if !heads
             .first()
             .zip(index.heads.first())
@@ -322,7 +353,7 @@ fn pass(
         {
             *index = Index::default();
         }
-        let mut delta = if let Some(new) = advance(env, &heads, index, seconds)? {
+        let delta = if let Some(new) = advance(env, &heads, index, seconds)? {
             new
         } else {
             // Ref deletion, reset or a non-provable fast-forward: lose the cache
@@ -338,66 +369,128 @@ fn pass(
             .counts
             .changed
             .keys()
-            .filter(|k| !index.counts.changed.contains_key(*k))
+            .filter(|k| !index.counts.changed.contains_key(*k) && !index.counts.hot.contains(*k))
             .map(|k| k.len() + 96)
             .sum();
         if index.counts.bytes + extra > census::PATH_BYTES {
             return Err(invalid("warm census path capacity exceeded"));
         }
+        let previous = index.counts.hot.len();
         for (path, n) in delta.counts.changed {
-            index.counts.add(path, n)?;
+            index.counts.add(path, n, threshold)?;
+        }
+        if previous == index.counts.hot.len() {
+            index.selection.retain(&heads);
+        } else {
+            // A new candidate can exist even on tips that did not move.
+            index.selection = Selection::default();
         }
         scanned = delta.seen.len();
         restored = delta.reused;
         index.edges += delta.edges;
-        index.seen.append(&mut delta.seen);
+        index.seen.extend(delta.seen);
         index.heads = heads;
     }
     let mut attempted = 0usize;
     let mut failures = 0usize;
     let mut tips = BTreeSet::<Oid>::new();
-    let mut diff = None;
     let mut tip_scans = 0;
+    let mut tip_trees = 0;
     for head in &index.heads {
-        if !tips.insert(head.tip) {
+        if index.counts.hot.is_empty() || !tips.insert(head.tip) {
             continue;
         }
         let selected = index.selection.paths(head.tip, || {
             tip_scans += 1;
-            let state = diff.get_or_insert_with(census::state);
             with_snapshot(env, head, seconds, |s, control, _| {
                 let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
-                let mut paths = census::changed(s, None, tree, state, control)?.files;
-                paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
-                Ok(paths)
+                census::select(s, tree, &index.counts.hot, control, &mut tip_trees)
             })
-        })?;
+        });
+        let Ok(selected) = selected else {
+            failures += 1;
+            continue;
+        };
         // A selection is not evidence that a body is ready or still authorized.
         for path in selected.iter() {
             attempted += 1;
-            if initial::run(
+            if let Err(error) = initial::run(
                 env,
                 Target::Head(head, path),
                 limits,
                 Instant::now() + limits.total,
                 Some(&index.seen),
-            )
-            .is_err()
-            {
+            ) {
+                if crate::metrics::timing_details_enabled() {
+                    eprintln!("warm_target_failed: {error}");
+                }
                 failures += 1; // One unsuitable file must not starve the rest.
             }
         }
     }
     eprintln!(
-        "repository_warm index_hits={restored} tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned}",
+        "repository_warm index_hits={restored} tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned} candidates={} tip_trees={tip_trees}",
         index.seen.len(),
         index.heads.len(),
         attempted,
-        failures
+        failures,
+        index.counts.hot.len(),
     );
     if failures != 0 {
         return Err(invalid("repository warm targets will be retried"));
     }
+    Ok(())
+}
+
+impl Index {
+    fn cost(&self) -> usize {
+        512 + self.seen.len() * 128
+            + self.counts.bytes
+            + self.selection.bytes
+            + self
+                .heads
+                .iter()
+                .map(|h| h.branch.len() + 384)
+                .sum::<usize>()
+    }
+}
+
+/// One active repository at a time. Only retain bounded RAM across sweeps;
+/// eviction affects reuse, never which repositories or files get processed.
+fn sweep(
+    env: &Environment,
+    indexes: &mut BTreeMap<String, Index>,
+    threshold: u32,
+    limits: initial::Limits,
+    seconds: u64,
+) -> Result<()> {
+    let mut next = BTreeMap::new();
+    let mut cursor = None;
+    let mut bytes = 0;
+    loop {
+        let page = Operation::new(5).enter(|| warm::repositories(cursor.as_deref()))?;
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().cloned();
+        for repo in page {
+            let mut index = indexes.remove(&repo).unwrap_or_default();
+            if let Err(error) = pass(env, &repo, &mut index, threshold, limits, seconds) {
+                eprintln!("repository warm pass incomplete: {error}");
+            }
+            let cost = index.cost();
+            if !index.heads.is_empty() && bytes + cost <= RETAINED_BYTES {
+                bytes += cost;
+                next.insert(repo, index);
+            }
+        }
+    }
+    if cursor.is_none() {
+        eprintln!(
+            "repository_warm index_hits=0 tip_scans=0 commits=0 heads=0 selected=0 failures=0 census_new=0 candidates=0 tip_trees=0"
+        );
+    }
+    *indexes = next;
     Ok(())
 }
 
@@ -408,7 +501,7 @@ pub(super) fn run(
     interval: u64,
 ) -> Result<()> {
     let threshold = setting("GIT_RS_WARM_MIN_COMMITS", 1000, MAX_COMMITS as u64)? as u32;
-    let mut index = Index::default();
+    let mut indexes = BTreeMap::new();
     // This deployment owns an inline PostgreSQL namespace. Reuse the normal
     // leased, grace-period-aware GC. Never use the source S3 key for cleanup.
     let maintenance = env
@@ -429,7 +522,7 @@ pub(super) fn run(
         {
             eprintln!("repository warm cache reclamation incomplete: {error}");
         }
-        if let Err(error) = pass(env, &mut index, threshold, limits, seconds) {
+        if let Err(error) = sweep(env, &mut indexes, threshold, limits, seconds) {
             eprintln!("repository warm pass incomplete: {error}");
         }
         thread::sleep(Duration::from_secs(interval));

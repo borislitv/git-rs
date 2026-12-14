@@ -52,6 +52,57 @@ pub(super) fn commit<P: VerifiedObjectProvider>(
     Ok((root, parents))
 }
 
+/// Visit each directory on a candidate path once. A Git tree is a flat byte
+/// stream: parse the siblings, but never expand unrelated subtrees or read a
+/// leaf object. Include the slash in prefix probes ("dir" vs "directory").
+pub(super) fn select<P: VerifiedObjectProvider>(
+    s: &SnapshotSession<P>,
+    root: ObjectId,
+    hot: &BTreeSet<Vec<u8>>,
+    control: &Control,
+    trees: &mut usize,
+) -> Result<BTreeSet<Vec<u8>>> {
+    use std::ops::Bound::{Included, Unbounded};
+    let mut selected = BTreeSet::new();
+    let mut pending = vec![(root, Vec::new())];
+    let mut queued = 96;
+    let mut path = Vec::with_capacity(4096);
+    while let Some((tree, prefix)) = pending.pop() {
+        queued -= prefix.len() + 96;
+        control.check()?;
+        let data = object(s, &tree, Kind::Tree)?;
+        *trees += 1;
+        path.clear();
+        path.extend_from_slice(&prefix);
+        for entry in TreeRefIter::from_bytes(data.as_slice(), tree.kind()) {
+            control.check()?;
+            let entry = entry?;
+            if prefix.len() + entry.filename.len() > 4096 {
+                continue;
+            }
+            path.truncate(prefix.len());
+            path.extend_from_slice(entry.filename);
+            if entry.mode.is_tree() {
+                path.push(b'/');
+                if hot
+                    .range::<[u8], _>((Included(path.as_slice()), Unbounded))
+                    .next()
+                    .is_some_and(|candidate| candidate.starts_with(&path))
+                {
+                    queued += path.len() + 96;
+                    if queued > PATH_BYTES {
+                        return Err(invalid("warm candidate directory capacity exceeded"));
+                    }
+                    pending.push((entry.oid.to_owned(), path.clone()));
+                }
+            } else if (entry.mode.is_blob() || entry.mode.is_link()) && hot.contains(&path) {
+                selected.insert(path.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+
 pub(super) struct Changes {
     pub files: BTreeSet<Vec<u8>>,
     // Gitoxide visits changed directories (including empty ones) and gitlinks

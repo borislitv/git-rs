@@ -183,12 +183,17 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
     {
         return Err(invalid("invalid repository warm role"));
     }
-    auth::repository(slug)?;
+    if slug != "*" {
+        auth::repository(slug)?;
+    }
     auth::principal(principal)?;
     if sql("SELECT to_regnamespace('git_rs') IS NULL;")?.trim() == "t" {
         migrate()?;
     }
     source_initialized()?;
+    if sql("SELECT to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL;")?.trim() != "t" {
+        return Err(invalid("run git-rs migrate before configuring repository discovery"));
+    }
     // Sharing the application login is explicit and needs no grants. Discovery
     // still requires repository access for the configured Git principal.
     let Some(role) = role else {
@@ -214,6 +219,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
         ON CONFLICT(worker) DO UPDATE SET slug=EXCLUDED.slug,principal=EXCLUDED.principal;
         GRANT USAGE ON SCHEMA git_rs TO \"{role}\";
         GRANT EXECUTE ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer),
+          git_rs.warm_repository_page(uuid),git_rs.warm_heads_for(uuid),
           git_rs.warm_identity(uuid),git_rs.warm_snapshot(uuid),git_rs.warm_release(uuid),
           git_rs.warm_check(uuid,uuid,bigint,bigint,bytea) TO \"{role}\"; COMMIT;", text(slug), text(principal)))?;
     Ok(())

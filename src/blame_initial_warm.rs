@@ -436,7 +436,7 @@ fn ordinary(
         let held = Source::acquire_warm(slot, operation.clone(), budget)?
             .ok_or_else(|| invalid("initial warm fallback source unavailable"))?;
         target.check(&held)?;
-        drop(derive::derive_source(
+        let result = derive::derive_source(
             env.clone(),
             held.source,
             target.principal,
@@ -444,7 +444,12 @@ fn ordinary(
             derive::Lane::Reconcile,
             &control,
             budget,
-        )?);
+        )?;
+        if matches!(slot, crate::metadata::warm::Target::Head(..))
+            && !matches!(result, super::super::Outcome::Complete(_))
+        {
+            return Err(invalid("repository warm fallback did not complete"));
+        }
         Ok(())
     })
 }
