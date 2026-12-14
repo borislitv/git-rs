@@ -30,11 +30,14 @@ def main():
         parser.error("runtime Gitoxide provenance differs from the release source")
     version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
     package = args.directory / f"git-rs-{version}.tgz"
+    client = args.directory / f"git-rblame-{version}-linux-amd64.tar.gz"
     image = "ghcr.io/" + args.repository.lower()
     chart = "oci://ghcr.io/" + args.repository.split("/")[0].lower() + "/charts/git-rs"
     metadata = {
         "version": version,
         "git_commit": args.commit,
+        "client": {"name": "git-rblame", "platform": "linux/amd64", "package": client.name,
+                   "sha256": hashlib.sha256(client.read_bytes()).hexdigest()},
         "image": {"tag": image + ":" + version, "reference": image + "@" + args.image_digest,
                   "platform": "linux/amd64", "gitoxide": json.loads(source.read_text())["source"],
                   "package_inventory": {"file": inventory.name,
@@ -43,7 +46,7 @@ def main():
                   "package": package.name, "sha256": hashlib.sha256(package.read_bytes()).hexdigest()},
         "verification": (
             "Focused HTTP authentication and S3/TLS contracts, Helm 3/4 with operator schemas, "
-            "synthetic native Git push and clone at / on the release image, anonymous GHCR pulls"
+            "native Git push/clone and git rblame parity at / on the release image, anonymous GHCR pulls"
         ),
         "limitations": (
             "Experimental prerelease; full runtime qualification is separate. "
@@ -54,7 +57,7 @@ def main():
     report.write_text(json.dumps(metadata, indent=2) + "\n")
     (args.directory / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
-        for path in [package, report, source, inventory]))
+        for path in [package, client, report, source, inventory]))
     (args.directory / "NOTES.md").write_text(
         f"## git-rs {version}\n\n"
         "Experimental stateless Git backend in safe Rust. PostgreSQL owns refs/catalog; "
@@ -64,6 +67,8 @@ def main():
         "The HA profile bootstraps separate source/cache databases and continuously warms hot paths. "
         "The chart selects this release's runtime by digest.\n\n"
         f"- Image: `{image}@{args.image_digest}` (Linux amd64; tag `{version}`).\n"
+        f"- Optional Git extension: `{client.name}` (Ubuntu 24.04 amd64, OpenSSL 3). "
+        f"[Installation and usage](https://github.com/{args.repository}/blob/{args.commit}/docs/rblame.md).\n"
         f"- Chart: `{chart}`, version `{version}`, manifest `{args.chart_digest}`.\n"
         f"- Source commit: `{args.commit}`.\n"
         "- Attached chart archive, SHA256SUMS and release.json record exact published references.\n\n"

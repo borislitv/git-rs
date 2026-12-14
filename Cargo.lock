@@ -823,8 +823,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-rblame"
+version = "0.1.0-rc.7"
+dependencies = [
+ "flate2",
+ "openssl",
+ "percent-encoding",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "git-rs"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",

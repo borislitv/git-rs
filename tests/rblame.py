@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Exercise the installed Git command against an independent synthetic response."""
+import gzip
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+
+
+def exercise(binary, directory):
+    env = dict(PATH=str(binary.parent) + os.pathsep + os.environ["PATH"], HOME=str(directory),
+               GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+
+    def git(*args, fail=False):
+        result = subprocess.run(["git", *args], cwd=directory, env=env, capture_output=True, timeout=15)
+        assert bool(result.returncode) == fail, result.stderr
+        if fail:
+            assert not result.stdout
+        return result.stdout
+
+    git("init", "-q", "-b", "main")
+    path = "name + space"
+    blob = b"alpha\n\tbeta\ngamma"
+    (directory / path).write_bytes(blob)
+    git("add", path)
+    git("-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample")
+    commit = git("rev-parse", "HEAD").strip()
+    flags = ("--root", "--line-porcelain")
+    expected = git("blame", *flags, "HEAD", "--", path)
+    group = expected.split(b"\n\t", 1)[0] + b"\n"
+    digest = hashlib.sha256(commit + path.encode() + b"\0" + blob + b"\n").digest()
+    wire = gzip.compress(group + b"end\n" + digest)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("X-Git-Rs-Lines")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.git-rs.blame-groups-v1+gzip")
+            self.end_headers()
+            self.wfile.write(wire)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            git("config", "rblame.url", f"http://127.0.0.1:{server.server_port}/team/project.git")
+            git("config", "rblame.anonymous", "true")
+            assert git("rblame", "--require-server", *flags, "--", path) == expected
+            args = (*flags, "-L", "2,2", "HEAD", "--", path)
+            assert git("rblame", "--require-server", *args) == git("blame", *args)
+            url = f"/team/project.git/blame/{commit.decode()}?path=name%20%2B%20space"
+            assert requests == [(url, None), (url, "2-2")]
+            wire = wire[:-1]
+            git("rblame", "--require-server", *args, fail=True)
+            assert git("rblame", *args) == git("blame", *args)
+            (directory / path).write_bytes(b"not published\n")
+            assert git("rblame", *flags, "--", path) == git("blame", *flags, "--", path)
+            git("rblame", "--require-server", "--", path, fail=True)
+            assert len(requests) == 4, "dirty working tree reached the network"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        exercise(Path(sys.argv[1]).resolve(strict=True), Path(work))

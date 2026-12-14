@@ -11,6 +11,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+mod groups;
+
 pub const MAX_BODY: u64 = 4 * 1024 * 1024 * 1024;
 
 pub struct Request {
@@ -21,6 +23,7 @@ pub struct Request {
     chunked: bool,
     body_limit: Option<u64>,
     authorization: Option<String>,
+    groups: Option<groups::Selection>,
 }
 
 pub enum Action {
@@ -167,6 +170,7 @@ impl Request {
             chunked,
             body_limit,
             authorization: headers.remove("authorization"),
+            groups: groups::Selection::parse(&headers)?,
         })
     }
 
@@ -334,7 +338,15 @@ fn handle_bounded(
         },
     };
     if let Action::Blame(query) = &request.action {
-        return handle_blame(stream, engine, principal, &request.slug, query, timer);
+        return handle_blame(
+            stream,
+            engine,
+            principal,
+            &request.slug,
+            query,
+            request.groups,
+            timer,
+        );
     }
     if request.service == crate::auth::Service::Receive {
         let result = engine.receive_http(&request, principal, &mut input, stream);
@@ -356,6 +368,7 @@ fn handle_blame(
     principal: &str,
     slug: &str,
     query: &crate::blame::Request,
+    groups: Option<groups::Selection>,
     timer: &mut RequestTimer,
 ) -> Result<()> {
     let operation = crate::process::Operation::current()
@@ -403,6 +416,9 @@ fn handle_blame(
                 },
                 || metrics::measure(Metric::Stage(Stage::BlameSend), || {
                     body.check()?;
+                    if let Some(selection) = groups {
+                        return groups::send(stream, &body, selection, query);
+                    }
                     write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",

@@ -32,10 +32,16 @@ jobs:
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.3.1
-      - name: Require the smoke-tested image artifact
+      - name: Require smoke-tested image and extension artifacts
         env:
           VERIFIED_ARTIFACT_ID: ${{ needs.verify.outputs.verified_images }}
-        run: '[[ "$VERIFIED_ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+          VERIFIED_CLIENT_ID: ${{ needs.verify.outputs.verified_client }}
+        run: '[[ "$VERIFIED_ARTIFACT_ID" =~ ^[0-9]+$ && "$VERIFIED_CLIENT_ID" =~ ^[0-9]+$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.verified_client }}
+          merge-multiple: true
+          path: dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.verify.outputs.verified_images }}
@@ -103,6 +109,7 @@ jobs:
               --title "git-rs $VERSION" --notes-file dist/NOTES.md
           fi
           gh release upload "$GITHUB_REF_NAME" "dist/git-rs-$VERSION.tgz" \
+            "dist/git-rblame-$VERSION-linux-amd64.tar.gz" \
             dist/release.json dist/SHA256SUMS dist/runtime-gitoxide.json dist/runtime-packages.tsv --clobber
       - name: Verify anonymous access and publish release
         run: |

@@ -21,6 +21,8 @@
 !crates/
 !crates/git-core/
 !crates/git-core/**
+!crates/git-rblame/
+!crates/git-rblame/**
 !charts/
 !charts/git-rs/
 !charts/git-rs/**

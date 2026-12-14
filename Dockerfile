@@ -69,6 +69,7 @@ COPY benches ./benches
 COPY tests/support ./tests/support
 COPY tests/receive_fixture.rs tests/blame_reuse.rs ./tests/
 COPY crates/git-core ./crates/git-core
+COPY crates/git-rblame ./crates/git-rblame
 COPY docs/*-source.json ./docs/
 COPY tools/check-core-source.py tools/dependency-notices.py ./tools/
 RUN python3 tools/check-core-source.py \

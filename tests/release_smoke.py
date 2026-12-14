@@ -78,6 +78,16 @@ def push_and_clone(directory, listener, token):
     git("clone", "--quiet", "--single-branch", "-b", "main", remote, clone)
     assert git("-C", clone, "rev-parse", "HEAD") == git("-C", source, "rev-parse", "HEAD")
     assert (clone / "file.txt").read_bytes() == PAYLOAD
+    # Use the credential protocol rather than putting the token on the
+    # command line. The isolated HOME is removed with this fixture.
+    del env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]
+    git("-C", clone, "config", "credential.helper", "store")
+    run(["git", "-C", clone, "credential", "approve"], env=env,
+        input=f"url={remote}\nusername=writer\npassword={token}\n\n".encode())
+    git("-C", clone, "config", "rblame.url", remote)
+    expected = git("-C", clone, "blame", "--root", "--line-porcelain", "HEAD", "--", "file.txt")
+    actual = git("-C", clone, "rblame", "--require-server", "--line-porcelain", "HEAD", "--", "file.txt")
+    assert actual == expected and PAYLOAD in actual, "native/remote release blame mismatch"
 
 
 def smoke(image):

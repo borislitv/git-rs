@@ -69,7 +69,9 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
-**0.1.0-rc.6** adds an [opt-in multipart bootstrap profile](docs/large-receive.md)
+**0.1.0-rc.7** ships [git rblame](docs/rblame.md) alongside the runtime and chart,
+and adds signed history blocks shared across repository warmers.
+**0.1.0-rc.6** added an [opt-in multipart bootstrap profile](docs/large-receive.md)
 for the first Smart HTTP push to an empty repository. It drops the fixed HTTP
 receive body ceiling for that profile and verifies the stored pack before
 publishing refs. Existing profiles keep their limits.
@@ -152,6 +154,9 @@ Subsequent fetches can update the graph incrementally. For a manual refresh use
 These settings are per clone. Filters can skip unrelated changes; a file edited
 in every commit can still require every diff. Git transfers normal objects and
 refs. The server's optional caches are independent of this local index.
+
+For files edited in many commits, the optional [git rblame](docs/rblame.md)
+extension can retrieve shared attribution and combine it with local file bytes.
 
 The gateway terminates HTTPS, preserves `Authorization`, and connects over a trusted/encrypted
 path to the backend. The application HTTP listener is plaintext; HTTPRoute alone supplies neither
