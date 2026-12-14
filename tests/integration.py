@@ -941,6 +941,14 @@ def history_core_test(f):
     assert f.cli("history", slug, "alice", "--ref", "refs/heads/main", "--max-commits", "2").stdout == f.git(
         source, "rev-list", "--topo-order", "-n", "2", "main").stdout
     assert f.cli("history", slug, "alice", "--max-commits", "0", ok=False).returncode
+    # One shared merge fixture: side.txt is introduced on side, and again
+    # relative to main's first parent when the merge brings it to main.
+    assert f.cli("history", slug, "alice", "--path", "side.txt").stdout == f.git(
+        source, "rev-parse", "main", "side").stdout
+    assert f.cli("history", slug, "alice", "--max-commits", "1", "--path", "file.txt").stdout == f.git(
+        source, "rev-parse", "main^1").stdout
+    assert f.cli("history", slug, "alice", "--path", "--ref").stdout == b""
+    assert f.cli("history", slug, "unregistered", "--path", "side.txt", ok=False).returncode
     backup = f.server / "all-refs.bundle"
     assert f.cli("backup", slug, "unregistered", "--output", backup, ok=False).returncode
     assert not backup.exists()

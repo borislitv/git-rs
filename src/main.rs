@@ -14,6 +14,7 @@ use git_rs::{
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
@@ -526,7 +527,20 @@ fn health_path(input: &mut impl BufRead) -> Result<String> {
 }
 
 fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    // History ref names and paths are Git bytes, including non-UTF-8 argv.
+    let mut raw = std::env::args_os().collect::<Vec<_>>();
+    let history_options = if raw.len() > 4 && raw[1] == "history" {
+        raw.split_off(4)
+    } else {
+        Vec::new()
+    };
+    let args = raw
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| invalid("expected UTF-8 argument"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     match args.get(1).map(String::as_str) {
         Some("--version") => {
             println!("git-rs {}", env!("CARGO_PKG_VERSION"));
@@ -594,22 +608,30 @@ fn run() -> Result<()> {
             };
             git_rs::process::Operation::new(engine.operation_seconds).enter(|| match action {
                 "history" => {
-                    let branch = if args.iter().any(|arg| arg == "--ref") {
-                        Some(option(&args, "--ref")?)
-                    } else {
-                        None
-                    };
-                    let max = if args.iter().any(|arg| arg == "--max-commits") {
-                        option(&args, "--max-commits")?.parse()?
-                    } else {
-                        1_000_000
-                    };
-                    let history = history::list(
+                    // Consume pairs so that a literal filename like '--ref' is data.
+                    let (mut branch, mut max, mut path) = (None, None, None);
+                    let mut options = history_options.iter();
+                    while let Some(key) = options.next() {
+                        let value = options
+                            .next()
+                            .ok_or_else(|| invalid("missing history option value"))?
+                            .as_bytes();
+                        match key.as_bytes() {
+                            b"--ref" if branch.is_none() => branch = Some(value),
+                            b"--max-commits" if max.is_none() => {
+                                max = Some(std::str::from_utf8(value)?.parse()?)
+                            }
+                            b"--path" if path.is_none() => path = Some(value),
+                            _ => return Err(invalid("unknown or duplicate history option")),
+                        }
+                    }
+                    let history = history::list_filtered(
                         &engine,
                         &args[2],
                         &args[3],
-                        branch.as_deref().map(str::as_bytes),
-                        max,
+                        branch,
+                        max.unwrap_or(1_000_000),
+                        path,
                     )?;
                     let mut output = std::io::stdout().lock();
                     for id in history.iter() {
@@ -637,7 +659,7 @@ fn run() -> Result<()> {
             })
         }
         _ => Err(invalid(
-            "usage: git-rs serve --socket PATH [--http ADDRESS --http-credentials FILE | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | history REPO PRINCIPAL [--ref refs/heads/NAME --max-commits COUNT] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
+            "usage: git-rs serve --socket PATH [--http ADDRESS --http-credentials FILE | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | history REPO PRINCIPAL [--ref refs/heads/NAME] [--max-commits COUNT] [--path PATH] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
         )),
     }
 }

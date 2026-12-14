@@ -13,6 +13,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub const MAX_HISTORY_PATH_BYTES: usize = 4096;
+
 pub struct History {
     ids: ChargedVec<ObjectId>,
 }
@@ -62,6 +64,7 @@ impl gix_traverse::commit::topo::Budget for TopoBudget {
     }
 }
 
+#[derive(Clone, Copy)]
 struct HeaderFind<'a> {
     control: &'a Control,
     known: &'a Map<ObjectId, usize>,
@@ -91,6 +94,17 @@ impl Drop for CommitHeaders<'_> {
     }
 }
 
+impl HeaderFind<'_> {
+    fn header(&self, id: &oid) -> Result<&[u8]> {
+        self.control.check()?;
+        let position = self
+            .known
+            .get(&id.to_owned())
+            .ok_or_else(|| invalid("topological read escaped the complete inventory"))?;
+        Ok(self.headers[*position].as_slice())
+    }
+}
+
 impl gix_object::Find for HeaderFind<'_> {
     fn try_find<'a>(
         &self,
@@ -99,12 +113,7 @@ impl gix_object::Find for HeaderFind<'_> {
     ) -> gix_error::Result<Option<gix_object::Data<'a>>> {
         buffer.clear();
         let result = (|| -> Result<()> {
-            self.control.check()?;
-            let position = self
-                .known
-                .get(&id.to_owned())
-                .ok_or_else(|| invalid("topological read escaped the complete inventory"))?;
-            let header = self.headers[*position].as_slice();
+            let header = self.header(id)?;
             if buffer.capacity() < header.len() {
                 return Err(invalid("topological Find buffer was not admitted"));
             }
@@ -126,6 +135,21 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     /// Native-style topological order, not breadth-first or timestamp-pruned
     /// ancestry. Preflight exhaustively counts all physical nodes and edges.
     pub fn history(&self, tip: ObjectId, max: usize) -> Result<History> {
+        self.ordered_history(tip, max, None)
+    }
+
+    /// Keep commits whose literal path changed relative to the first parent.
+    /// All parents are walked; a merge and a side commit may both appear.
+    /// Compare entry identity and mode, never the contents of a leaf blob.
+    pub fn path_history(&self, tip: ObjectId, max: usize, path: &[u8]) -> Result<History> {
+        if path.len() > MAX_HISTORY_PATH_BYTES {
+            return Err(invalid("history path exceeds 4096 bytes"));
+        }
+        Self::validate_path(path)?;
+        self.ordered_history(tip, max, Some(path))
+    }
+
+    fn ordered_history(&self, tip: ObjectId, max: usize, path: Option<&[u8]>) -> Result<History> {
         if max == 0 || max > self.limits.max_graph_objects {
             return Err(invalid("history count limit exceeded"));
         }
@@ -162,35 +186,65 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             }
             Ok(())
         })?;
+        let commits = reachable.len();
+        drop(reachable);
         let _setup = self.capacity.reservation(4096)?;
         let admission = Arc::new(TopoBudget {
             control: self.control.clone(),
             capacity: self.capacity.clone(),
             reservation: Mutex::new(None),
         });
-        let mut walk = gix_traverse::commit::topo::Builder::new(HeaderFind {
+        let source = HeaderFind {
             control: &self.control,
             known: &known,
             headers: headers.values.as_slice(),
-        })
-        .with_tips([tip])
-        .sorting(gix_traverse::commit::topo::Sorting::TopoOrder)
-        .with_admission(
-            admission,
-            gix_traverse::commit::topo::Limits {
-                commits: reachable.len(),
-                edges,
-                buffer_bytes: MAX_METADATA_HEADER_BYTES,
-            },
-        )?
-        .build_admitted()?;
+        };
+        let mut walk = gix_traverse::commit::topo::Builder::new(source)
+            .with_tips([tip])
+            .sorting(gix_traverse::commit::topo::Sorting::TopoOrder)
+            .with_admission(
+                admission,
+                gix_traverse::commit::topo::Limits {
+                    commits,
+                    edges,
+                    buffer_bytes: MAX_METADATA_HEADER_BYTES,
+                },
+            )?
+            .build_admitted()?;
         let mut ids = ChargedVec::new(self.capacity.clone(), max)?;
-        for _ in 0..max {
+        // A root tree fixes the answer for this exact path, including absence.
+        // Keep the index local to this authorized walk; no ref or ACL cache.
+        let mut entry = if let Some(path) = path {
+            let mut entries = Map::new(self.capacity.clone(), commits)?;
+            Some(move |id: &ObjectId| -> Result<_> {
+                let tree = gix_object::CommitRefIter::from_bytes(source.header(id)?, id.kind())
+                    .tree_id()?;
+                if let Some(value) = entries.get(&tree) {
+                    return Ok(*value);
+                }
+                let value = self.tree_entry(tree, path)?;
+                entries.insert(tree, value, &self.control)?;
+                Ok(value)
+            })
+        } else {
+            None
+        };
+        while ids.as_slice().len() < max {
             self.control.check()?;
             let Some(info) = walk.next() else {
                 break;
             };
-            ids.push(info?.id, &self.control)?;
+            let info = info?;
+            if let Some(entry) = &mut entry {
+                let before = match info.parent_ids.first() {
+                    Some(parent) => entry(parent)?,
+                    None => None,
+                };
+                if entry(&info.id)? == before {
+                    continue;
+                }
+            }
+            ids.push(info.id, &self.control)?;
         }
         drop(walk);
         self.control.check()?;

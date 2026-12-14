@@ -487,6 +487,16 @@ prints ordered commit OIDs using maintained topological traversal. The limit acc
 `1..1000000`; an omitted ref selects the snapshot's actual default branch. The
 completed result retains source holds and CPU admission through output consumption.
 
+`git-rs history team/project alice --path src/lib.rs --max-commits 20` prints up to
+20 **matching** OIDs. The path is one literal repository-relative byte string
+(1–4096 bytes; no empty, `.` or `..` components). Quote shell metacharacters.
+Directories compare by tree ID, files by ID and mode. Links and submodules are
+entries, never followed. Deletion counts; a root compares against absence.
+The walk still visits all parents in topological order, comparing each commit
+with its first parent. A merge and the side commit that introduced a change can
+both appear. There is no rename following or `git log -- PATH` simplification.
+The limit bounds output; even a short query verifies the full commit inventory.
+
 Bundles preserve native Git refs/objects, not PostgreSQL permissions/audit/operations. To restore
 Git contents into a new repository, verify the bundle, mirror-clone it, create a fresh logical
 repository/grant, then use ordinary `git push --mirror` with an authorized owner identity.

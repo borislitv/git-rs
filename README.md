@@ -54,6 +54,20 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
   Smart HTTP verifies Secret-backed credentials for each request and applies the same repository
   permissions as SSH. An optional HTTPRoute attaches to an existing Istio Gateway API listener.
 
+### Path history and imported repositories
+
+Convert legacy histories (for example CVS) to ordinary Git commits and refs before pushing.
+Keep revision mappings and conversion policy with the importer. The server uses the same
+merge graph, byte paths, access checks and backup format for imported and native repositories.
+
+For a file or directory, [history `--path`](OPERATIONS.md#native-compatible-backups-and-ordered-history)
+compares tree entries against the first parent while walking every side branch. A query
+reuses verified commit headers and remembers hits and misses by root tree ID. It needs no
+checkout, leaf blob reads or permanent path index. The trade-off is a full commit inventory
+and potentially many tree reads on a cold query. As with Git's
+[commit-graph](https://git-scm.com/docs/commit-graph), an acceleration index should be
+rebuildable from Git objects; it must never define which commits a reader can see.
+
 ## Releases and Helm
 
 **0.1.0-rc.6** adds an [opt-in multipart bootstrap profile](docs/large-receive.md)

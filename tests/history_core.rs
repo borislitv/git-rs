@@ -63,6 +63,77 @@ fn topology_keeps_all_merge_parents_despite_reversed_commit_clocks() -> Result<(
 }
 
 #[test]
+fn literal_history_filters_before_limiting_without_loading_leaf_blobs() -> Result<()> {
+    let mut graph = Graph::default();
+    // Deliberately omit leaf payloads: this query compares physical tree entries.
+    let blob = ranges::oid(gix::objs::Kind::Blob, b"synthetic")?;
+    let leaf = graph.tree(b"*-\xff", blob)?;
+    let tree = graph.object(
+        gix::objs::Kind::Tree,
+        &[b"40000 dir\0".as_slice(), leaf.as_slice()].concat(),
+    )?;
+    let empty = graph.object(gix::objs::Kind::Tree, b"")?;
+    let root = graph.commit(empty, &[], 10)?;
+    let left = graph.commit(empty, &[root], 12)?;
+    let side = graph.commit(tree, &[root], 11)?;
+    let merge = graph.commit(tree, &[left, side], 13)?;
+    let deleted = graph.commit(empty, &[merge], 14)?;
+    let tip = graph.commit(empty, &[deleted], 15)?;
+    let stop = control();
+    let snapshot = graph
+        .source()?
+        .open(stop.clone(), CapacityBudget::new(16 << 20), limits())?;
+    let path = b"dir/*-\xff";
+    for (name, max, expected) in [
+        (path.as_slice(), 6, vec![deleted, merge, side]),
+        (path, 1, vec![deleted]),
+        (b"dir", 2, vec![deleted, merge]),
+        (b"dir/*", 6, vec![]),
+    ] {
+        assert!(snapshot.path_history(tip, max, name)?.iter().eq(expected));
+    }
+    for invalid in [
+        b"".as_slice(),
+        b"dir//x",
+        b"../x",
+        b"/x",
+        b"x\0y",
+        &[b'x'; 4097],
+    ] {
+        assert!(snapshot.path_history(tip, 1, invalid).is_err());
+    }
+    stop.cancel();
+    assert!(snapshot.path_history(tip, 1, path).is_err());
+    Ok(())
+}
+
+#[test]
+fn literal_history_counts_mode_changes_and_never_follows_links() -> Result<()> {
+    let mut graph = Graph::default();
+    let blob = ranges::oid(gix::objs::Kind::Blob, b"target")?;
+    let mut commits = Vec::new();
+    for mode in ["100644", "100755", "120000", "160000"] {
+        let target = if mode == "160000" { commits[0] } else { blob };
+        let mut bytes = format!("{mode} name\0").into_bytes();
+        bytes.extend_from_slice(target.as_slice());
+        let tree = graph.object(gix::objs::Kind::Tree, &bytes)?;
+        commits.push(graph.commit(
+            tree,
+            commits.last().copied().as_slice(),
+            commits.len() as u64 + 1,
+        )?);
+    }
+    let tip = commits[3];
+    let snapshot = graph
+        .source()?
+        .open(control(), CapacityBudget::new(16 << 20), limits())?;
+    commits.reverse();
+    assert!(snapshot.path_history(tip, 4, b"name")?.iter().eq(commits));
+    assert!(snapshot.path_history(tip, 1, b"name/child")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn rewrite_drops_cut_parents_and_signatures_but_preserves_other_raw_bytes() -> Result<()> {
     let mut graph = Graph::default();
     let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;

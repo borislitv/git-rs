@@ -155,6 +155,7 @@ struct ListHistory {
     cache: Arc<Cache>,
     tip: gix::ObjectId,
     max: usize,
+    path: Option<Vec<u8>>,
 }
 
 struct HistoryReady {
@@ -167,7 +168,10 @@ impl CpuJob for ListHistory {
 
     fn run(self, control: &Control, budget: &CapacityBudget) -> Result<Self::Output> {
         let snapshot = open(self.source.clone(), self.store, self.cache, control, budget)?;
-        let history = snapshot.history(self.tip, self.max)?;
+        let history = match &self.path {
+            Some(path) => snapshot.path_history(self.tip, self.max, path)?,
+            None => snapshot.history(self.tip, self.max)?,
+        };
         control.check()?;
         Ok(HistoryReady {
             history,
@@ -207,6 +211,22 @@ pub fn list(
     branch: Option<&[u8]>,
     max: usize,
 ) -> Result<CommitHistory> {
+    list_filtered(engine, slug, principal, branch, max, None)
+}
+
+/// A literal path filters the result of the same authorized branch walk.
+pub fn list_filtered(
+    engine: &Engine,
+    slug: &str,
+    principal: &str,
+    branch: Option<&[u8]>,
+    max: usize,
+    path: Option<&[u8]>,
+) -> Result<CommitHistory> {
+    if path.is_some_and(|p| p.is_empty() || p.len() > git_rs_core::history::MAX_HISTORY_PATH_BYTES)
+    {
+        return Err(invalid("history path must be in 1..=4096 bytes"));
+    }
     if !(1..=1_000_000).contains(&max) {
         return Err(invalid("history count must be in 1..=1000000"));
     }
@@ -231,6 +251,7 @@ pub fn list(
             cache: engine.cache.clone(),
             tip,
             max,
+            path: path.map(<[u8]>::to_vec),
         })?
         .ok_or_else(|| invalid("history interrupted before completion"))?;
     completed.source.check()?;
