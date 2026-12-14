@@ -39,6 +39,8 @@ def notices(package, provenance):
         candidates.add(directory / package["license_file"])
     for document in provenance:
         source = document.get("source")
+        if isinstance(source, str) and source == package.get("source"):
+            candidates.update(root / name for name in document.get("package_notices", {}).get(package["name"], []))
         if not isinstance(source, dict) or not source.get("git"):
             continue
         prefix = "git+" + source["git"] + "?rev=" + source["rev"] + "#"

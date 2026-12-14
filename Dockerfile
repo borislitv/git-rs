@@ -77,6 +77,7 @@ RUN python3 tools/check-core-source.py \
 FROM build-inputs AS build
 RUN cargo build --release --offline --locked \
     && cargo metadata --format-version 1 --offline --locked > /tmp/cargo-metadata.json \
+    && python3 tools/check-core-source.py --cargo-metadata /tmp/cargo-metadata.json \
     && python3 tools/dependency-notices.py --metadata /tmp/cargo-metadata.json --output /build/release-notices \
     && rm /tmp/cargo-metadata.json
 

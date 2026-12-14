@@ -169,7 +169,7 @@ fn frame_at_level(
     window_log: u32,
     level: i32,
 ) -> Vec<u8> {
-    use zstd::zstd_safe::{self, CCtx, CParameter};
+    use zstd_safe::{CCtx, CParameter};
     let mut context = CCtx::try_create().unwrap();
     for parameter in [
         CParameter::CompressionLevel(level),
@@ -236,13 +236,13 @@ fn beneficial_compression_roundtrip_retains_only_payload_capacity_not_native_wor
             openssl::sha::sha256(encoded.bytes())
         );
         assert!(matches!(
-            zstd::zstd_safe::get_frame_header(encoded.bytes()).unwrap(),
-            zstd::zstd_safe::FrameHeaderStatus::Complete(header)
-                if header.frame_type == zstd::zstd_safe::FrameType::Zstandard
-                    && header.content_size == Some(256 * 1024)
-                    && header.window_size <= 1 << 20
-                    && header.checksum
-                    && header.dict_id.is_none()
+            zstd_safe::get_frame_header(encoded.bytes()).unwrap(),
+            zstd_safe::FrameHeaderStatus::Complete(header)
+                if header.frameType == zstd_safe::FrameType::ZSTD_frame
+                    && header.frameContentSize == 256 * 1024
+                    && header.windowSize <= 1 << 20
+                    && header.checksumFlag == 1
+                    && header.dictID == 0
         ));
         assert!(encoded.bytes().len() <= bytes.len() - bytes.len().div_ceil(16));
         assert!(
@@ -322,10 +322,10 @@ fn strict_header_rejection_precedes_native_or_output_admission() {
         let dict_offset = if dictionary[4] & 0x20 != 0 { 5 } else { 6 };
         dictionary[4] = (dictionary[4] & !3) | 1;
         dictionary.insert(dict_offset, 1);
-        let header = zstd::zstd_safe::get_frame_header(&dictionary).unwrap();
+        let header = zstd_safe::get_frame_header(&dictionary).unwrap();
         assert!(
-            matches!(header, zstd::zstd_safe::FrameHeaderStatus::Complete(header)
-            if header.dict_id.is_some() && header.content_size == Some(8192))
+            matches!(header, zstd_safe::FrameHeaderStatus::Complete(header)
+            if header.dictID != 0 && header.frameContentSize == 8192)
         );
         let oversized = vec![9; 2 * 1024 * 1024];
         let wide = frame(&oversized, true, true, 21);

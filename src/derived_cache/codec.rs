@@ -188,13 +188,17 @@ pub(super) fn decode(
 
 mod native {
     use super::*;
-    use zstd::zstd_safe::{
+    use zstd_safe::{
         self, CCtx, CParameter, DCtx, DParameter, FrameHeaderStatus, FrameType, InBuffer, OutBuffer,
     };
 
     const LEVEL: i32 = 2;
     const WINDOW_LOG: u32 = 20;
     const WINDOW_BYTES: usize = 1 << WINDOW_LOG;
+    // Coarse reservations for the fixed, single-threaded level-2 profile.
+    // Requalify these envelopes at every preset or native version change.
+    const ENCODER_BYTES: usize = 4 << 20;
+    const DECODER_BYTES: usize = 2 << 20;
     // A fresh single-threaded context has a small number of native allocations
     // (context, workspace and streaming buffers), not one per input block. Admit
     // 16 conventional 4 KiB pages for allocator rounding/metadata, Rust context
@@ -225,8 +229,8 @@ mod native {
     // Header parsing allocates no native context and examines at most 18 bytes.
     fn check_header(bytes: &[u8], logical_size: usize) -> Result<()> {
         process::check_operation()?;
-        let prefix_size = usize::try_from(zstd_safe::FRAMEHEADERSIZE_MAX)?;
-        let header = match zstd_safe::get_frame_header(&bytes[..bytes.len().min(prefix_size)]) {
+        const MAX_HEADER: usize = 18; // RFC 8878: magic + at most 14 header bytes
+        let header = match zstd_safe::get_frame_header(&bytes[..bytes.len().min(MAX_HEADER)]) {
             Ok(FrameHeaderStatus::Complete(header)) => header,
             Ok(FrameHeaderStatus::Incomplete { .. }) => {
                 return Err(invalid("cache zstd truncated frame header"));
@@ -238,11 +242,11 @@ mod native {
                 )));
             }
         };
-        if header.frame_type != FrameType::Zstandard
-            || header.content_size != Some(u64::try_from(logical_size)?)
-            || header.window_size > u64::try_from(WINDOW_BYTES)?
-            || header.dict_id.is_some()
-            || !header.checksum
+        if header.frameType != FrameType::ZSTD_frame
+            || header.frameContentSize != u64::try_from(logical_size)?
+            || header.windowSize > u64::try_from(WINDOW_BYTES)?
+            || header.dictID != 0
+            || header.checksumFlag != 1
         {
             return Err(invalid("cache zstd unsupported frame profile"));
         }
@@ -255,12 +259,7 @@ mod native {
         budget: &Arc<Budget>,
     ) -> Result<Option<OwnedBytes>> {
         process::check_operation()?;
-        // The pinned large-source level-2 preset already uses window log 20.
-        // Smaller presets have smaller match tables and the same sequence-space
-        // divisor. With no workers, dictionary or LDM, the documented stream
-        // estimate bounds this profile, not arbitrary parameter overrides.
-        // Requalify this relation if the native preset table or profile changes.
-        let estimate = native_result(zstd_safe::estimate_cstream_size(LEVEL))?;
+        let estimate = ENCODER_BYTES;
         let _native = budget.reserve(charge(estimate)?)?;
         let mut candidate = OwnedBytes::allocate(stored_limit, budget)?;
         // Declaration/drop order matters: context and candidate die before the
@@ -351,7 +350,7 @@ mod native {
         // In particular, WindowLogMax alone does not reject an oversized declared
         // window when native zstd takes its complete-frame shortcut.
         check_header(bytes, logical_size)?;
-        let estimate = native_result(zstd_safe::estimate_dstream_size(WINDOW_BYTES))?;
+        let estimate = DECODER_BYTES;
         let _native = budget.reserve(charge(estimate)?)?;
         let mut owner = OwnedBytes::allocate(logical_size, budget)?;
         let mut context = DCtx::try_create()

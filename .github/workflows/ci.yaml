@@ -44,7 +44,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
           cargo test --locked --test http_auth --test history_core
-          cargo test --locked --lib -- blob::tests blame::reconcile::repository
+          cargo test --locked --lib -- blob::tests blame::reconcile::repository blame::history_index derived_cache::codec::tests
       - name: Prepare chart validation dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/python"
@@ -393,14 +393,6 @@ jobs:
           ref: f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f
           path: .local/iconv-native
           persist-credentials: false
-      - name: Check out the pinned owned zstd source and native gitlink
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: borislitv/zstd-rs
-          ref: a6adf4a49ab3b43e2b0279a4257f79dcc164478f
-          path: .local/zstd-rs
-          submodules: recursive
-          persist-credentials: false
       - name: Check out the pinned owned named-Lease implementation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -421,11 +413,8 @@ jobs:
         run: |
           test "${ZSTD_SYS_USE_PKG_CONFIG+x}" != x
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/zstd-app-metadata.json"
-          python3 -B tools/check-core-source.py --zstd-root .local/zstd-rs --cargo-metadata "$RUNNER_TEMP/zstd-app-metadata.json"
-          cargo test --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --test streaming_admission -- --test-threads=1
-          cargo test --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --doc
-          cargo clippy --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --all-targets -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --no-deps
+          python3 -B tools/check-core-source.py --cargo-metadata "$RUNNER_TEMP/zstd-app-metadata.json"
+          cargo test --locked --lib derived_cache::codec::tests -- --test-threads=1
   verify:
     if: github.event_name == 'workflow_dispatch'
     needs: preflight

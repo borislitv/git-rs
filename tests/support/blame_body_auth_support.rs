@@ -15,7 +15,6 @@ use std::{
     },
     time::Duration,
 };
-use zstd::zstd_safe;
 
 #[derive(Default)]
 struct Observed {
