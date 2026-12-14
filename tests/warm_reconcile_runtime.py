@@ -18,6 +18,8 @@ import time
 from urllib.parse import quote_from_bytes
 from uuid import UUID
 
+from blame_oracle import native_blame
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SLUG = "synthetic/warm"
@@ -139,6 +141,7 @@ def complete_http(port, path, maximum):
 
 class Fixture:
     slug = SLUG
+    oracle_config = ("-c", "core.deltaBaseCacheLimit=512m")
 
     def __init__(self, args):
         cfg = private_config(args.config)
@@ -198,6 +201,7 @@ class Fixture:
                            GIT_RS_WARM_JOB_SECONDS="30")
         self.foreground = dict(self.writer, **derived)
         self.checkout = self.directory / "client"
+        self._oracles = {}
 
     def sql(self, env, text):
         return run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1"],
@@ -385,20 +389,24 @@ class Fixture:
                            "DROP SEQUENCE git_rs_cache.fixture_body_attempt;")
         self.evict()
 
-    def oracle(self, tip):
-        return self.native("-c", "core.deltaBaseCacheLimit=512m", "--literal-pathspecs", "blame",
-                           "--root", "--line-porcelain", "--no-textconv", "--no-progress",
-                           "--diff-algorithm=myers", tip, "--", os.fsdecode(PATH))
+    def oracle(self, tip, path=PATH):
+        return native_blame(self._oracles, self.checkout, self.native, tip, path,
+                            config=self.oracle_config, options=("--diff-algorithm=myers",))
+
+    def observer_args(self, principal="alice", seconds=30):
+        return [self.observer, "--socket", self.directory / "observer.sock", "--principal", principal,
+                "--seconds", str(seconds), "--concurrency", "1", "--waiters", "0", "--cache",
+                "--checkpoint-key-file", self.foreground["GIT_RS_BLAME_CHECKPOINT_KEY_FILE"]]
+
+    def receive_args(self):
+        return [self.cli, "serve", "--socket", self.directory / "receive.sock", "--health", "127.0.0.1:0",
+                "--dev-http", "127.0.0.1:0", "--dev-principal", "writer"]
 
     def verify(self, label, principal, tip, hit, map_hit=False, maximum=256 * 1024, expected=None):
         if expected is None:
             expected = self.oracle(tip) if hit or map_hit else b""
         before = self.bodies()
-        env = self.foreground
-        args = [self.observer, "--socket", self.directory / "observer.sock", "--principal", principal,
-                "--seconds", "30", "--concurrency", "1", "--waiters", "0", "--cache",
-                "--checkpoint-key-file", env["GIT_RS_BLAME_CHECKPOINT_KEY_FILE"]]
-        with self.service(label, args, env) as (health, listener):
+        with self.service(label, self.observer_args(principal), self.foreground) as (health, listener):
             def metrics():
                 status, body = http(health, "/metrics")
                 require(status == 200, "observer metrics unavailable")
@@ -441,14 +449,15 @@ class Fixture:
                                           "AND least(lease_until,hard_until)>clock_timestamp();") == "0",
                    "old cache build leases did not expire", seconds=20)
 
-    def exercise(self):
-        self.setup()
+    def prepare_client(self):
         self.grant("alice", "reader")
         self.checkout.mkdir()
         self.native("init", "--quiet", "--initial-branch=main")
-        args = [self.cli, "serve", "--socket", self.directory / "receive.sock", "--health", "127.0.0.1:0",
-                "--dev-http", "127.0.0.1:0", "--dev-principal", "writer"]
-        with self.service("push", args, self.writer) as (health, listener):
+
+    def exercise(self):
+        self.setup()
+        self.prepare_client()
+        with self.service("push", self.receive_args(), self.writer) as (health, listener):
             eventually(lambda: http(health, "/readyz")[0] == 200, "receive metadata not ready")
             self.push(listener, b"stable\nroot\n", "root")
             first = self.push(listener, b"stable\nfirst\n", "first")
@@ -499,15 +508,18 @@ class Fixture:
         self.verify("still-revoked", "alice", tip, False)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def fixture_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     for name in ("config", "workdir", "git", "binary", "observer"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--owned-loopback", required=True, choices=["synthetic-only"])
-    args = parser.parse_args()
     os.umask(0o077)
     signal.signal(signal.SIGTERM, stop)
-    Fixture(args).exercise()
+    return parser
+
+
+def main():
+    Fixture(fixture_parser(__doc__).parse_args()).exercise()
     print("warm-reconcile loopback contract passed: missed tip, exact hits, cold expiry and ACL rebinding")
 
 

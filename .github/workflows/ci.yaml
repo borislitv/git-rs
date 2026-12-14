@@ -35,12 +35,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
-      - name: Smart HTTP authentication and S3 endpoint/TLS tests
+      - name: Smart HTTP, S3 endpoint/TLS, history and warm selection tests
+        env:
+          # No incremental state survives this runner. Keep debug assertions enabled.
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-          cargo test --locked --test http_auth
-          cargo test --locked --lib blob::tests
+          cargo test --locked --test http_auth --test history_core
+          cargo test --locked --lib -- blob::tests blame::reconcile::repository
       - name: Prepare chart validation dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/python"

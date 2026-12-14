@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """Opt-in multi-quantum loopback contract using the real scoped warm CLI."""
-import argparse
 from contextlib import contextmanager
 import hashlib
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 from urllib.parse import quote_from_bytes
 
-from warm_reconcile_runtime import PATH, SLUG, Fixture, complete_http, eventually, http, require, stop
+from warm_reconcile_runtime import PATH, SLUG, Fixture, complete_http, eventually, fixture_parser, http, require
 
 CHUNK_BYTES = 4 * 1024**2
 APPENDS = 16
@@ -92,11 +90,7 @@ class Initial(Fixture):
             self.drain()
         require(self.bodies() == bodies and self.maps() == maps, "push warmed the appended tip")
         expected = self.oracle(tip)
-        env = self.foreground
-        args = [self.observer, "--socket", self.directory / "observer.sock", "--principal", "alice",
-                "--seconds", "30", "--concurrency", "1", "--waiters", "0", "--cache",
-                "--checkpoint-key-file", env["GIT_RS_BLAME_CHECKPOINT_KEY_FILE"]]
-        with self.service("initial-map-append", args, env) as (health, listener):
+        with self.service("initial-map-append", self.observer_args(), self.foreground) as (health, listener):
             request = f"/{SLUG}.git/blame/{tip}?path={quote_from_bytes(PATH, safe='')}"
             started = time.monotonic()
             response = complete_http(listener, request, maximum)
@@ -124,11 +118,8 @@ class Initial(Fixture):
 
     def exercise(self, lanes):
         self.setup()
-        self.grant("alice", "reader")
-        self.checkout.mkdir()
-        self.native("init", "--quiet", "--initial-branch=main")
-        args = [self.cli, "serve", "--socket", self.directory / "receive.sock", "--health", "127.0.0.1:0",
-                "--dev-http", "127.0.0.1:0", "--dev-principal", "writer"]
+        self.prepare_client()
+        args = self.receive_args()
         with self.service("push", args, self.writer) as (health, listener):
             eventually(lambda: http(health, "/readyz")[0] == 200, "receive metadata not ready")
             for index in range(7):
@@ -205,15 +196,10 @@ class Initial(Fixture):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("config", "workdir", "git", "binary", "observer"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--owned-loopback", required=True, choices=["synthetic-only"])
+    parser = fixture_parser(__doc__)
     parser.add_argument("--cache-placement", choices=["pg-s3", "all-pg"], default="pg-s3")
     parser.add_argument("--initial-lanes", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    os.umask(0o077)
-    signal.signal(signal.SIGTERM, stop)
     Initial(args).exercise(args.initial_lanes)
     print(f"initial warm contract passed ({args.cache_placement}): scoped renewal, cancellation, admission, "
           "exact native hit and changed-tip map reuse")

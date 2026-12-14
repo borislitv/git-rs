@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Real persistent worker, default >1000 threshold, two branches and real HTTP pushes."""
-import argparse
 from contextlib import contextmanager
 import os
-from pathlib import Path
 import signal
 import subprocess
 from urllib.parse import quote_from_bytes
 
 from warm_reconcile_runtime import (
-    BODY_KIND, BRANCH, Fixture, MAP_KIND, SLUG, complete_http, eventually, http, parse_key, require, run, stop,
+    BODY_KIND, BRANCH, Fixture, MAP_KIND, SLUG, complete_http, eventually, fixture_parser, http, parse_key, require, run,
 )
 
 HOT = (b"hot", b"nested/file with spaces")
@@ -17,6 +15,8 @@ BORDER = b"border"
 
 
 class Repository(Fixture):
+    oracle_config = ()
+
     def __init__(self, args):
         super().__init__(args)
         self.slug = "/" if args.root_repository else SLUG
@@ -84,10 +84,6 @@ class Repository(Fixture):
                 found[inputs[2]] = payload
         return found
 
-    def oracle(self, tip, path):
-        return self.native("--literal-pathspecs", "blame", "--root", "--line-porcelain", "--no-textconv",
-                           "--no-progress", "--diff-algorithm=myers", tip, "--", os.fsdecode(path))
-
     def exact(self, listener, tip, path, expected):
         url = f"{self.path_prefix}/blame/{tip}?path={quote_from_bytes(path, safe='')}"
         require(complete_http(listener, url, 65536) == expected, "complete HTTP response != Git 2.56")
@@ -102,12 +98,8 @@ class Repository(Fixture):
     def exercise(self):
         self.setup()
         self.history()
-        args = [self.cli, "serve", "--socket", self.directory / "push.sock", "--health", "127.0.0.1:0",
-                "--dev-http", "127.0.0.1:0", "--dev-principal", "writer"]
-        observer = [self.observer, "--socket", self.directory / "observer.sock", "--principal", "alice",
-                    "--seconds", "90", "--concurrency", "1", "--waiters", "0", "--cache",
-                    "--checkpoint-key-file", self.foreground["GIT_RS_BLAME_CHECKPOINT_KEY_FILE"]]
-        with self.service("receive", args, dict(self.writer, GIT_RS_OPERATION_SECONDS="120")) as (_, push):
+        observer = self.observer_args(seconds=90)
+        with self.service("receive", self.receive_args(), dict(self.writer, GIT_RS_OPERATION_SECONDS="120")) as (_, push):
             remote = f"http://127.0.0.1:{push}{self.path_prefix or '/'}"
             self.native("push", "--quiet", remote, f"HEAD:{BRANCH}", "HEAD:refs/heads/topic")
             base = self.native("rev-parse", "HEAD").decode().strip()
@@ -197,13 +189,8 @@ class Repository(Fixture):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("config", "workdir", "git", "binary", "observer"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--owned-loopback", required=True, choices=["synthetic-only"])
+    parser = fixture_parser(__doc__)
     parser.add_argument("--root-repository", action="store_true")
     args = parser.parse_args()
     args.cache_placement = "all-pg"
-    os.umask(0o077)
-    signal.signal(signal.SIGTERM, stop)
     Repository(args).exercise()
