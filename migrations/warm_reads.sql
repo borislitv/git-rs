@@ -36,7 +36,8 @@ REVOKE ALL ON git_rs.warm_repositories FROM PUBLIC;
 CREATE OR REPLACE VIEW git_rs.warm_repository_heads AS
 SELECT r.id AS repo_id, r.generation, r.storage_epoch, w.principal, f.name AS branch, f.oid
 FROM git_rs.warm_repositories w
-JOIN git_rs.repositories r ON r.slug=w.slug
+-- '*' is reserved to the worker binding. '/' remains an exact slug.
+JOIN git_rs.repositories r ON (w.slug='*' OR r.slug=w.slug)
 JOIN git_rs.permissions p ON p.repo_id=r.id AND p.principal=w.principal
 JOIN git_rs.refs f ON f.repo_id=r.id AND substring(f.name FOR 11)=decode('726566732f68656164732f','hex')
 WHERE w.worker=session_user;
@@ -134,9 +135,27 @@ REVOKE ALL ON FUNCTION git_rs.warm_slots(), git_rs.warm_acquire(integer,uuid,int
 
 CREATE OR REPLACE FUNCTION git_rs.warm_heads()
 RETURNS SETOF text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    -- Older workers have a single index. Never feed them a mixed list.
     SELECT concat_ws(chr(9),repo_id,principal,storage_epoch,encode(branch,'hex'),encode(oid,'hex'))
-    FROM git_rs.warm_repository_heads ORDER BY branch LIMIT 10001;
+    FROM git_rs.warm_repository_heads
+    WHERE EXISTS (SELECT FROM git_rs.warm_repositories WHERE worker=session_user AND slug<>'*')
+    ORDER BY branch LIMIT 10001;
 $$;
+
+-- Keyset pagination never splits a repository's census across pages. Changes
+-- behind the cursor are picked up on the next sweep. Listing grants no hold.
+CREATE OR REPLACE FUNCTION git_rs.warm_repository_page(p_after uuid)
+RETURNS SETOF uuid LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT DISTINCT repo_id FROM git_rs.warm_repository_heads
+    WHERE p_after IS NULL OR repo_id>p_after ORDER BY repo_id LIMIT 128;
+$$;
+
+CREATE OR REPLACE FUNCTION git_rs.warm_heads_for(p_repo uuid)
+RETURNS SETOF text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT concat_ws(chr(9),repo_id,principal,storage_epoch,encode(branch,'hex'),encode(oid,'hex'))
+    FROM git_rs.warm_repository_heads WHERE repo_id=p_repo ORDER BY branch LIMIT 10001;
+$$;
+REVOKE ALL ON FUNCTION git_rs.warm_repository_page(uuid),git_rs.warm_heads_for(uuid) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION git_rs.warm_acquire_head(p_repo uuid,p_principal text,p_epoch bigint,
     p_branch bytea,p_tip bytea,p_path bytea,p_lease uuid,p_seconds integer)

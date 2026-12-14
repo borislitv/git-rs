@@ -69,8 +69,9 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
-**0.1.0-rc.7** ships [git rblame](docs/rblame.md) alongside the runtime and chart,
-and adds signed history blocks shared across repository warmers.
+**0.1.0** ships [git rblame](docs/rblame.md) alongside the runtime and chart,
+adds incremental warming across readable repositories and supports persistent
+blame results, attribution maps and signed history blocks.
 **0.1.0-rc.6** added an [opt-in multipart bootstrap profile](docs/large-receive.md)
 for the first Smart HTTP push to an empty repository. It drops the fixed HTTP
 receive body ceiling for that profile and verifies the stored pack before

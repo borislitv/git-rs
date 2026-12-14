@@ -42,9 +42,12 @@ class Repository(Fixture):
                 "unexpected direct source privileges")
 
     @contextmanager
-    def worker(self, log_name="warmer.log", census_only=False):
-        env = dict(self.warmer, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_WARM_INTERVAL_SECONDS="3",
+    def worker(self, log_name="warmer.log", census_only=False, shared=False):
+        env = dict(self.foreground if shared else self.warmer,
+                   GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_WARM_INTERVAL_SECONDS="3",
                    GIT_RS_WARM_JOB_SECONDS="120", GIT_RS_WARM_INITIAL_SECONDS="300")
+        if shared:
+            env["GIT_RS_WARM_INITIAL_LANES"] = "2"
         if census_only:
             env["GIT_RS_WARM_MIN_COMMITS"] = "2000"
         with (self.directory / log_name).open("xb") as log, subprocess.Popen(
@@ -67,11 +70,14 @@ class Repository(Fixture):
             for path in (*HOT, *((BORDER,) if n <= 1000 else ())):
                 body = f"stable\n{n}\n".encode()
                 data += b"M 100644 inline " + path + f"\ndata {len(body)}\n".encode() + body + b"\n"
+            if n == 1:
+                for i in range(32):
+                    data += f"M 100644 inline nested-cold/{i}/cold\ndata 2\nx\n\n".encode()
             data += b"\n"
         run([self.git, "-C", self.checkout, "fast-import", "--quiet"], self.base, "synthetic history", data)
         self.native("reset", "--hard", "HEAD")
 
-    def artifacts(self, tip, kind):
+    def artifacts(self, tip, kind, scope=None):
         rows = self.cache_sql("SELECT encode(j.canonical,'hex'),d.payload FROM git_rs_cache.directory d "
                               "JOIN git_rs_cache.jobs j USING(namespace,key_hash) "
                               f"WHERE d.namespace='{self.namespace}' AND d.state='ready' AND "
@@ -82,7 +88,10 @@ class Repository(Fixture):
             wire, payload = line.split("|")
             _, fields, inputs = parse_key(wire, include_optional=True)
             if fields[3] == kind.encode() and inputs[1].hex() == tip:
-                require(fields[0:2] == [self.repo.encode(), b"alice"], "wrong artifact scope")
+                if scope is None:
+                    require(fields[0:2] == [self.repo.encode(), b"alice"], "wrong artifact scope")
+                elif fields[0:2] != [scope.encode(), b"bob"]:
+                    continue
                 found[inputs[2]] = payload
         return found
 
@@ -117,8 +126,8 @@ class Repository(Fixture):
 
     def cold_census(self, label, hits, total):
         log = f"{label}.log"
-        expected = (f"index_hits={hits} tip_scans=2 commits={total} heads=2 "
-                    f"selected=0 failures=0 census_new={total}")
+        expected = (f"index_hits={hits} tip_scans=0 commits={total} heads=2 "
+                    f"selected=0 failures=0 census_new={total} candidates=0 tip_trees=0")
         with self.worker(log, census_only=True):
             eventually(lambda: expected in (self.directory / log).read_text(),
                        f"{label}: expected {expected}", seconds=90)
@@ -173,6 +182,150 @@ class Repository(Fixture):
         require(self.cache_sql("SELECT d.payload " + key) not in ("", payload), "corrupt payload identity reused")
         self.cold_census("repaired", 1006, 1006)
 
+    def retain_history(self, base):
+        # Switch a populated finite namespace, not just a fresh database.
+        old = self.artifacts(base, BODY_KIND)
+        require(old and set(HOT) <= old.keys(), "missing pre-migration bodies")
+        persistent = dict(self.foreground, GIT_RS_CACHE_PERSISTENT="1")
+        run([self.cli, "init-cache"], persistent, "bootstrap cannot uncap existing namespace", failure=b"")
+        run([self.cli, "cache-migrate"], dict(persistent, GIT_RS_CACHE_TTL_SECONDS="1"),
+            "conflicting retention policy", failure=b"conflicts")
+        ns = f"FROM git_rs_cache.namespaces WHERE id='{self.namespace}'"
+        used = self.cache_sql("SELECT used_rows,used_bytes " + ns)
+        for _ in range(2):
+            run([self.cli, "cache-migrate"], persistent, "opt in to history retention")
+            run([self.cli, "schema-ready"], persistent, "persistent policy check")
+        require(self.cache_sql("SELECT used_rows,used_bytes " + ns + " AND max_rows IS NULL AND max_bytes IS NULL")
+                == used, "migration changed accounting or retained a quota")
+        require(self.artifacts(base, BODY_KIND) == old, "migration replaced a body")
+        run([self.cli, "schema-ready"], self.foreground, "bounded reader policy mismatch", failure=b"")
+        self.foreground = persistent
+        self.warmer["GIT_RS_CACHE_PERSISTENT"] = "1"
+        self.check_retention()
+
+    def check_retention(self):
+        rows = ("FROM git_rs_cache.directory d JOIN git_rs_cache.jobs j USING(namespace,key_hash) "
+                f"WHERE d.namespace='{self.namespace}' AND d.state='ready' "
+                "AND d.expires_at>clock_timestamp() ")
+        for kind in (BODY_KIND, MAP_KIND, "history-index-v1"):
+            require(self.cache_sql("SELECT bool_and(d.expires_at='infinity') " + rows +
+                                   f"AND position(convert_to('{kind}','UTF8') in j.canonical)>0") == "t",
+                    f"expected permanent {kind}")
+        chunks = "AND position(convert_to('git-rs-body-chunk','UTF8') in j.canonical)=1"
+        require(self.cache_sql("SELECT bool_and(isfinite(d.expires_at)) " + rows + chunks) == "t",
+                "staging keys must not pin orphan chunks forever")
+
+    def discovery_contract(self, push, base, topic):
+        # Use the explicitly shared mode in this disposable database: the
+        # dedicated S3 reader is deliberately limited to the original prefix.
+        run([self.cli, "migrate"], self.source, "repeat additive source migration")
+        run([self.cli, "init-source", "--use-app-credentials", "*", "bob"], self.source,
+            "discover readable repositories")
+        page = "SELECT git_rs.warm_repository_page(NULL)"
+        require(not self.admin(page), "discovery unexpectedly granted Git access")
+        first = "/" if self.slug != "/" else "synthetic/other"
+        second = "synthetic/second"
+
+        def prefix(slug):
+            return "" if slug == "/" else f"/{slug}.git"
+
+        def publish(slug, *refs):
+            self.native("push", "--quiet", f"http://127.0.0.1:{push}{prefix(slug) or '/'}", *refs)
+
+        def create(slug, *refs):
+            run([self.cli, "create", slug, "writer"], self.source, "create another repository")
+            publish(slug, *refs)
+            return self.admin(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+
+        def grant(slug, role="reader"):
+            run([self.cli, "grant", slug, "writer", "bob", role, "refs/"], self.writer, "discovery ACL")
+
+        def ready(repo, sha, paths):
+            return all(set(self.artifacts(sha, k, repo)) == set(paths) for k in (BODY_KIND, MAP_KIND))
+
+        def checked(port, slug, sha, paths):
+            for path in paths:
+                url = f"{prefix(slug)}/blame/{sha}?path={quote_from_bytes(path, safe='')}"
+                require(complete_http(port, url, 65536) == self.oracle(sha, path), "cross-repo parity")
+
+        def logged(record):
+            return record in (self.directory / "discovery.log").read_text()
+
+        a = create(first, f"{base}:{BRANCH}", f"{topic}:refs/heads/topic")
+        grant(first)
+        require(self.admin(page) == a and not self.admin("SELECT git_rs.warm_heads()"), "legacy discovery leak")
+        with self.worker("discovery.log", shared=True):
+            # Topic only changes the border path. Unchanged paths can use the
+            # immediate parent's body without claiming a second signed copy.
+            eventually(lambda: ready(a, base, (*HOT, BORDER)) and ready(a, topic, [BORDER]),
+                       "union threshold on first repository", seconds=180)
+            changes = "refs/heads/changes"
+            b = create(second, f"{base}:{changes}")
+            require(self.admin(page) == a and not self.admin(f"SELECT git_rs.warm_heads_for('{b}')"),
+                    "repository exposed before ACL grant")
+            require(not self.artifacts(base, BODY_KIND, b), "unexpected second repository artifact")
+            grant(second)
+            require(self.admin(page).splitlines() == sorted([a, b]), "discovery did not pick up a new repository")
+            require(self.admin(f"SELECT git_rs.warm_repository_page('{min(a, b)}')") == max(a, b)
+                    and not self.admin(f"SELECT git_rs.warm_repository_page('{max(a, b)}')"),
+                    "discovery cursor repeated or skipped a repository")
+            require(self.sql(self.reader, page) == self.repo, "dedicated binding widened")
+            eventually(lambda: ready(b, base, HOT), "identical tip sharing counts across repositories", seconds=180)
+            eventually(lambda: logged("tip_scans=0 commits=1001 heads=1 selected=2 failures=0 census_new=0"),
+                       "second index not retained", seconds=45)
+            self.check_retention()
+            # Expire the temporary chunk lookups and wait for real leased GC.
+            # Root manifests must still serve exact bytes without rebuilding.
+            self.cache_sql(f"UPDATE git_rs_cache.directory SET expires_at=clock_timestamp()-interval '1 second' "
+                           f"WHERE namespace='{self.namespace}' AND state='ready' AND isfinite(expires_at)")
+            eventually(lambda: self.cache_sql(f"SELECT count(*) FROM git_rs_cache.directory WHERE "
+                                              f"namespace='{self.namespace}' AND state='ready' AND isfinite(expires_at)")
+                       == "0", "temporary chunk expiry", seconds=60)
+            with self.service("shared-observer", self.observer_args("bob", 90),
+                              dict(self.foreground, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1")) as (metrics, port):
+                checked(port, first, base, (*HOT, BORDER))
+                checked(port, first, topic, (*HOT, BORDER))
+                checked(port, second, base, HOT)
+                require(b"git_rs_fixture_body_hits_total 6\n" in http(metrics, "/metrics")[1],
+                        "missing scoped signed hits")
+                grant(first, "none")
+                require(self.admin(page) == b and not self.admin(f"SELECT git_rs.warm_heads_for('{a}')"),
+                        "revoked repository still listed")
+                require(http(port, f"{prefix(first)}/blame/{base}?path=hot")[0] != 200, "revoked scoped hit")
+                checked(port, second, base, HOT)
+                # The earlier mode-only fixture deliberately differs from the
+                # worktree. Build these revisions in the disposable index.
+                self.native("read-tree", base)
+                self.native("update-index", "--force-remove", "--", *map(os.fsdecode, HOT))
+                empty = self.native("write-tree").decode().strip()
+                self.native("update-index", "--add", "--cacheinfo", f"160000,{base},hot")
+                tree = self.native("write-tree").decode().strip()
+                removed = self.native("commit-tree", tree, "-p", base, "-m", "drop and replace").decode().strip()
+                publish(second, f"{removed}:{changes}")
+                eventually(lambda: logged("commits=1002 heads=1 selected=0 failures=0 census_new=1 candidates=2"),
+                           "deleted path or gitlink was selected", seconds=60)
+                tree = self.native("rev-parse", f"{base}^{{tree}}").decode().strip()
+                direct = self.native("commit-tree", tree, "-p", removed, "-m", "replace gitlink").decode().strip()
+                self.native("read-tree", "HEAD")
+                # The current producer cannot attribute a direct gitlink ->
+                # regular transition. This must not suppress the other path,
+                # sign a bad result, or be reported as a successful retry.
+                require(self.oracle(direct, HOT[0]), "expected native gitlink transition result")
+                publish(second, f"{direct}:{changes}")
+                eventually(lambda: logged("commits=1003 heads=1 selected=2 failures=1 census_new=0"),
+                           "failed target not retried and accounted for", seconds=90)
+                require(set(self.artifacts(direct, BODY_KIND, b)) == {HOT[1]}, "wrong fallback publication")
+                checked(port, second, direct, [HOT[1]])
+                gone = self.native("commit-tree", empty, "-p", direct, "-m", "delete both files").decode().strip()
+                restored = self.native("commit-tree", tree, "-p", gone, "-m", "restore files").decode().strip()
+                publish(second, f"{restored}:{changes}")
+                eventually(lambda: set(self.artifacts(restored, BODY_KIND, b)) == set(HOT),
+                           "restored files not warmed", seconds=180)
+                checked(port, second, restored, HOT)
+                publish(second, f"{base}~1:{BRANCH}", f":{changes}")
+                eventually(lambda: logged("commits=1000 heads=1 selected=0 failures=0 census_new=1000 candidates=0"),
+                           "rewound branch retained unreachable contributions", seconds=90)
+
     def exercise(self):
         self.setup()
         self.history()
@@ -196,7 +349,8 @@ class Repository(Fixture):
                             return False
                     return True
 
-                eventually(lambda: self.pass_logged("tip_scans=1 commits=1001 heads=2 selected=2 failures=0 census_new=1001"),
+                eventually(lambda: self.pass_logged("tip_scans=1 commits=1001 heads=2 selected=2 failures=0 "
+                                                    "census_new=1001 candidates=2 tip_trees=2"),
                            "first repository sweep did not finish", seconds=240)
                 eventually(lambda: self.pass_logged("tip_scans=0 commits=1001 heads=2 selected=2 failures=0 census_new=0"),
                            "stable sweep must revisit both targets without enumerating the tree", seconds=45)
@@ -233,7 +387,8 @@ class Repository(Fixture):
                     worker.send_signal(signal.SIGCONT)
                     # The body can be visible before the remaining paths finish.
                     # Wait for the completed pass, then check its durable output.
-                    eventually(lambda: self.pass_logged("tip_scans=2 commits=1002 heads=2 selected=4 failures=0 census_new=1"),
+                    eventually(lambda: self.pass_logged("tip_scans=1 commits=1002 heads=2 selected=4 failures=0 "
+                                                        "census_new=1 candidates=2 tip_trees=2"),
                                "first incremental sweep did not complete successfully", seconds=240)
                     require(ready(tip, [HOT[0]]), "missing local body/map after foreground reuse")
                     self.parity(get, tip, HOT)
@@ -262,10 +417,13 @@ class Repository(Fixture):
                         require(BORDER in self.artifacts(head, BODY_KIND), "newly hot path missing on a live tip")
                         self.parity(get, head, [BORDER])
             self.restart_contract(remote, fetch, base)
+            self.retain_history(base)
+            self.discovery_contract(push, base, topic)
         print("Passed: empty bootstrap twice; 1000 excluded / 1001 included; distinct branch tips; "
               "incremental one-commit census; native-exact first GET via old map, unchanged parent, "
               "changed worker base, old-SHA hits, ACL revocation and expiry/refill; native log/blame, "
-              "1003/1003 cold reuse, 1003/1006 merge catch-up, 1006/1006 replay and signed-block repair.")
+              "1003/1003 cold reuse, 1003/1006 merge catch-up, 1006/1006 replay and signed-block repair; "
+              "readable repository discovery, independent counts and ACLs, delete/re-add and rewind.")
 
 
 if __name__ == "__main__":

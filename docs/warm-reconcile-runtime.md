@@ -211,7 +211,7 @@ extending time or signing incomplete work.
 
 ## Continuous repository discovery
 
-`git-rs warm-repository` is a long-lived process for one repository and Git principal. Configure
+`git-rs warm-repository` is a long-lived process for one Git principal. Configure
 the dedicated database login once with `git-rs init-source ROLE SLUG PRINCIPAL` as the source
 application owner. The command initializes an empty database, grants the scoped function API
 and records the binding; it grants no Git ACL. On the separate cache database run `git-rs
@@ -229,23 +229,53 @@ outside the warmer. The Git principal's repository ACL is still required for war
 The slug `/` selects the exact repository served at the Smart HTTP origin root.
 It does not grant discovery or access to any named repository.
 
-Each sweep lists all `refs/heads/*` visible to the bound principal. Each reachable commit
+For all current and future repositories readable by one principal, bind the worker with
+`git-rs init-source git_rs_warm '*' alice` (quote the literal `*` in the shell).
+This selector is specific to `init-source`. It replaces the login's previous binding.
+It neither creates permissions nor changes which principals can use signed results.
+The source object reader must independently be able to read each included repository's
+pack prefix. A narrowly scoped reader key does not gain access through SQL discovery.
+
+**Upgrade:** stop the old worker, run `git-rs migrate` as the source owner to install the
+additive schema-2 functions, then repeat `init-source` with the intended login, selector
+and principal before starting the new worker. This also installs the new function grants
+for a dedicated login. An existing `schema-ready` check alone does not do this. Old
+single-index workers see no heads for a `*` binding. Rebind to an exact slug before
+returning to one of those workers.
+
+Each sweep discovers readable repositories with `refs/heads/*` in pages of 128 UUIDs.
+Each repository has a separate head listing and a separate census, even for identical
+commits. A change behind the page cursor is picked up on the next sweep. The worker
+processes one repository at a time; a failed census does not abort the others.
+Within a repository each reachable commit
 contributes at most once to each exact byte path it changes relative to its first parent (a root
 is compared to the empty tree); the walk follows **all** parents. Renames do not join names. A
 file with **more than** `GIT_RS_WARM_MIN_COMMITS` changes (default 1000) is selected on each
 distinct branch tip where it still exists. There is no configured path list or top-N. The worker
 can extend its RAM census by just the new commits when it proves all previous tips are still
 reachable. It recounts after restart, authority/epoch change or an unproven continuation.
-Exceeding a census bound fails the sweep instead of silently selecting a subset. In the log,
+The first census still needs history and tree differences; signed blocks can supply these
+on restart. The per-repository bounds are 10,000 heads, 2,000,000 commits, 8,000,000 parent
+edges and 256 MiB of path accounting. Exceeding one fails that repository's pass. In the log,
 `commits` is the index size, `census_new` the number merged into it this sweep (including
 `index_hits` restored from signed blocks), `selected` the
-number of (tip,path) attempts and `tip_scans` the number of tip trees enumerated to select
-them. File failures are counted and retried on a later sweep.
+number of (tip,path) attempts and `candidates` the number of paths above threshold before
+checking current membership. File failures are counted and retried on a later sweep.
 
-The worker retains complete per-tip selections in RAM (8 MiB accounting limit, including
-empty selections). A wider selection is processed in full and rescanned next time. Any
-change in the visible branches, tips, repository, principal or storage epoch invalidates
-**all** selections: another branch can push a file over the threshold on an unchanged tip.
+On threshold crossing a path moves from the counter map to an ordered candidate set.
+`tip_scans` counts distinct tips requiring candidate resolution. `tip_trees` counts the
+tree objects examined for this resolution, excluding the census and blame itself. Each
+visited directory requires parsing its flat list of entries. Only candidate directories
+are expanded; no leaf blobs are fetched for selection. Empty candidate sets require no
+tip reads. Links are files, never followed; directories, missing paths and gitlinks are skipped.
+
+The worker retains complete per-tip selections in RAM (8 MiB accounting limit per repository,
+including empty selections). A wider selection is processed in full and resolved again next
+time. Unchanged tips retain their selections across proven advances unless another branch
+pushes a path over the threshold. A recount, principal change or storage epoch change resets
+all selections for that repository. Each sweep retains up to 512 MiB of estimated index
+state for the next sweep, separate from the active census and job budgets. Overflow causes
+replay, never a top-N cutoff. The old and new sets can overlap during a sweep.
 Even when `tip_scans=0`, each target goes through fresh source acquisition and the normal
 signed-body readiness check. Selection reuse cannot hide expiration or a failed build.
 
@@ -284,8 +314,32 @@ is rejected, a completely local result may still claim that key before publicati
 Producing a new signed base on a **changed** file may therefore still traverse its history.
 The census and the durable attribution map are different things. Expired artifacts are misses;
 the all-PG worker runs a bounded, leased cache reclamation batch each sweep. Keep namespace
-row/byte headroom (retired identities remain), and size TTL for the full sweep. These budgets
+row/byte headroom and size TTL for the full sweep when using bounded retention. These budgets
 are not guarantees that every file will fit or that the first GET meets a latency target.
+
+The initial warmer reuses the census parent graph to plan the interior of linear windows.
+Boundary commits and blobs are resolved physically, and the producer still checks the
+actual history, declining unsuitable windows for ordinary attribution. Only locally
+computed results are signed. `GIT_RS_DEBUG_TIMINGS=1` reports `initial_warm_plan` and
+`initial_warm_quantum` separately. For `large-v1` the shared immutable source cache admits
+entries up to half its configured capacity (entry limit clamped to 8–128 MiB), so larger
+indexes can be reused by new sessions. Total cache admission still applies.
+
+One known producer limitation is a direct gitlink-to-regular-file transition. The worker
+can select the restored file but fail native attribution. It counts and retries the failure
+and continues with the remaining paths. A normal deletion and re-addition is tested separately.
+
+With `GIT_RS_CACHE_PERSISTENT=1`, completed results are retained across branch changes,
+including deletion of the file. Historical commits remain queryable. There is no
+automatic reachability-based deletion: a force push, epoch change or producer upgrade
+can leave unused results. Corruption invalidation, temporary workset expiry, build
+and reader leases and orphan cleanup still apply. A live manifest protects its
+children even after their temporary directory entries expire. See [retention](../OPERATIONS.md#persistent-history).
+
+The derived namespace counts logical bytes **before** compression. For live payloads,
+compare `sum(size)` with `sum(coalesce(stored_size,size))` in `git_rs_cache.payloads`,
+filtering on `namespace` and `state='live'`. Physical storage also includes SQL metadata,
+indexes and any replicas; expired or retired rows are not a list of warm responses.
 
 To run the repository-wide contract, use the **fresh owned loopback fixtures** described above.
 For two PostgreSQL servers, create the cache owner and marked cache database on the second
@@ -296,6 +350,9 @@ then resumes the same worker and verifies its incremental census and newly signe
 Fresh workers verify replay, a merge after a push and recovery from a corrupted block
 with repaired plain digests. A separate native clone checks local changed-path filters,
 fetch, log and blame, comparing with Git run with the commit-graph disabled.
+The multi-repository phase uses the shared application login and source key in the same
+disposable fixture. It checks grants, revocation, different counts at identical commits,
+candidate pruning, failed-target isolation, file restoration and branch removal.
 Instead of the slot harness run:
 
 ```sh

@@ -130,6 +130,7 @@ pgClusters: {}
 repositoryWarmer:
   enabled: false
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.
+  allReadable: false # Explicit alternative to repository; scoped to the Git principal below.
   principal: ""
   useAppCredentials: false # Opt in to the serving application's PostgreSQL and S3 credentials.
   sourceRole: git_rs_warm
@@ -138,6 +139,9 @@ repositoryWarmer:
   minCommits: 1000 # Strictly more than this many distinct reachable commits.
   intervalSeconds: 60
   segmentEdges: 256 # Maximum history edges per initial-warm window.
+  initialSegments: 2048 # Total windows per path, across all lanes.
+  initialLanes: 1 # Concurrent adjacent windows in a quantum.
+  rangeMiB: 32 # Immutable source cache shared by the warmer's lanes.
   resources:
     requests: {cpu: "4", memory: 4Gi}
     limits: {cpu: "16", memory: 16Gi}

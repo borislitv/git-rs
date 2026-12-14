@@ -137,7 +137,7 @@ impl Postgres {
         })
     }
 
-    pub fn migrate(&self) -> Result<()> {
+    pub fn migrate(&self, persistent: bool) -> Result<()> {
         // Keep ownership outside the interruptible future. Dropping that future
         // and the last pool/runtime owner together can abort Checkout's spawned
         // cancellation before PostgreSQL sees it, letting blocked DDL commit
@@ -181,14 +181,15 @@ impl Postgres {
             } else {
                 0
             };
-            if version < CACHE_LAYOUT {
+            if version < CACHE_LAYOUT || persistent {
                 let scripts = [
                     (version == 0, include_str!("../../migrations/cache/schema.sql")),
                     (version < 2, include_str!("../../migrations/cache/blame_tables.sql")),
                     (version < 3, include_str!("../../migrations/cache/retirement_index.sql")),
-                    (true, include_str!("../../migrations/cache/payload_encoding.sql")),
+                    (version < 4, include_str!("../../migrations/cache/payload_encoding.sql")),
+                    (true, "ALTER TABLE namespaces ALTER COLUMN max_bytes DROP NOT NULL, ALTER COLUMN max_rows DROP NOT NULL;"),
                     (true, include_str!("../../migrations/cache/functions.sql")),
-                    (version != 0, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
+                    (version != 0 && version < 4, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
                         UPDATE schema_version SET version=4 WHERE singleton;
                         ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=4);"),
                 ];

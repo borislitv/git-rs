@@ -132,6 +132,8 @@ def repository_ha_contracts(helm):
             assert env["GIT_RS_WARM_SEGMENT_EDGES"] == "256"
         else:
             assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
+        assert env["GIT_RS_CACHE_PERSISTENT"] == "1"
+        assert not {"GIT_RS_CACHE_TTL_SECONDS", "GIT_RS_CACHE_NAMESPACE_BYTES", "GIT_RS_CACHE_NAMESPACE_ROWS"} & env.keys()
     render(helm, file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
@@ -184,6 +186,21 @@ def repository_ha_contracts(helm):
             "git-cache", "git-source"]
         init, = resource(root_docs, "Job")["spec"]["template"]["spec"]["initContainers"]
         assert init["args"] == ["init-source", "git_rs_warm", "/", "alice"]
+        discovery = {"allReadable": True, "repository": "", "segmentEdges": 64, "initialSegments": 4096,
+                     "initialLanes": 4, "rangeMiB": 128}
+        fleet = render(helm, root_values | {"repositoryWarmer": discovery}, file=values, chart=package,
+                       release="git-rs")
+        job = resource(fleet, "Job")
+        assert job["metadata"]["name"] != resource(root_docs, "Job")["metadata"]["name"]
+        init, = job["spec"]["template"]["spec"]["initContainers"]
+        assert init["args"] == ["init-source", "git_rs_warm", "*", "alice"]
+        warmer, = resource(fleet, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]["containers"]
+        env = {e["name"]: e.get("value") for e in warmer["env"]}
+        assert [env["GIT_RS_WARM_" + suffix] for suffix in
+                ("MIN_COMMITS", "SEGMENT_EDGES", "INITIAL_SEGMENTS", "INITIAL_LANES", "INITIAL_RANGE_MIB")] == [
+                    "1000", "64", "4096", "4", "128"]
+        render(helm, {"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
+               error="allReadable requires an empty repository")
         generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
                      "metadata": {"name": "external-credentials"}, "spec": {
                          "target": {"template": {"data": {"key": "{{ .generated }}"}}}}}
@@ -220,6 +237,9 @@ def repository_ha_contracts(helm):
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
+                              ({"haCache": {"namespaceBytes": 8388608}}, "haCache.persistent conflicts"),
+                              ({"haCache": {"ttlSeconds": 1}}, "haCache.persistent conflicts"),
+                              ({"haCache": {"namespaceRows": 16}}, "haCache.persistent conflicts"),
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
@@ -482,6 +502,9 @@ def main():
         ({"receiveProfile": "unknown"}, "receiveProfile"),
         ({"repositoryWarmer": {"segmentEdges": 0}}, "segmentEdges"),
         ({"repositoryWarmer": {"segmentEdges": 16385}}, "segmentEdges"),
+        ({"repositoryWarmer": {"initialSegments": 4097}}, "initialSegments"),
+        ({"repositoryWarmer": {"initialLanes": 0}}, "initialLanes"),
+        ({"repositoryWarmer": {"rangeMiB": 1025}}, "rangeMiB"),
         ({"receiveProfile": "large-bootstrap-v1"}, "large-bootstrap-v1 requires"),
         ({"receiveProfile": "multipart-bootstrap-v1"}, "multipart-bootstrap-v1 requires"),
         (bootstrap | {"cacheBytes": 67108865}, "large-bootstrap-v1 requires"),

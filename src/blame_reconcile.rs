@@ -69,9 +69,9 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
     let writer = WriterProof::load(&config, Path::new(&key_file))?;
     let env = derive::Environment {
         store: Store::from_env()?,
-        files: Arc::new(Cache::new(
+        files: Arc::new(Cache::source(
             initial.map_or(32 * 1024 * 1024, |limits| limits.range_bytes),
-            8 * 1024 * 1024,
+            resources == ResourceProfile::LargeV1,
         )),
         derived: Some(DerivedCache::open(config)?),
         writer: Some(writer),
@@ -107,7 +107,8 @@ fn scan(env: &derive::Environment, seconds: u64, initial: Option<initial::Limits
             if Instant::now() >= deadline {
                 return Err(invalid("initial warm aggregate deadline exceeded"));
             }
-            if let Err(error) = initial::run(env, warm::Target::Slot(slot), limits, deadline) {
+            if let Err(error) = initial::run(env, warm::Target::Slot(slot), limits, deadline, None)
+            {
                 if std::env::var_os("GIT_RS_DEBUG_TIMINGS").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 {

@@ -23,6 +23,7 @@
         "owner":{"type":"string","format":"uuid","pattern":"^[a-f0-9-]{36}$"},
         "signingSecret":{"type":"string","minLength":1},
         "serving":{"type":"boolean"},
+        "persistent":{"type":"boolean"},
         "ttlSeconds":{"type":"integer","minimum":1,"maximum":86400},
         "namespaceBytes":{"type":"integer","minimum":8388608,"maximum":1099511627776},
         "namespaceRows":{"type":"integer","minimum":16,"maximum":1000000}
@@ -33,6 +34,7 @@
       "properties":{
         "enabled":{"type":"boolean"},
         "repository":{"type":"string","maxLength":200,"pattern":"^($|/|[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*)$"},
+        "allReadable":{"type":"boolean"},
         "principal":{"type":"string"},
         "useAppCredentials":{"type":"boolean"},
         "sourceRole":{"type":"string","pattern":"^[a-z_][a-z0-9_]{0,62}$"},
@@ -40,6 +42,9 @@
         "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
         "intervalSeconds":{"type":"integer","minimum":1,"maximum":3600},
         "segmentEdges":{"type":"integer","minimum":1,"maximum":16384},
+        "initialSegments":{"type":"integer","minimum":1,"maximum":4096},
+        "initialLanes":{"type":"integer","minimum":1,"maximum":16},
+        "rangeMiB":{"type":"integer","minimum":1,"maximum":1024},
         "resources":{"type":"object"}
       }
     },

@@ -14,12 +14,15 @@ END $$;
 CREATE OR REPLACE FUNCTION charge(n uuid, r integer, b bigint) RETURNS void
 LANGUAGE plpgsql AS $$ BEGIN
     UPDATE namespaces SET used_rows = used_rows + r, used_bytes = used_bytes + b
-      WHERE id = n AND used_rows + r BETWEEN 0 AND max_rows AND used_bytes + b BETWEEN 0 AND max_bytes;
+      WHERE id = n AND used_rows + r >= 0 AND used_bytes + b >= 0
+        AND (max_rows IS NULL OR used_rows + r <= max_rows)
+        AND (max_bytes IS NULL OR used_bytes + b <= max_bytes);
     IF NOT FOUND THEN RAISE EXCEPTION 'cache namespace quota exceeded'; END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION register_namespace(n uuid, o uuid, r integer, b bigint) RETURNS void
 LANGUAGE plpgsql AS $$ BEGIN
+    IF r IS NULL OR b IS NULL THEN RAISE EXCEPTION 'missing cache quota'; END IF;
     PERFORM pg_advisory_xact_lock(91079170002);
     IF NOT EXISTS (SELECT 1 FROM namespaces WHERE id = n) THEN
         IF (SELECT count(*) FROM namespaces) >= 1024 THEN RAISE EXCEPTION 'cache namespace count limit exceeded'; END IF;
@@ -34,6 +37,34 @@ LANGUAGE plpgsql AS $$ BEGIN
     -- reset an existing token/generation when the migrator is run again.
     INSERT INTO maintenance_claims(namespace, token, generation, lease_until)
         VALUES(n, o, 1, '-infinity') ON CONFLICT DO NOTHING;
+END $$;
+
+-- Standalone immutable keys and completed manifests are retained. The separate
+-- body-chunk domain and replaceable workset checkpoints keep finite lifetimes.
+-- An expired chunk directory entry does not retire a child of a live manifest.
+CREATE OR REPLACE FUNCTION history_result(c bytea, checkpoint boolean) RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT NOT checkpoint AND substring(c FOR 21)=convert_to('git-rs-artifact-key','UTF8') || decode('0001','hex');
+$$;
+
+CREATE OR REPLACE FUNCTION register_history(n uuid, o uuid, upgrade boolean) RETURNS void
+LANGUAGE plpgsql AS $$ BEGIN
+    PERFORM pg_advisory_xact_lock(91079170002);
+    IF NOT EXISTS (SELECT FROM namespaces WHERE id=n) THEN
+        IF (SELECT count(*) FROM namespaces)>=1024 THEN RAISE EXCEPTION 'cache namespace count limit exceeded'; END IF;
+        INSERT INTO namespaces(id,owner,prefix) VALUES(n,o,'cache/' || n::text || '/');
+    END IF;
+    PERFORM guard(n,o);
+    IF EXISTS (SELECT FROM namespaces WHERE id=n AND (max_bytes IS NOT NULL OR max_rows IS NOT NULL)) THEN
+        IF upgrade IS NOT TRUE THEN RAISE EXCEPTION 'explicit cache-migrate required'; END IF;
+        UPDATE namespaces SET max_rows=NULL,max_bytes=NULL WHERE id=n;
+        UPDATE directory d SET expires_at='infinity' FROM jobs j
+          WHERE d.namespace=n AND j.namespace=n AND d.key_hash=j.key_hash
+            AND d.state='ready' AND d.expires_at>clock_timestamp()
+            AND history_result(j.canonical,j.checkpoint_write);
+    END IF;
+    INSERT INTO maintenance_claims(namespace,token,generation,lease_until)
+        VALUES(n,o,1,'-infinity') ON CONFLICT DO NOTHING;
 END $$;
 
 CREATE OR REPLACE FUNCTION claim(n uuid, o uuid, k bytea, c bytea, t uuid, seconds integer, hard_seconds integer)
@@ -591,7 +622,10 @@ BEGIN
     IF NOT EXISTS(SELECT 1 FROM directory WHERE namespace=n AND key_hash=k) THEN PERFORM charge(n,1,0); END IF;
     UPDATE payloads SET state='live',body=value WHERE namespace=n AND id=p;
     INSERT INTO directory(namespace,key_hash,payload,state,expires_at)
-        VALUES(n,k,p,'ready',clock_timestamp()+make_interval(secs=>seconds))
+        VALUES(n,k,p,'ready',CASE WHEN EXISTS (
+            SELECT FROM namespaces ns JOIN jobs j ON ns.id=j.namespace
+            WHERE ns.id=n AND ns.max_bytes IS NULL AND j.key_hash=k AND history_result(j.canonical,j.checkpoint_write)
+        ) THEN 'infinity'::timestamptz ELSE clock_timestamp()+make_interval(secs=>seconds) END)
         ON CONFLICT(namespace,key_hash) DO UPDATE SET payload=excluded.payload,state='ready',expires_at=excluded.expires_at;
     UPDATE jobs SET state='ready' WHERE namespace=n AND key_hash=k;
     RETURN true;

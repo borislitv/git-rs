@@ -76,9 +76,7 @@ haCache:
   owner: a1000000-0000-4000-8000-000000000002
   signingSecret: git-blame-signer
   serving: true
-  namespaceBytes: 21474836480
-  namespaceRows: 500000
-  ttlSeconds: 86400
+  persistent: true
 repositoryWarmer:
   enabled: true
   repository: team/project

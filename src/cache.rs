@@ -73,6 +73,18 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Keep a large immutable index eligible for single-flight across lanes
+    /// without letting one entry take the whole range cache. The normal
+    /// reservation, eviction and private-read fallback still apply.
+    pub fn source(capacity: usize, large: bool) -> Self {
+        let limit = if large {
+            (capacity / 2).clamp(8 << 20, 128 << 20)
+        } else {
+            8 << 20
+        };
+        Self::new(capacity, limit)
+    }
+
     pub fn new(capacity: usize, max_entry: usize) -> Self {
         let flights = (capacity / 8).min(SLOTS * (std::mem::size_of::<Flight>() + MAX_KEY + 64));
         Self {
@@ -358,5 +370,28 @@ impl Cache {
         // admitted reader's backing rather than hiding an unindexed cache owner.
         drop(removed);
         Ok(Some(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_index_can_be_shared_while_range_space_remains_bounded() -> Result<()> {
+        let cache = Cache::source(32 << 20, true);
+        let first = cache.get_or_load("index", 15 << 20, |_| Ok(()))?.unwrap();
+        let hit = cache
+            .get_or_load("index", 15 << 20, |_| panic!("second download"))?
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(cache.get_or_load("range", 4 << 20, |_| Ok(()))?.is_some());
+        assert!(
+            cache
+                .get_or_load("large", 17 << 20, |_| unreachable!())?
+                .is_none()
+        );
+        assert!(cache.allocated() <= 32 << 20);
+        Ok(())
     }
 }
