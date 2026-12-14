@@ -497,6 +497,13 @@ with its first parent. A merge and the side commit that introduced a change can
 both appear. There is no rename following or `git log -- PATH` simplification.
 The limit bounds output; even a short query verifies the full commit inventory.
 
+With the same cache configuration and protected `GIT_RS_BLAME_CHECKPOINT_KEY_FILE`
+as `warm-repository`, the command can use [signed block hints](docs/warm-reconcile-runtime.md#signed-history-blocks)
+for the same repository, reader and storage epoch. It spends at most one two-second
+cache operation collecting up to 160,000 negative answers from 1,024 blocks, including
+side parents. Absent, invalid or partial hints leave the corresponding comparisons
+to the physical walk. For ordinary Git clients see [local indexing](README.md#native-client-usage).
+
 Bundles preserve native Git refs/objects, not PostgreSQL permissions/audit/operations. To restore
 Git contents into a new repository, verify the bundle, mirror-clone it, create a fresh logical
 repository/grant, then use ordinary `git push --mirror` with an authorized owner identity.

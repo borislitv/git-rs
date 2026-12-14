@@ -108,6 +108,44 @@ fn literal_history_filters_before_limiting_without_loading_leaf_blobs() -> Resul
 }
 
 #[test]
+fn negative_hints_save_tree_reads_but_still_verify_every_commit() -> Result<()> {
+    let mut graph = Graph::default();
+    let mut tip = None;
+    for n in 1..=16 {
+        let tree = graph.tree(b"other", ranges::oid(gix::objs::Kind::Blob, &[n])?)?;
+        tip = Some(graph.commit(tree, tip.as_slice(), n.into())?);
+    }
+    let tip = tip.unwrap();
+    let source = graph.source()?;
+    let measure = |indexed: bool| -> Result<_> {
+        let session = source
+            .clone()
+            .open(control(), CapacityBudget::new(16 << 20), limits())?;
+        let before = source.reads.total.load(Ordering::Relaxed);
+        let result = session.path_history_indexed(tip, 1, b"missing", |_| indexed)?;
+        assert!(result.is_empty());
+        Ok(source.reads.total.load(Ordering::Relaxed) - before)
+    };
+    let physical = measure(false)?;
+    let indexed = measure(true)?;
+    assert!(
+        indexed > 0 && indexed < physical,
+        "range bytes: {indexed} vs {physical}"
+    );
+    let tight = ReadLimits {
+        max_graph_objects: 15,
+        ..limits()
+    };
+    let limited = source.open(control(), CapacityBudget::new(16 << 20), tight)?;
+    assert!(
+        limited
+            .path_history_indexed(tip, 1, b"missing", |_| true)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn literal_history_counts_mode_changes_and_never_follows_links() -> Result<()> {
     let mut graph = Graph::default();
     let blob = ranges::oid(gix::objs::Kind::Blob, b"target")?;

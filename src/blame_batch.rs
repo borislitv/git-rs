@@ -144,9 +144,33 @@ impl WriterProof {
         manifest: &[u8],
         control: &Control,
     ) -> Result<[u8; 32]> {
+        self.artifact_tag(
+            b"git-rs/authorized-complete-body/v1\0",
+            key,
+            manifest,
+            control,
+        )
+    }
+
+    pub(super) fn history_tag(
+        &self,
+        key: &ArtifactKey,
+        data: &[u8],
+        control: &Control,
+    ) -> Result<[u8; 32]> {
+        self.artifact_tag(b"git-rs/history-index/v1\0", key, data, control)
+    }
+
+    fn artifact_tag(
+        &self,
+        domain: &[u8],
+        key: &ArtifactKey,
+        manifest: &[u8],
+        control: &Control,
+    ) -> Result<[u8; 32]> {
         control.check()?;
         let mut signer = Signer::new(MessageDigest::sha256(), &self.key)?;
-        signer.update(b"git-rs/authorized-complete-body/v1\0")?;
+        signer.update(domain)?;
         for field in [
             self.namespace.as_slice(),
             self.writer.as_slice(),
@@ -161,7 +185,7 @@ impl WriterProof {
         }
         let mut tag = [0; 32];
         if signer.sign(&mut tag)? != tag.len() {
-            return Err(invalid("invalid complete-body authentication tag size"));
+            return Err(invalid("invalid artifact authentication tag size"));
         }
         control.check()?;
         Ok(tag)

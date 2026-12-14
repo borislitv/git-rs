@@ -135,21 +135,39 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     /// Native-style topological order, not breadth-first or timestamp-pruned
     /// ancestry. Preflight exhaustively counts all physical nodes and edges.
     pub fn history(&self, tip: ObjectId, max: usize) -> Result<History> {
-        self.ordered_history(tip, max, None)
+        self.ordered_history(tip, max, None, &|_| false)
     }
 
     /// Keep commits whose literal path changed relative to the first parent.
     /// All parents are walked; a merge and a side commit may both appear.
     /// Compare entry identity and mode, never the contents of a leaf blob.
     pub fn path_history(&self, tip: ObjectId, max: usize, path: &[u8]) -> Result<History> {
+        self.path_history_indexed(tip, max, path, |_| false)
+    }
+
+    /// Only authenticated, scope-bound negatives may skip a comparison. The
+    /// supplied predicate never changes the graph or authorizes a result.
+    pub fn path_history_indexed(
+        &self,
+        tip: ObjectId,
+        max: usize,
+        path: &[u8],
+        unchanged: impl Fn(&ObjectId) -> bool,
+    ) -> Result<History> {
         if path.len() > MAX_HISTORY_PATH_BYTES {
             return Err(invalid("history path exceeds 4096 bytes"));
         }
         Self::validate_path(path)?;
-        self.ordered_history(tip, max, Some(path))
+        self.ordered_history(tip, max, Some(path), &unchanged)
     }
 
-    fn ordered_history(&self, tip: ObjectId, max: usize, path: Option<&[u8]>) -> Result<History> {
+    fn ordered_history(
+        &self,
+        tip: ObjectId,
+        max: usize,
+        path: Option<&[u8]>,
+        unchanged: &dyn Fn(&ObjectId) -> bool,
+    ) -> Result<History> {
         if max == 0 || max > self.limits.max_graph_objects {
             return Err(invalid("history count limit exceeded"));
         }
@@ -236,6 +254,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             };
             let info = info?;
             if let Some(entry) = &mut entry {
+                if unchanged(&info.id) {
+                    continue;
+                }
                 let before = match info.parent_ids.first() {
                     Some(parent) => entry(parent)?,
                     None => None,

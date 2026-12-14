@@ -150,6 +150,7 @@ fn open(
 }
 
 struct ListHistory {
+    principal: String,
     source: Arc<Source>,
     store: Store,
     cache: Arc<Cache>,
@@ -169,7 +170,33 @@ impl CpuJob for ListHistory {
     fn run(self, control: &Control, budget: &CapacityBudget) -> Result<Self::Output> {
         let snapshot = open(self.source.clone(), self.store, self.cache, control, budget)?;
         let history = match &self.path {
-            Some(path) => snapshot.path_history(self.tip, self.max, path)?,
+            Some(path) => {
+                let hints = crate::blame::history_index::Hints::load(
+                    &self.source,
+                    &self.principal,
+                    self.tip,
+                    path,
+                    budget,
+                    control,
+                )?;
+                match hints {
+                    None => snapshot.path_history(self.tip, self.max, path)?,
+                    Some(hints) => {
+                        let indexed =
+                            snapshot.path_history_indexed(self.tip, self.max, path, |id| {
+                                hints.unchanged(id)
+                            });
+                        drop(hints);
+                        match indexed {
+                            Err(error) if error.is::<git_rs_core::CapacityError>() => {
+                                control.check()?;
+                                snapshot.path_history(self.tip, self.max, path)?
+                            }
+                            result => result?,
+                        }
+                    }
+                }
+            }
             None => snapshot.history(self.tip, self.max)?,
         };
         control.check()?;
@@ -246,6 +273,7 @@ pub fn list_filtered(
     source.check()?;
     let completed = admitted
         .run(ListHistory {
+            principal: principal.to_owned(),
             source,
             store: engine.store.clone(),
             cache: engine.cache.clone(),
