@@ -126,8 +126,10 @@ class Repository(Fixture):
                             return False
                     return True
 
-                eventually(lambda: self.pass_logged("heads=2 selected=2 failures=0 census_new=1001"),
+                eventually(lambda: self.pass_logged("tip_scans=1 commits=1001 heads=2 selected=2 failures=0 census_new=1001"),
                            "first repository sweep did not finish", seconds=240)
+                eventually(lambda: self.pass_logged("tip_scans=0 commits=1001 heads=2 selected=2 failures=0 census_new=0"),
+                           "stable sweep must revisit both targets without enumerating the tree", seconds=45)
                 # Freeze between sweeps. The first GET has no help from the worker,
                 # but the same in-memory census survives until the following pass.
                 worker.send_signal(signal.SIGSTOP)
@@ -184,7 +186,7 @@ class Repository(Fixture):
                     self.native("commit", "-qam", "1001st change on a different branch")
                     topic = self.native("rev-parse", "HEAD").decode().strip()
                     self.native("push", "--quiet", remote, "HEAD:refs/heads/topic")
-                    eventually(lambda: self.pass_logged("commits=1003 heads=2 selected=6 failures=0 census_new=1"),
+                    eventually(lambda: self.pass_logged("tip_scans=2 commits=1003 heads=2 selected=6 failures=0 census_new=1"),
                                "topic-only contribution was not counted", seconds=240)
                     for head in (topic, tip):
                         require(BORDER in self.artifacts(head, BODY_KIND), "newly hot path missing on a live tip")

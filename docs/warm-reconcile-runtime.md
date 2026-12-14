@@ -238,7 +238,15 @@ can extend its RAM census by just the new commits when it proves all previous ti
 reachable. It recounts after restart, authority/epoch change or an unproven continuation.
 Exceeding a census bound fails the sweep instead of silently selecting a subset. In the log,
 `commits` is the index size, `census_new` the number merged into it this sweep, `selected` the
-number of (tip,path) attempts. File failures are counted and retried on a later sweep.
+number of (tip,path) attempts and `tip_scans` the number of tip trees enumerated to select
+them. File failures are counted and retried on a later sweep.
+
+The worker retains complete per-tip selections in RAM (8 MiB accounting limit, including
+empty selections). A wider selection is processed in full and rescanned next time. Any
+change in the visible branches, tips, repository, principal or storage epoch invalidates
+**all** selections: another branch can push a file over the threshold on an unchanged tip.
+Even when `tip_scans=0`, each target goes through fresh source acquisition and the normal
+signed-body readiness check. Selection reuse cannot hide expiration or a failed build.
 
 A signed exact body, or a signed body from a physically proven unchanged immediate parent, is
 already usable. Otherwise the worker computes a local result under fresh source holds and

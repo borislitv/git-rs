@@ -13,6 +13,7 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, Control, SnapshotSession};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     thread,
     time::{Duration, Instant},
@@ -24,6 +25,7 @@ mod census;
 const COMMITS_PER_HOLD: usize = 256;
 const MAX_COMMITS: usize = 2_000_000;
 const MAX_EDGES: usize = 8_000_000;
+const SELECTION_BYTES: usize = 8 << 20;
 type Id = gix::ObjectId;
 
 #[derive(Default)]
@@ -52,6 +54,38 @@ struct Index {
     heads: Vec<Head>,
     seen: BTreeSet<Id>,
     counts: Counts,
+    selection: Selection,
+}
+
+// Counts are global across branches. Even an unchanged tip can gain a hot path
+// when another branch moves. The threshold is fixed for the worker lifetime.
+#[derive(Default)]
+struct Selection {
+    tips: BTreeMap<Oid, BTreeSet<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Selection {
+    fn paths(
+        &mut self,
+        tip: Oid,
+        scan: impl FnOnce() -> Result<BTreeSet<Vec<u8>>>,
+    ) -> Result<Cow<'_, BTreeSet<Vec<u8>>>> {
+        use std::collections::btree_map::Entry;
+        match self.tips.entry(tip) {
+            Entry::Occupied(entry) => Ok(Cow::Borrowed(entry.into_mut())),
+            Entry::Vacant(entry) => {
+                let paths = scan()?;
+                let bytes = 192 + paths.iter().map(|p| p.len() + 96).sum::<usize>();
+                if self.bytes + bytes > SELECTION_BYTES {
+                    // This is an optimization, never a limit on eligible work.
+                    return Ok(Cow::Owned(paths));
+                }
+                self.bytes += bytes;
+                Ok(Cow::Borrowed(entry.insert(paths)))
+            }
+        }
+    }
 }
 
 fn with_snapshot<T>(
@@ -145,6 +179,7 @@ fn pass(
     let heads = list()?;
     let mut scanned = 0;
     if heads != index.heads {
+        index.selection = Selection::default();
         if !heads
             .first()
             .zip(index.heads.first())
@@ -181,27 +216,33 @@ fn pass(
         }
         scanned = delta.seen.len();
         index.seen.append(&mut delta.seen);
-        index.heads = heads.clone();
+        index.heads = heads;
     }
     let mut attempted = 0usize;
     let mut failures = 0usize;
     let mut tips = BTreeSet::<Oid>::new();
-    let mut diff = census::state();
-    for head in &heads {
+    let mut diff = None;
+    let mut tip_scans = 0;
+    for head in &index.heads {
         if !tips.insert(head.tip) {
             continue;
         }
-        let selected = with_snapshot(env, head, seconds, |s, control| {
-            let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
-            let mut paths = census::changed(s, None, tree, &mut diff, control)?;
-            paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
-            Ok(paths)
+        let selected = index.selection.paths(head.tip, || {
+            tip_scans += 1;
+            let state = diff.get_or_insert_with(census::state);
+            with_snapshot(env, head, seconds, |s, control| {
+                let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
+                let mut paths = census::changed(s, None, tree, state, control)?;
+                paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
+                Ok(paths)
+            })
         })?;
-        for path in selected {
+        // A selection is not evidence that a body is ready or still authorized.
+        for path in selected.iter() {
             attempted += 1;
             if initial::run(
                 env,
-                Target::Head(head, &path),
+                Target::Head(head, path),
                 limits,
                 Instant::now() + limits.total,
             )
@@ -212,9 +253,9 @@ fn pass(
         }
     }
     eprintln!(
-        "repository_warm commits={} heads={} selected={} failures={} census_new={scanned}",
+        "repository_warm tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned}",
         index.seen.len(),
-        heads.len(),
+        index.heads.len(),
         attempted,
         failures
     );
@@ -256,5 +297,37 @@ pub(super) fn run(
             eprintln!("repository warm pass incomplete: {error}");
         }
         thread::sleep(Duration::from_secs(interval));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_reuses_complete_scans_only_and_never_truncates() -> Result<()> {
+        let tip = Oid([1; 20]);
+        let mut selection = Selection::default();
+        let paths = BTreeSet::from([b"hot".to_vec(), b"nested/\xff".to_vec()]);
+        assert!(
+            selection
+                .paths(tip, || Err(invalid("interrupted")))
+                .is_err()
+        );
+        assert_eq!(*selection.paths(tip, || Ok(paths.clone()))?, paths);
+        let rescan = || panic!("stable tip rescanned");
+        assert_eq!(*selection.paths(tip, rescan)?, paths);
+        let other = Oid([2; 20]);
+        assert!(selection.paths(other, || Ok(BTreeSet::new()))?.is_empty());
+        assert!(selection.paths(other, rescan)?.is_empty());
+        let mut full = Selection {
+            bytes: SELECTION_BYTES,
+            ..Selection::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(*full.paths(tip, || Ok(paths.clone()))?, paths);
+        }
+        assert!(full.tips.is_empty());
+        Ok(())
     }
 }
