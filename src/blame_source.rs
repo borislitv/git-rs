@@ -157,13 +157,13 @@ impl VerifiedObjectProvider for LazySnapshot {
         }
         self.observe_read(id, false, control)?;
         self.operation.check()?;
-        let Some(header) = self.packs.header(id, control)? else {
-            return Ok(None);
-        };
         // A checkpoint owns bytes rather than a physical decoder-chain plan.
         // Preserve the original restriction: tighter chain limits must use the
         // physical decoder and cannot infer a plan from authenticated bytes.
         if let Some(work) = &self.work {
+            let Some(header) = self.packs.header(id, control)? else {
+                return Ok(None);
+            };
             let object = work.object(id.to_owned(), header.kind, limits, control)?;
             if let Some(object) = object {
                 if object.kind != header.kind || object.data.as_slice().len() as u64 != header.size
@@ -173,6 +173,8 @@ impl VerifiedObjectProvider for LazySnapshot {
                 return VerifiedObject::verify(id, object, control, budget, limits).map(Some);
             }
         }
+        // Without a checkpoint the physical read already locates and validates
+        // the entire plan. Do not locate twice or allocate a pending header.
         let object = self.packs.verified_object(id, control, budget, limits)?;
         // No source/cache borrow or network I/O survives entry into the WorkSet.
         if let (Some(work), Some(object)) = (&self.work, &object) {

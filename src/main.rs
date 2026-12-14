@@ -346,7 +346,10 @@ fn serve(args: &[String]) -> Result<()> {
     let engine = Arc::new(Engine {
         blame,
         store: Store::from_env()?,
-        cache: Arc::new(Cache::new(cache_bytes, 8 * 1024 * 1024)),
+        cache: Arc::new(Cache::source(
+            cache_bytes,
+            resources == git_rs::blame::ResourceProfile::LargeV1,
+        )),
         operation_seconds: operation_seconds()?,
     });
     // Keep startup configuration failures on the bounded CLI diagnostic path;

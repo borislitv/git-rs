@@ -1,6 +1,12 @@
 //! Continuous branch-head reconciliation. Counts select work, never authorize
 //! a cache read or publication. Every file reacquires its live SQL scope.
-use super::{derive::Environment, initial, setting};
+use super::{
+    derive::{
+        Environment,
+        segments::{Parent, Parents},
+    },
+    initial, setting,
+};
 use crate::blame::history_index::{Block, ROWS, Row, Store};
 use crate::{
     Result,
@@ -52,7 +58,7 @@ impl Counts {
 #[derive(Default)]
 struct Index {
     heads: Vec<Head>,
-    seen: BTreeSet<Id>,
+    seen: Parents,
     counts: Counts,
     selection: Selection,
     reused: usize,
@@ -172,7 +178,7 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
     for head in heads {
         let mut pending = vec![Id::from(head.tip.0)];
         while let Some(&start) = pending.last() {
-            if base.seen.contains(&start) || delta.seen.contains(&start) {
+            if base.seen.contains_key(&start) || delta.seen.contains_key(&start) {
                 pending.pop();
                 need.remove(&start);
                 continue;
@@ -195,14 +201,14 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                 for _ in 0..limit {
                     let Some(id) = pending.pop() else { break };
                     control.check()?;
-                    if base.seen.contains(&id) {
+                    if base.seen.contains_key(&id) {
                         need.remove(&id);
                         break;
                     }
-                    if !delta.seen.insert(id) {
+                    if delta.seen.contains_key(&id) {
                         break;
                     }
-                    if delta.seen.len() + base.seen.len() > MAX_COMMITS {
+                    if delta.seen.len() + base.seen.len() >= MAX_COMMITS {
                         return Err(invalid("warm census commit capacity exceeded"));
                     }
                     let (row, local) = if let Some(row) = rows.next() {
@@ -217,7 +223,7 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                                 s,
                                 id,
                                 store.as_ref(),
-                                |p| base.seen.contains(p) || delta.seen.contains(p),
+                                |p| base.seen.contains_key(p) || delta.seen.contains_key(p),
                                 control,
                             )?;
                         }
@@ -250,6 +256,14 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                             true,
                         )
                     };
+                    delta.seen.insert(
+                        id,
+                        match row.parents.as_slice() {
+                            [] => Parent::Root,
+                            [parent] => Parent::One(Id::from(*parent)),
+                            _ => Parent::Merge,
+                        },
+                    );
                     delta.edges += row.parents.len();
                     if base.edges + delta.edges > MAX_EDGES {
                         return Err(invalid("warm census graph edge capacity exceeded"));
@@ -366,6 +380,7 @@ fn pass(
                 Target::Head(head, path),
                 limits,
                 Instant::now() + limits.total,
+                Some(&index.seen),
             )
             .is_err()
             {

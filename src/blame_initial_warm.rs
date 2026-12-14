@@ -115,6 +115,7 @@ pub(super) fn run(
     slot: crate::metadata::warm::Target<'_>,
     limits: Limits,
     end: Instant,
+    parents: Option<&derive::segments::Parents>,
 ) -> Result<()> {
     let budget = CapacityBudget::new(limits.bytes);
     let read = env.resources.read_limits(&env.options);
@@ -199,14 +200,15 @@ pub(super) fn run(
                 .max_graph_edges
                 .min(read.max_graph_objects.saturating_sub(1))
                 .saturating_sub(traversed);
+            let planning = Instant::now();
             let Some((windows, edges)) = plan_quantum(
                 &session,
                 request,
                 &control,
-                read.max_metadata_bytes,
-                limits.edges,
+                (read.max_metadata_bytes, limits.edges),
                 remaining,
                 width,
+                parents,
             )?
             else {
                 return Ok(Slice::Ordinary);
@@ -216,6 +218,14 @@ pub(super) fn run(
                 .expect("nonempty plan")
                 .end
                 .map(|end| end.commit);
+            if crate::metrics::timing_details_enabled() {
+                crate::metrics::timing_details(format_args!(
+                    "initial_warm_plan indexed={} windows={} edges={edges} elapsed_us={}",
+                    parents.is_some(),
+                    windows.len(),
+                    planning.elapsed().as_micros(),
+                ));
+            }
             derive::segments::report_verification(
                 "warm_planner",
                 session.range_verification_stats(),
@@ -330,10 +340,10 @@ fn plan_quantum<P: git_rs_core::VerifiedObjectProvider>(
     session: &SnapshotSession<P>,
     request: BlameRequest<'_>,
     control: &Control,
-    metadata_limit: usize,
-    edges_per_window: usize,
+    (metadata_limit, edges_per_window): (usize, usize),
     remaining: usize,
     width: usize,
+    parents: Option<&derive::segments::Parents>,
 ) -> Result<Option<(Vec<derive::segments::Endpoint>, usize)>> {
     let mut windows = Vec::with_capacity(width);
     let mut start = request.commit.to_owned();
@@ -348,6 +358,7 @@ fn plan_quantum<P: git_rs_core::VerifiedObjectProvider>(
             control,
             metadata_limit,
             edges_per_window.min(remaining - traversed),
+            parents,
         )?
         else {
             return Ok(None);

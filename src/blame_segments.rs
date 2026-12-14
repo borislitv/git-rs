@@ -42,6 +42,16 @@ struct LinearStep {
     blob: gix::ObjectId,
 }
 
+/// Scheduling hints from the worker's completed, scoped path census. Never
+/// substitute them for a physical endpoint or the producer's traversal.
+#[derive(Clone, Copy)]
+pub(in crate::blame) enum Parent {
+    Root,
+    One(gix::ObjectId),
+    Merge,
+}
+pub(in crate::blame) type Parents = std::collections::BTreeMap<gix::ObjectId, Parent>;
+
 // Cheap scheduling proof only: use verified objects and the maintained
 // fallible parsers. The producer checks applicability again at each lane.
 fn linear_step<P: VerifiedObjectProvider>(
@@ -120,9 +130,24 @@ pub(in crate::blame) fn warm_window<P: VerifiedObjectProvider>(
     control: &Control,
     metadata_limit: usize,
     edges: usize,
+    parents: Option<&Parents>,
 ) -> Result<Option<(Option<CoreEndpoint>, usize)>> {
     let mut cursor = request.commit.to_owned();
     for traversed in 0..=edges {
+        control.check()?;
+        if traversed > 0
+            && traversed < edges
+            && let Some(hint) = parents.and_then(|p| p.get(&cursor))
+        {
+            match hint {
+                Parent::One(parent) => {
+                    cursor = *parent;
+                    continue;
+                }
+                Parent::Merge => return Ok(None),
+                Parent::Root => {}
+            }
+        }
         let Some(step) = linear_step(
             session,
             BlameRequest {
