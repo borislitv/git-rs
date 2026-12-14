@@ -150,12 +150,19 @@ def smoke(image):
         for _ in range(2):
             run([*cli, "init-source", "--use-app-credentials", "/", "reader"], timeout=45)
             run([*cli, "init-cache"])
+        # The CLI redacts database errors. PostgreSQL logs the entire multiline
+        # statement after ERROR, so a fixed tail can omit the rejection itself.
+        def rejections():
+            logs = run(["docker", "logs", pg]).stderr
+            return logs.count(b"ERROR:  expected dedicated non-inheriting warm login")
+
+        previous = rejections()
         rejected = run([*cli, "init-source", "git_rs", "/", "other-reader"], ok=False)
-        # The CLI redacts database error text. Check the precise guard in the
-        # disposable server log and use the accepted scope in the warm pass below.
         assert rejected.returncode == 1 and b"SQLSTATE P0001" in rejected.stderr
-        pg_logs = run(["docker", "logs", "--tail", "20", pg])
-        assert b"ERROR:  expected dedicated non-inheriting warm login" in pg_logs.stderr
+        wait_for(lambda: rejections() > previous, "a new dedicated-login rejection in the disposable PostgreSQL log")
+        binding = run(["docker", "exec", pg, "psql", "-XqAt", "-U", "postgres", "-d", "git_rs", "-c",
+                       "SELECT worker,slug,principal FROM git_rs.warm_repositories"])
+        assert binding.stdout.strip() == b"git_rs|/|reader", "rejected login changed the shared warm binding"
         run([*cli, "schema-ready"])
         run([*cli, "create", "/", "writer"])
         run([*cli, "grant", "/", "writer", "reader", "reader", "refs/"])
