@@ -100,13 +100,36 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    1000 changes to a path do not qualify; 1001 do. No file slots or manual warm Jobs are needed.
    `repositoryWarmer.segmentEdges` bounds the history edges in one initial-warm window
    (default 256, range 1–16384). Use smaller windows if expensive historical revisions
-   cannot fit within the 300-second window deadline.
+   cannot fit within a quantum. All adjacent windows in a quantum share its 300-second
+   deadline and admission. `initialLanes` (default 1, maximum 16) controls parallelism;
+   `initialSegments` (default 2048, maximum 4096) counts windows **across** lanes per path.
+   For example, 64 edges × 2048 windows covers at most 131,072 linear edges. `rangeMiB`
+   (default 32, maximum 1024) sizes the separate immutable source cache.
    [Discovery, reuse, expiry and runtime test](../../docs/warm-reconcile-runtime.md#continuous-repository-discovery).
 
 All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this profile
 (8 MiB per payload, not per response). The example sets a 24-hour TTL, 20 GiB and 500,000 rows;
-measure whether every hot path fits those quotas and the sweep interval for your repository.
+the byte quota is charged before compression. Size it for bodies, attribution maps, history
+blocks and other artifacts across the whole sweep.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
+
+#### Discover all readable repositories
+
+With a chart and worker supporting paged discovery, override `examples/repository-ha.yaml`:
+
+```yaml
+repositoryWarmer:
+  repository: ""
+  allReadable: true
+  principal: alice
+```
+
+An explicit repository conflicts with `allReadable`. The bootstrap binds the worker to
+`'*'` for that one Git principal. Existing Git permissions and source object permissions
+must cover the intended repositories. Signed results remain principal-specific. On an
+existing installation stop the old worker and run `git-rs migrate` with the new binary
+as source owner before the bootstrap Job rebinds the login and grants the paged functions.
+See [upgrade and scope](../../docs/warm-reconcile-runtime.md#continuous-repository-discovery).
 
 #### Reuse application credentials
 

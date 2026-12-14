@@ -30,6 +30,10 @@ spec:
 
 {{- define "git-rs.bootstrapPod" -}}
 {{- $w := .Values.repositoryWarmer }}
+{{- if and $w.allReadable $w.repository }}
+{{- fail "repositoryWarmer.allReadable requires an empty repository" }}
+{{- end }}
+{{- $scope := ternary "*" $w.repository $w.allReadable }}
 restartPolicy: OnFailure
 automountServiceAccountToken: false
 securityContext: {seccompProfile: {type: RuntimeDefault}}
@@ -40,7 +44,7 @@ initContainers:
   - name: source
     image: {{ include "git-rs.image" . | quote }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
-    args: [init-source, {{ ternary "--use-app-credentials" $w.sourceRole $w.useAppCredentials | quote }}, {{ required "set repositoryWarmer.repository" $w.repository | quote }}, {{ required "set repositoryWarmer.principal" $w.principal | quote }}]
+    args: [init-source, {{ ternary "--use-app-credentials" $w.sourceRole $w.useAppCredentials | quote }}, {{ required "set repositoryWarmer.repository or allReadable" $scope | quote }}, {{ required "set repositoryWarmer.principal" $w.principal | quote }}]
     securityContext: {{- include "ha.restricted" . | nindent 6 }}
     env: {{- include "git-rs.pgEnv" . | nindent 6 }}
     volumeMounts: [{name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}]
