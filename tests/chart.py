@@ -132,6 +132,8 @@ def repository_ha_contracts(helm):
             assert env["GIT_RS_WARM_SEGMENT_EDGES"] == "256"
         else:
             assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
+        assert env["GIT_RS_CACHE_PERSISTENT"] == "1"
+        assert not {"GIT_RS_CACHE_TTL_SECONDS", "GIT_RS_CACHE_NAMESPACE_BYTES", "GIT_RS_CACHE_NAMESPACE_ROWS"} & env.keys()
     render(helm, file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
@@ -235,6 +237,9 @@ def repository_ha_contracts(helm):
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
+                              ({"haCache": {"namespaceBytes": 8388608}}, "haCache.persistent conflicts"),
+                              ({"haCache": {"ttlSeconds": 1}}, "haCache.persistent conflicts"),
+                              ({"haCache": {"namespaceRows": 16}}, "haCache.persistent conflicts"),
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):

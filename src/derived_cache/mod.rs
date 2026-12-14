@@ -83,12 +83,21 @@ impl DerivedCache {
     }
 
     pub fn migrate(&self) -> Result<()> {
-        self.inner.pg.migrate()?;
-        self.register_namespace()
+        self.inner.pg.migrate(self.inner.config.persistent)?;
+        self.register_namespace(true)
     }
 
-    fn register_namespace(&self) -> Result<()> {
+    fn register_namespace(&self, upgrade: bool) -> Result<()> {
         let c = &self.inner.config;
+        if c.persistent {
+            self.inner.pg.query(
+                "SELECT 1 FROM git_rs_cache.register_history($1::text::uuid,$2::text::uuid,$3)",
+                &[&c.namespace, &c.owner, &upgrade],
+                1,
+                64,
+            )?;
+            return Ok(());
+        }
         self.inner.pg.query(
             "SELECT 1 FROM git_rs_cache.register_namespace($1::text::uuid,$2::text::uuid,$3,$4)",
             &[
@@ -112,7 +121,7 @@ impl DerivedCache {
             return self.migrate();
         }
         self.check_version()?;
-        self.register_namespace()
+        self.register_namespace(false)
     }
 
     fn check_version(&self) -> Result<()> {
@@ -140,12 +149,13 @@ impl DerivedCache {
         let c = &self.inner.config;
         let rows = self.inner.pg.query(
             "SELECT 1 FROM git_rs_cache.namespaces WHERE id=$1::text::uuid AND owner=$2::text::uuid
-             AND owner_role=current_user AND state='active' AND max_rows=$3 AND max_bytes=$4",
+             AND owner_role=current_user AND state='active'
+             AND max_rows IS NOT DISTINCT FROM $3 AND max_bytes IS NOT DISTINCT FROM $4",
             &[
                 &c.namespace,
                 &c.owner,
-                &c.namespace_rows,
-                &c.namespace_bytes,
+                &(!c.persistent).then_some(c.namespace_rows),
+                &(!c.persistent).then_some(c.namespace_bytes),
             ],
             1,
             16,

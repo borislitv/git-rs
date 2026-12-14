@@ -108,9 +108,11 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    [Discovery, reuse, expiry and runtime test](../../docs/warm-reconcile-runtime.md#continuous-repository-discovery).
 
 All signed manifests, bodies, maps and their chunks use cache PostgreSQL in this profile
-(8 MiB per payload, not per response). The example sets a 24-hour TTL, 20 GiB and 500,000 rows;
-the byte quota is charged before compression. Size it for bodies, attribution maps, history
-blocks and other artifacts across the whole sweep.
+(8 MiB per payload, not per response). The example sets `haCache.persistent: true`.
+Completed results have no time limit or namespace row/byte quotas. For an existing
+bounded namespace remove `namespaceBytes`, `namespaceRows` and `ttlSeconds`, then
+run `git-rs cache-migrate` as cache owner with `GIT_RS_CACHE_PERSISTENT=1` before
+bootstrap. Monitor free PostgreSQL storage; this setting does not resize volumes.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
 
 #### Discover all readable repositories

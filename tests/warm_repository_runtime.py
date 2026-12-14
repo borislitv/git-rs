@@ -182,6 +182,39 @@ class Repository(Fixture):
         require(self.cache_sql("SELECT d.payload " + key) not in ("", payload), "corrupt payload identity reused")
         self.cold_census("repaired", 1006, 1006)
 
+    def retain_history(self, base):
+        # Switch a populated finite namespace, not just a fresh database.
+        old = self.artifacts(base, BODY_KIND)
+        require(old and set(HOT) <= old.keys(), "missing pre-migration bodies")
+        persistent = dict(self.foreground, GIT_RS_CACHE_PERSISTENT="1")
+        run([self.cli, "init-cache"], persistent, "bootstrap cannot uncap existing namespace", failure=b"")
+        run([self.cli, "cache-migrate"], dict(persistent, GIT_RS_CACHE_TTL_SECONDS="1"),
+            "conflicting retention policy", failure=b"conflicts")
+        ns = f"FROM git_rs_cache.namespaces WHERE id='{self.namespace}'"
+        used = self.cache_sql("SELECT used_rows,used_bytes " + ns)
+        for _ in range(2):
+            run([self.cli, "cache-migrate"], persistent, "opt in to history retention")
+            run([self.cli, "schema-ready"], persistent, "persistent policy check")
+        require(self.cache_sql("SELECT used_rows,used_bytes " + ns + " AND max_rows IS NULL AND max_bytes IS NULL")
+                == used, "migration changed accounting or retained a quota")
+        require(self.artifacts(base, BODY_KIND) == old, "migration replaced a body")
+        run([self.cli, "schema-ready"], self.foreground, "bounded reader policy mismatch", failure=b"")
+        self.foreground = persistent
+        self.warmer["GIT_RS_CACHE_PERSISTENT"] = "1"
+        self.check_retention()
+
+    def check_retention(self):
+        rows = ("FROM git_rs_cache.directory d JOIN git_rs_cache.jobs j USING(namespace,key_hash) "
+                f"WHERE d.namespace='{self.namespace}' AND d.state='ready' "
+                "AND d.expires_at>clock_timestamp() ")
+        for kind in (BODY_KIND, MAP_KIND, "history-index-v1"):
+            require(self.cache_sql("SELECT bool_and(d.expires_at='infinity') " + rows +
+                                   f"AND position(convert_to('{kind}','UTF8') in j.canonical)>0") == "t",
+                    f"expected permanent {kind}")
+        chunks = "AND position(convert_to('git-rs-body-chunk','UTF8') in j.canonical)=1"
+        require(self.cache_sql("SELECT bool_and(isfinite(d.expires_at)) " + rows + chunks) == "t",
+                "staging keys must not pin orphan chunks forever")
+
     def discovery_contract(self, push, base, topic):
         # Use the explicitly shared mode in this disposable database: the
         # dedicated S3 reader is deliberately limited to the original prefix.
@@ -240,6 +273,14 @@ class Repository(Fixture):
             eventually(lambda: ready(b, base, HOT), "identical tip sharing counts across repositories", seconds=180)
             eventually(lambda: logged("tip_scans=0 commits=1001 heads=1 selected=2 failures=0 census_new=0"),
                        "second index not retained", seconds=45)
+            self.check_retention()
+            # Expire the temporary chunk lookups and wait for real leased GC.
+            # Root manifests must still serve exact bytes without rebuilding.
+            self.cache_sql(f"UPDATE git_rs_cache.directory SET expires_at=clock_timestamp()-interval '1 second' "
+                           f"WHERE namespace='{self.namespace}' AND state='ready' AND isfinite(expires_at)")
+            eventually(lambda: self.cache_sql(f"SELECT count(*) FROM git_rs_cache.directory WHERE "
+                                              f"namespace='{self.namespace}' AND state='ready' AND isfinite(expires_at)")
+                       == "0", "temporary chunk expiry", seconds=60)
             with self.service("shared-observer", self.observer_args("bob", 90),
                               dict(self.foreground, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1")) as (metrics, port):
                 checked(port, first, base, (*HOT, BORDER))
@@ -376,6 +417,7 @@ class Repository(Fixture):
                         require(BORDER in self.artifacts(head, BODY_KIND), "newly hot path missing on a live tip")
                         self.parity(get, head, [BORDER])
             self.restart_contract(remote, fetch, base)
+            self.retain_history(base)
             self.discovery_contract(push, base, topic)
         print("Passed: empty bootstrap twice; 1000 excluded / 1001 included; distinct branch tips; "
               "incremental one-commit census; native-exact first GET via old map, unchanged parent, "

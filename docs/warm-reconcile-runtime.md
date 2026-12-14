@@ -314,7 +314,7 @@ is rejected, a completely local result may still claim that key before publicati
 Producing a new signed base on a **changed** file may therefore still traverse its history.
 The census and the durable attribution map are different things. Expired artifacts are misses;
 the all-PG worker runs a bounded, leased cache reclamation batch each sweep. Keep namespace
-row/byte headroom (retired identities remain), and size TTL for the full sweep. These budgets
+row/byte headroom and size TTL for the full sweep when using bounded retention. These budgets
 are not guarantees that every file will fit or that the first GET meets a latency target.
 
 The initial warmer reuses the census parent graph to plan the interior of linear windows.
@@ -329,7 +329,14 @@ One known producer limitation is a direct gitlink-to-regular-file transition. Th
 can select the restored file but fail native attribution. It counts and retries the failure
 and continues with the remaining paths. A normal deletion and re-addition is tested separately.
 
-The derived namespace charges logical bytes **before** compression. For live payloads,
+With `GIT_RS_CACHE_PERSISTENT=1`, completed results are retained across branch changes,
+including deletion of the file. Historical commits remain queryable. There is no
+automatic reachability-based deletion: a force push, epoch change or producer upgrade
+can leave unused results. Corruption invalidation, temporary workset expiry, build
+and reader leases and orphan cleanup still apply. A live manifest protects its
+children even after their temporary directory entries expire. See [retention](../OPERATIONS.md#persistent-history).
+
+The derived namespace counts logical bytes **before** compression. For live payloads,
 compare `sum(size)` with `sum(coalesce(stored_size,size))` in `git_rs_cache.payloads`,
 filtering on `namespace` and `state='live'`. Physical storage also includes SQL metadata,
 indexes and any replicas; expired or retired rows are not a list of warm responses.

@@ -207,7 +207,8 @@ The owner UUID is an identity, not an authentication credential.
 | `GIT_RS_CACHE_MAX_PAYLOAD_BYTES` | 8388608; logical and stored payloads are each bounded by this limit, hard maximum 8 MiB |
 | `GIT_RS_CACHE_MEMORY_BYTES` | 67108864; includes payload capacity and conservative transient reservations, not total process RSS |
 | `GIT_RS_CACHE_NAMESPACE_BYTES`, `GIT_RS_CACHE_NAMESPACE_ROWS` | 1073741824 / 10000 artifact rows; fail closed on quota exhaustion; one fixed maintenance-authority row is reserved separately |
-| `GIT_RS_CACHE_TTL_SECONDS` | 3600; range 1–86400 |
+| `GIT_RS_CACHE_TTL_SECONDS` | 3600; range 1–86400 (bounded mode) |
+| `GIT_RS_CACHE_PERSISTENT` | unset: bounded; `1`: [persistent history](#persistent-history) |
 | `GIT_RS_CACHE_LEASE_SECONDS`, `GIT_RS_CACHE_JOB_SECONDS` | 15 / 60; job hard lifetime at most 120 seconds |
 | `GIT_RS_CACHE_READ_SECONDS`, `GIT_RS_CACHE_GRACE_SECONDS` | 30 / 30; separate reader lifetime and retirement grace |
 | `GIT_RS_CACHE_BATCH_ROWS` | 64; maximum 100 per maintenance batch |
@@ -650,3 +651,22 @@ and its acknowledged standby can become unavailable while a stale standby remain
 installed operator's experimental `postgresql.synchronous.failoverQuorum` option and test partitions
 and promotion behavior. The chart does not claim that replica count or synchronous configuration
 constitutes an HA acceptance test.
+
+### Persistent history
+
+For durable derived history, set `GIT_RS_CACHE_PERSISTENT=1` on the migrator,
+bootstrap, readers and workers. Omit `GIT_RS_CACHE_NAMESPACE_BYTES`,
+`GIT_RS_CACHE_NAMESPACE_ROWS` and `GIT_RS_CACHE_TTL_SECONDS`. With existing
+writers quiesced, run `git-rs cache-migrate` as cache owner. This installs the
+additive layout-4 functions and converts only the specified owned namespace.
+`init-cache` alone cannot convert an existing bounded namespace. Existing live,
+unexpired results retain their identities. Expired and invalidated results are
+not revived. To return to bounded mode use a separate namespace and prefix.
+
+Completed immutable results and history blocks have infinite expiry. A removed
+file may still be read at a historical commit; deletion at a tip does not evict
+it. Invalidation still applies. Source authorization remains mandatory. Workset
+checkpoints and temporary chunk lookups retain finite expiry, as do job leases,
+pins and reader holds. A live manifest keeps its chunks readable. Namespace byte
+and row counters remain available with NULL maxima. Monitor actual storage and
+backups: no automatic pruning of results from obsolete epochs or producers occurs.

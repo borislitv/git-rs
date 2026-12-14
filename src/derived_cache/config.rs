@@ -9,6 +9,7 @@ pub struct CacheConfig {
     pub memory_bytes: usize,
     pub namespace_bytes: i64,
     pub namespace_rows: i32,
+    pub persistent: bool,
     pub connections: usize,
     pub ttl_seconds: i32,
     pub lease_seconds: i32,
@@ -51,6 +52,7 @@ impl CacheConfig {
             memory_bytes: 64 * 1024 * 1024,
             namespace_bytes: 1024 * 1024 * 1024,
             namespace_rows: 10000,
+            persistent: false,
             connections: 4,
             ttl_seconds: 3600,
             lease_seconds: 15,
@@ -87,6 +89,18 @@ impl CacheConfig {
         setting!(read_seconds, "READ_SECONDS");
         setting!(grace_seconds, "GRACE_SECONDS");
         setting!(batch_rows, "BATCH_ROWS");
+        if let Some(value) = std::env::var_os("GIT_RS_CACHE_PERSISTENT") {
+            if value != "1"
+                || ["NAMESPACE_BYTES", "NAMESPACE_ROWS", "TTL_SECONDS"]
+                    .iter()
+                    .any(|name| std::env::var_os(format!("GIT_RS_CACHE_{name}")).is_some())
+            {
+                return Err(invalid(
+                    "persistent cache conflicts with quota or TTL settings",
+                ));
+            }
+            config.persistent = true;
+        }
         config.validate()?;
         Ok(config)
     }

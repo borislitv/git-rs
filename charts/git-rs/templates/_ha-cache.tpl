@@ -15,9 +15,16 @@
 - {name: GIT_RS_CACHE_INLINE_BYTES, value: "8388608"}
 - {name: GIT_RS_CACHE_MAX_PAYLOAD_BYTES, value: "8388608"}
 - {name: GIT_RS_CACHE_MEMORY_BYTES, value: "402653184"}
+{{- if $c.persistent }}
+{{- if or (hasKey $c "namespaceBytes") (hasKey $c "namespaceRows") (hasKey $c "ttlSeconds") }}
+{{- fail "haCache.persistent conflicts with namespaceBytes, namespaceRows or ttlSeconds" }}
+{{- end }}
+- {name: GIT_RS_CACHE_PERSISTENT, value: "1"}
+{{- else }}
 - {name: GIT_RS_CACHE_TTL_SECONDS, value: {{ default 3600 $c.ttlSeconds | int64 | quote }}}
 - {name: GIT_RS_CACHE_NAMESPACE_BYTES, value: {{ default 1073741824 $c.namespaceBytes | int64 | quote }}}
 - {name: GIT_RS_CACHE_NAMESPACE_ROWS, value: {{ default 10000 $c.namespaceRows | int64 | quote }}}
+{{- end }}
 {{- end -}}
 
 {{- define "ha.cacheCA" -}}
