@@ -19,10 +19,7 @@ CODEC_SOURCE = f"git+{CODEC_REPO}?rev={CODEC_REV}#{CODEC_REV}"
 KUBERT_REPO = "https://github.com/borislitv/kubert"
 KUBERT_REV = "5ebc70e236e14852c82ace1dc772e3c48c1839f7"
 KUBERT_SOURCE = f"git+{KUBERT_REPO}?rev={KUBERT_REV}#{KUBERT_REV}"
-ZSTD_REPO = "https://github.com/borislitv/zstd-rs"
-ZSTD_REV = "a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
-ZSTD_SOURCE = f"git+{ZSTD_REPO}?rev={ZSTD_REV}#{ZSTD_REV}"
-ZSTD_PACKAGES = {"zstd": "0.14.3", "zstd-safe": "8.2.0", "zstd-sys": "2.1.2+zstd.1.5.7"}
+ZSTD = json.loads((ROOT / "docs/zstd-source.json").read_text())
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 GZIP_PACKAGES = {
     "flate2": ("1.1.10", "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"),
@@ -43,7 +40,7 @@ class SourcePolicyTests(unittest.TestCase):
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text(
             f'[dependencies]\ngix = {{ git = "{REPO}", rev = "{REV}" }}\n'
-            f'zstd = {{ git = "{ZSTD_REPO}", rev = "{ZSTD_REV}", default-features = false, features = ["experimental", "vendored"] }}\n'
+            'zstd-safe = { version = "=8.4.0", default-features = false, features = ["std", "vendored"] }\n'
             f'gix-packetline = {{ git = "{REPO}", rev = "{REV}", version = "=0.24.1", default-features = false, features = ["blocking-io"] }}\n'
             'flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }\n'
             'rustix = { version = "=1.1.6", default-features = false, features = ["std", "event", "fs", "net", "pipe"] }\n'
@@ -64,8 +61,8 @@ class SourcePolicyTests(unittest.TestCase):
                             + ('dependencies = ["bstr", "hashbrown 0.16.1"]\n'
                                if p["name"] == "gix-imara-diff" else "")
                             for p in self.gitoxide)
-        self.lock += "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{ZSTD_SOURCE}"\n'
-                             for name, version in ZSTD_PACKAGES.items())
+        self.lock += "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{ZSTD["checksums"][name]}"\n'
+                             for name, version in ZSTD["packages"].items())
         self.lock += "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{checksum}"\n'
                              for name, (version, checksum) in GZIP_PACKAGES.items())
         self.lock += f'[[package]]\nname = "rustix"\nversion = "1.1.6"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{RUSTIX_CHECKSUM}"\n'
@@ -142,32 +139,33 @@ class SourcePolicyTests(unittest.TestCase):
             manifest.write('\n[patch.crates-io]\niconv-native = { path = "vendor/iconv" }\n')
         self.assert_rejected("overrides")
 
-    def test_zstd_registry_mixed_missing_duplicate_and_wrong_version_are_rejected(self):
-        entry = f'[[package]]\nname = "zstd"\nversion = "0.14.3"\nsource = "{ZSTD_SOURCE}"\n'
+    def test_zstd_mixed_missing_duplicate_wrong_checksum_and_version_are_rejected(self):
+        checksum = ZSTD["checksums"]["zstd-safe"]
+        entry = f'[[package]]\nname = "zstd-safe"\nversion = "8.4.0"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{checksum}"\n'
         for lock in (
-            self.lock.replace(ZSTD_SOURCE, "registry+https://github.com/rust-lang/crates.io-index", 1),
-            self.lock.replace(ZSTD_SOURCE, ZSTD_SOURCE[:-40] + "b" * 40, 1),
+            self.lock.replace(REGISTRY_SOURCE, SOURCE, 1),
+            self.lock.replace(checksum, "b" * 64),
             self.lock.replace(entry, ""),
             self.lock + entry,
-            self.lock.replace('version = "0.14.3"', 'version = "0.14.2"'),
+            self.lock.replace('version = "8.4.0"', 'version = "8.2.0"'),
         ):
             with self.subTest(lock=lock):
                 (self.root / "Cargo.lock").write_text(lock)
-                self.assert_rejected("three unique same-revision")
+                self.assert_rejected("two unique checksummed")
 
     def test_zstd_manifest_profile_and_source_are_enforced(self):
         original = self.manifest.read_text()
         for manifest in (
             original.replace('default-features = false', 'default-features = true', 1),
-            original.replace('"experimental", "vendored"', '"vendored"'),
-            original.replace('"experimental", "vendored"', '"experimental", "vendored", "zstdmt"'),
-            original.replace(f'git = "{ZSTD_REPO}"', 'path = ".local/zstd-rs"'),
-            original.replace(ZSTD_REV, "b" * 40),
-            original + 'zstd-safe = "8.2.0"\n',
+            original.replace('"std", "vendored"', '"vendored"'),
+            original.replace('"std", "vendored"', '"experimental", "vendored", "zstdmt"'),
+            original.replace('version = "=8.4.0"', 'path = ".local/zstd-safe"'),
+            original.replace('=8.4.0', '8.4.0'),
+            original + 'zstd = "0.14.5"\n',
         ):
             with self.subTest(manifest=manifest):
                 self.manifest.write_text(manifest)
-                self.assert_rejected("one normal root Git dependency")
+                self.assert_rejected("one normal root registry dependency")
 
     def test_zstd_environment_override_is_rejected_even_zero_or_empty(self):
         for value in ("0", "", "1"):
@@ -178,20 +176,25 @@ class SourcePolicyTests(unittest.TestCase):
         path = self.root / "docs/zstd-source.json"
         original = path.read_text()
         for wrong in (original.replace('BSD-3-Clause AND BSD-2-Clause', 'BSD-3-Clause'),
-                      original.replace('f8745da6ff1ad1e7bab384bd1f9d742439278e99', 'b' * 40)):
+                      original.replace('"1.6.0"', '"1.5.7"')):
             with self.subTest(provenance=wrong):
                 path.write_text(wrong)
                 self.assert_rejected("provenance")
 
     def test_zstd_resolved_feature_unification_is_enforced(self):
         # An otherwise valid direct manifest must not hide transitive feature additions.
+        for name, notices in ZSTD["package_notices"].items():
+            for notice in notices:
+                path = self.root / name / notice
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
         graph = {
-            "packages": [{"id": name, "name": name, "version": version, "source": ZSTD_SOURCE}
-                         for name, version in ZSTD_PACKAGES.items()],
+            "packages": [{"id": name, "name": name, "version": version, "source": REGISTRY_SOURCE,
+                          "license": ZSTD["licenses"][name], "manifest_path": str(self.root / name / "Cargo.toml")}
+                         for name, version in ZSTD["packages"].items()],
             "resolve": {"nodes": [
-                {"id": "zstd", "features": ["experimental", "vendored"]},
-                {"id": "zstd-safe", "features": ["alloc", "experimental", "std", "vendored"]},
-                {"id": "zstd-sys", "features": ["experimental", "std", "vendored"]},
+                {"id": "zstd-safe", "features": ["alloc", "std", "vendored"]},
+                {"id": "zstd-sys", "features": ["std", "vendored"]},
             ]},
         }
         for package in self.gitoxide:
@@ -217,12 +220,16 @@ class SourcePolicyTests(unittest.TestCase):
         result = self.invoke("--cargo-metadata", str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("resolved zstd features verified", result.stdout)
-        for feature in ("default", "zstdmt", "bindgen", "pkg-config", "rust-backend"):
+        notice = self.root / "zstd-sys/zstd/LICENSE"
+        notice.unlink()
+        self.assert_rejected("zstd license notice missing", "--cargo-metadata", str(path))
+        notice.touch()
+        for feature in ("default", "experimental", "zstdmt", "bindgen", "pkg-config", "rust-backend"):
             with self.subTest(feature=feature):
-                graph["resolve"]["nodes"][2]["features"] = ["experimental", "std", "vendored", feature]
+                graph["resolve"]["nodes"][1]["features"] = ["std", "vendored", feature]
                 path.write_text(json.dumps(graph))
                 self.assert_rejected("resolved Cargo source/features", "--cargo-metadata", str(path))
-        graph["resolve"]["nodes"][2]["features"] = ["experimental", "std", "vendored"]
+        graph["resolve"]["nodes"][1]["features"] = ["std", "vendored"]
         gzip_node = next(n for n in graph["resolve"]["nodes"] if n["id"] == "flate2")
         for features in (["any_impl", "any_zlib", "zlib-rs", "rust_backend"],
                          ["any_impl", "any_zlib", "zlib-rs", "default"],

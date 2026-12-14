@@ -41,16 +41,15 @@ def exercise(f):
     f.cli("create", "team/blame-concurrency", "alice")
     source = f.base / "concurrency-source"
     f.git(f.base, "init", "--initial-branch=main", source)
-    for name in ("alpha", "beta", "gamma", "delta"):
+    names = ("alpha", "beta", "gamma", "delta")
+    for name in names:
         (source / name).write_text(name + "\n")
     f.git(source, "add", ".")
     f.git(source, "commit", "-m", "Synthetic independent annotations")
     _, publish = f.start("concurrency-publisher")
     f.git(source, "push", f"http://127.0.0.1:{publish}/team/blame-concurrency.git", "main")
     oid = f.git(source, "rev-parse", "HEAD").stdout.strip().decode()
-    expected = {name: f.git(source, "--literal-pathspecs", "blame", "--root", "--line-porcelain",
-                           "--no-textconv", "--no-progress", oid, "--", name).stdout
-                for name in ("alpha", "beta", "gamma", "delta")}
+    expected = {name: f.oracle(source, oid, name) for name in names}
     f.stop("concurrency-publisher")
     repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/blame-concurrency')"
     def leases():

@@ -1,32 +1,25 @@
 {
-  "source": {
-    "git": "https://github.com/borislitv/zstd-rs",
-    "rev": "a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
+  "source": "registry+https://github.com/rust-lang/crates.io-index",
+  "upstream": "https://github.com/gyscos/zstd-rs",
+  "packages": {"zstd-safe": "8.4.0", "zstd-sys": "2.2.0+zstd.1.6.0"},
+  "checksums": {
+    "zstd-safe": "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793",
+    "zstd-sys": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
   },
-  "upstream": {
-    "git": "https://github.com/gyscos/zstd-rs",
-    "rev": "fa82b4c286e9a95e6681e59df5d0892ed89e75b9"
+  "licenses": {"zstd-safe": "BSD-3-Clause", "zstd-sys": "BSD-3-Clause AND BSD-2-Clause"},
+  "package_notices": {
+    "zstd-safe": ["LICENSE"],
+    "zstd-sys": ["LICENSE", "LICENSE.BSD-2-Clause", "LICENSE.BSD-3-Clause", "zstd/LICENSE", "zstd/COPYING"]
   },
-  "packages": {"zstd": "0.14.3", "zstd-safe": "8.2.0", "zstd-sys": "2.1.2+zstd.1.5.7"},
-  "licenses": {"zstd": "BSD-3-Clause", "zstd-safe": "BSD-3-Clause", "zstd-sys": "BSD-3-Clause AND BSD-2-Clause"},
-  "notices_in_source": ["LICENSE", "zstd-safe/LICENSE", "zstd-safe/zstd-sys/LICENSE", "zstd-safe/zstd-sys/LICENSE.BSD-2-Clause", "zstd-safe/zstd-sys/LICENSE.BSD-3-Clause"],
   "native": {
     "git": "https://github.com/facebook/zstd",
-    "rev": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
-    "version": "1.5.7",
-    "path": "zstd-safe/zstd-sys/zstd",
+    "package": "zstd-sys",
+    "version": "1.6.0",
     "license": "BSD-3-Clause OR GPL-2.0-only",
-    "selected_license": "BSD-3-Clause",
-    "notices_in_source": ["LICENSE", "COPYING"]
+    "selected_license": "BSD-3-Clause"
   },
   "default_features": false,
-  "features": ["experimental", "vendored"],
-  "resolved_features": {
-    "zstd": ["experimental", "vendored"],
-    "zstd-safe": ["alloc", "experimental", "std", "vendored"],
-    "zstd-sys": ["experimental", "std", "vendored"]
-  },
-  "forbidden_environment": ["ZSTD_SYS_USE_PKG_CONFIG"],
-  "fork_provenance_in_source": "zstd-safe/FORK_PROVENANCE.md",
-  "owned_pull_request": "https://github.com/borislitv/zstd-rs/pull/1"
+  "features": ["std", "vendored"],
+  "resolved_features": {"zstd-safe": ["alloc", "std", "vendored"], "zstd-sys": ["std", "vendored"]},
+  "forbidden_environment": ["ZSTD_SYS_USE_PKG_CONFIG"]
 }

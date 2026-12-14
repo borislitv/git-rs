@@ -23,6 +23,8 @@ pub(crate) mod batch;
 mod completed;
 #[path = "blame_derive.rs"]
 mod derive;
+#[path = "history_index.rs"]
+pub(crate) mod history_index;
 #[path = "blame_jobs.rs"]
 mod jobs;
 #[path = "blame_lookup.rs"]

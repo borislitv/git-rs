@@ -16,7 +16,7 @@ use gix_object::{Header, Kind};
 
 struct Source {
     identity: SnapshotIdentity,
-    commits: BTreeMap<ObjectId, Vec<u8>>,
+    objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
     reads: Arc<AtomicUsize>,
 }
 
@@ -28,7 +28,10 @@ impl Source {
                 generation: b"one".to_vec(),
                 object_hash: gix_hash::Kind::Sha1,
             },
-            commits: BTreeMap::new(),
+            objects: BTreeMap::from([(
+                ObjectId::empty_tree(gix_hash::Kind::Sha1),
+                (Kind::Tree, vec![]),
+            )]),
             reads: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -41,7 +44,7 @@ impl Source {
         bytes.push_str(&format!("author A <a@example.invalid> {timestamp} +0000\ncommitter A <a@example.invalid> {timestamp} +0000\n\nsynthetic\n"));
         let id =
             gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Commit, bytes.as_bytes()).unwrap();
-        self.commits.insert(id, bytes.into_bytes());
+        self.objects.insert(id, (Kind::Commit, bytes.into_bytes()));
         id
     }
 
@@ -65,8 +68,8 @@ impl VerifiedObjectProvider for Source {
 
     fn header(&self, id: &oid, control: &Control) -> Result<Option<Header>> {
         control.check()?;
-        Ok(self.commits.get(id).map(|bytes| Header {
-            kind: Kind::Commit,
+        Ok(self.objects.get(id).map(|(kind, bytes)| Header {
+            kind: *kind,
             size: bytes.len() as u64,
         }))
     }
@@ -80,16 +83,13 @@ impl VerifiedObjectProvider for Source {
     ) -> Result<Option<Object>> {
         control.check()?;
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let Some(bytes) = self.commits.get(id) else {
+        let Some((kind, bytes)) = self.objects.get(id) else {
             return Ok(None);
         };
         let mut data = budget.buffer(bytes.len())?;
         data.resize(bytes.len(), 0)?;
         data.as_mut_slice().copy_from_slice(bytes);
-        Ok(Some(Object {
-            kind: Kind::Commit,
-            data,
-        }))
+        Ok(Some(Object { kind: *kind, data }))
     }
 }
 
@@ -121,6 +121,12 @@ fn history_reads_each_physical_commit_once_and_retains_only_completed_ids() -> R
         "a new invocation revalidates its complete physical inventory even for a prefix"
     );
     drop(prefix);
+    assert!(session.path_history(tip, 1, b"absent")?.is_empty());
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        8 + 4 + 1,
+        "four fresh commits but only one physical tree read, including for a miss"
+    );
     drop(session);
     assert!(
         budget.used() > 0,
@@ -143,6 +149,7 @@ fn short_history_still_rejects_a_missing_later_merge_parent_and_releases_scratch
         session.history(tip, 1).is_err(),
         "output truncation cannot hide an unverified parent"
     );
+    assert!(session.path_history(tip, 1, b"absent").is_err());
     drop(session);
     assert_eq!(budget.used(), 0);
 }

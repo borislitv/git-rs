@@ -317,6 +317,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -586,6 +595,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -802,8 +823,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-rblame"
+version = "0.1.0-rc.7"
+dependencies = [
+ "flate2",
+ "openssl",
+ "percent-encoding",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "git-rs"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -822,6 +854,7 @@ dependencies = [
  "native-tls",
  "openssl",
  "percent-encoding",
+ "postcard",
  "postgres-native-tls",
  "quick-xml",
  "rand",
@@ -831,7 +864,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing-appender",
- "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -2709,6 +2742,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
+
+[[package]]
 name = "postgres-native-tls"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4123,25 +4168,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "zstd"
-version = "0.14.3"
-source = "git+https://github.com/borislitv/zstd-rs?rev=a6adf4a49ab3b43e2b0279a4257f79dcc164478f#a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
 name = "zstd-safe"
-version = "8.2.0"
-source = "git+https://github.com/borislitv/zstd-rs?rev=a6adf4a49ab3b43e2b0279a4257f79dcc164478f#a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
-source = "git+https://github.com/borislitv/zstd-rs?rev=a6adf4a49ab3b43e2b0279a4257f79dcc164478f#a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

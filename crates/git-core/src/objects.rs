@@ -531,9 +531,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         Ok(())
     }
 
-    /// Resolve a byte path beneath a commit or physical tree. Symlinks are blobs,
-    /// never followed, and gitlinks are not repository-local trees or blobs.
-    pub fn lookup_blob(&self, start: &oid, path: &[u8]) -> Result<Option<(ObjectId, Object)>> {
+    pub(crate) fn validate_path(path: &[u8]) -> Result<()> {
         if path.is_empty()
             || path.contains(&0)
             || path
@@ -542,10 +540,17 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         {
             return Err(invalid("invalid repository-relative byte path"));
         }
+        Ok(())
+    }
+
+    /// Resolve a byte path beneath a commit or physical tree. Symlinks are blobs,
+    /// never followed, and gitlinks are not repository-local trees or blobs.
+    pub fn lookup_blob(&self, start: &oid, path: &[u8]) -> Result<Option<(ObjectId, Object)>> {
+        Self::validate_path(path)?;
         let initial = self
             .object(start)?
             .ok_or_else(|| invalid("missing lookup root"))?;
-        let mut tree_id = match initial.kind {
+        let tree_id = match initial.kind {
             Kind::Tree => start.to_owned(),
             Kind::Commit => {
                 gix_object::CommitRefIter::from_bytes(initial.data.as_slice(), start.kind())
@@ -554,6 +559,22 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             _ => return Err(invalid("lookup root must be a commit or tree")),
         };
         drop(initial);
+        let Some((id, mode)) = self.tree_entry(tree_id, path)? else {
+            return Ok(None);
+        };
+        if !mode.is_blob() && !mode.is_link() {
+            return Ok(None);
+        }
+        Ok(Some((id, self.required(&id, Kind::Blob)?)))
+    }
+
+    /// The caller validates the path once per query. Never follow a link or
+    /// request the leaf payload just to compare two versions of an entry.
+    pub(crate) fn tree_entry(
+        &self,
+        mut tree_id: ObjectId,
+        path: &[u8],
+    ) -> Result<Option<(ObjectId, gix_object::tree::EntryMode)>> {
         let mut components = path.split(|b| *b == b'/').peekable();
         while let Some(component) = components.next() {
             self.control.check()?;
@@ -564,6 +585,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 let entry = entry?;
                 let filename: &[u8] = entry.filename.as_ref();
                 if filename == component {
+                    if found.is_some() {
+                        return Err(invalid("ambiguous tree entry"));
+                    }
                     found = Some((entry.oid.to_owned(), entry.mode));
                 }
             }
@@ -572,10 +596,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             };
             drop(tree);
             if components.peek().is_none() {
-                if !mode.is_blob() && !mode.is_link() {
-                    return Ok(None);
-                }
-                return Ok(Some((id, self.required(&id, Kind::Blob)?)));
+                return Ok(Some((id, mode)));
             }
             if !mode.is_tree() {
                 return Ok(None);

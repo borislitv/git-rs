@@ -40,7 +40,7 @@ ROOT_RUNTIME = "runtime_support::owned_source_runtime_fences_ready_cache_http_re
 GENERAL_MAP = "completed_transport::signed_general_map_survives_native_fast_forwards_and_serving_restarts"
 COLD_SEGMENTS = "cold_large_v1_uses_segments_and_matches_native"
 HARNESS_FILES = ("tests/blame_gate.py", "tests/blame_artifacts.py", "tests/derived_cache.py",
-                  "tests/integration.py", "tests/blame_concurrency.py",
+                  "tests/integration.py", "tests/blame_concurrency.py", "tests/blame_oracle.py",
                   "tests/runtime_process.py", "tests/maintenance_fixture.py",
                    "tests/runtime_gate.py", "tests/runtime_exec.py", "tests/kubernetes.py",
                    "tests/istio.py", "tests/istio_artifacts.py",

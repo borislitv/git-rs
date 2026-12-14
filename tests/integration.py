@@ -27,6 +27,8 @@ import time
 import uuid
 from urllib.parse import quote_from_bytes
 
+from blame_oracle import native_blame
+
 ROOT = Path(__file__).resolve().parents[1]
 PG_IMAGE = "postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5"
 S3_IMAGE = "versity/versitygw@sha256:89cad13cc981986ee284cbafea4613f9533ce6fd5f37a2c96c4c4fb8adb3a316"
@@ -151,6 +153,7 @@ class Fixture:
         self.containers, self.processes, self.logs = [], [], []
         self.daemons, self.health_ports = {}, {}
         self.results = {}
+        self._oracles = {}
         self.blame_fixture_binary = None
         self.lease_fixture = None
         self.blame_core_resources = False
@@ -324,6 +327,9 @@ class Fixture:
 
     def git(self, path, *args, ok=True, env=None):
         return command(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-C", path, *args], env=env or self.env, ok=ok)
+
+    def oracle(self, source, tip, path):
+        return native_blame(self._oracles, source, lambda *args: self.git(source, *args).stdout, tip, path)
 
     def sql(self, query):
         return command(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1"], env=self.env, data=query.encode()).stdout.decode().strip()
@@ -877,15 +883,13 @@ def seed_transport_history(f):
     f.cli("create", "team/project", "alice")
     source = f.base / "upload-source"
     f.git(f.base, "init", "--initial-branch=main", source)
-    commits = []
     for ordinal in range(5):
         (source / "file.txt").write_text(f"synthetic content {ordinal}\n" + "retained line\n" * 256)
         f.git(source, "add", ".")
         clock = 1_600_000_100 - ordinal
         env = dict(f.env, GIT_AUTHOR_DATE=f"@{clock} +0000", GIT_COMMITTER_DATE=f"@{clock} +0000")
         f.git(source, "commit", "-qm", f"Synthetic transport {ordinal}", env=env)
-        commits.append(f.git(source, "rev-parse", "HEAD").stdout.strip().decode())
-    f.git(source, "checkout", "-qb", "side", commits[1])
+    f.git(source, "checkout", "-qb", "side", "main~3")
     (source / "side.txt").write_bytes(b"merge payload\n")
     f.git(source, "add", ".")
     f.git(source, "commit", "-qm", "Synthetic side", env=env)
@@ -941,6 +945,14 @@ def history_core_test(f):
     assert f.cli("history", slug, "alice", "--ref", "refs/heads/main", "--max-commits", "2").stdout == f.git(
         source, "rev-list", "--topo-order", "-n", "2", "main").stdout
     assert f.cli("history", slug, "alice", "--max-commits", "0", ok=False).returncode
+    # One shared merge fixture: side.txt is introduced on side, and again
+    # relative to main's first parent when the merge brings it to main.
+    assert f.cli("history", slug, "alice", "--path", "side.txt").stdout == f.git(
+        source, "rev-parse", "main", "side").stdout
+    assert f.cli("history", slug, "alice", "--max-commits", "1", "--path", "file.txt").stdout == f.git(
+        source, "rev-parse", "main^1").stdout
+    assert f.cli("history", slug, "alice", "--path", "--ref").stdout == b""
+    assert f.cli("history", slug, "unregistered", "--path", "side.txt", ok=False).returncode
     backup = f.server / "all-refs.bundle"
     assert f.cli("backup", slug, "unregistered", "--output", backup, ok=False).returncode
     assert not backup.exists()
@@ -1168,8 +1180,7 @@ def complete_blame_test(f, source, port, actors):
 
     annotation_calls = []
     for filename in [path, raw_path]:
-        expected = f.git(source, "--literal-pathspecs", "blame", "--root", "--line-porcelain",
-                         "--no-textconv", "--no-progress", oid.decode(), "--", os.fsdecode(filename)).stdout
+        expected = f.oracle(source, oid, filename)
         before_calls = native_calls()
         status, payload, cache_control = request(oid, filename)
         assert status == 200 and payload == expected, (status, payload, expected)
@@ -1453,8 +1464,7 @@ def blame_core_test(f):
     count = 0
     for label, oid, paths in [*cases, ("tag-only-reachable", tagged, [b"story.txt"])]:
         for path in paths:
-            oracle = f.git(source, "--literal-pathspecs", "blame", "--root", "--line-porcelain",
-                           "--no-textconv", "--no-progress", oid.decode(), "--", os.fsdecode(path)).stdout
+            oracle = f.oracle(source, oid, path)
             actual = request(oid, path)
             assert actual == (200, oracle), (label, path, actual, oracle)
             count += 1
@@ -1502,8 +1512,7 @@ def blame_shared_cache_test(f, source, oid, path, slug):
     repo = f"(SELECT id FROM git_rs.repositories WHERE slug='{slug}')"
     source_before = f.sql(f"SELECT generation,storage_epoch,(SELECT count(*) FROM git_rs.packs WHERE repo_id={repo}),"
                           f"(SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}) FROM git_rs.repositories WHERE id={repo}")
-    expected = f.git(source, "--literal-pathspecs", "blame", "--root", "--line-porcelain",
-                     "--no-textconv", "--no-progress", oid.decode(), "--", os.fsdecode(path)).stdout
+    expected = f.oracle(source, oid, path)
     gates = Gates(f.server / "cache-blame.sock")
     def fetch(port):
         peer = http.client.HTTPConnection("127.0.0.1", port, timeout=20)

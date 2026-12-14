@@ -1,6 +1,7 @@
 //! Continuous branch-head reconciliation. Counts select work, never authorize
 //! a cache read or publication. Every file reacquires its live SQL scope.
 use super::{derive::Environment, initial, setting};
+use crate::blame::history_index::{Block, ROWS, Row, Store};
 use crate::{
     Result,
     derived_cache::CacheMaintenance,
@@ -13,7 +14,8 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, Control, SnapshotSession};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     thread,
     time::{Duration, Instant},
 };
@@ -21,9 +23,9 @@ use std::{
 #[path = "blame_path_census.rs"]
 mod census;
 
-const COMMITS_PER_HOLD: usize = 256;
 const MAX_COMMITS: usize = 2_000_000;
 const MAX_EDGES: usize = 8_000_000;
+const SELECTION_BYTES: usize = 8 << 20;
 type Id = gix::ObjectId;
 
 #[derive(Default)]
@@ -52,13 +54,47 @@ struct Index {
     heads: Vec<Head>,
     seen: BTreeSet<Id>,
     counts: Counts,
+    selection: Selection,
+    reused: usize,
+    edges: usize,
+}
+
+// Counts are global across branches. Even an unchanged tip can gain a hot path
+// when another branch moves. The threshold is fixed for the worker lifetime.
+#[derive(Default)]
+struct Selection {
+    tips: BTreeMap<Oid, BTreeSet<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl Selection {
+    fn paths(
+        &mut self,
+        tip: Oid,
+        scan: impl FnOnce() -> Result<BTreeSet<Vec<u8>>>,
+    ) -> Result<Cow<'_, BTreeSet<Vec<u8>>>> {
+        use std::collections::btree_map::Entry;
+        match self.tips.entry(tip) {
+            Entry::Occupied(entry) => Ok(Cow::Borrowed(entry.into_mut())),
+            Entry::Vacant(entry) => {
+                let paths = scan()?;
+                let bytes = 192 + paths.iter().map(|p| p.len() + 96).sum::<usize>();
+                if self.bytes + bytes > SELECTION_BYTES {
+                    // This is an optimization, never a limit on eligible work.
+                    return Ok(Cow::Owned(paths));
+                }
+                self.bytes += bytes;
+                Ok(Cow::Borrowed(entry.insert(paths)))
+            }
+        }
+    }
 }
 
 fn with_snapshot<T>(
     env: &Environment,
     head: &Head,
     seconds: u64,
-    f: impl FnOnce(&SnapshotSession<LazySnapshot>, &Control) -> Result<T>,
+    f: impl FnOnce(&SnapshotSession<LazySnapshot>, &Control, &std::sync::Arc<Source>) -> Result<T>,
 ) -> Result<T> {
     let operation = Operation::new(seconds);
     let control = Control::new(operation.deadline());
@@ -83,10 +119,48 @@ fn with_snapshot<T>(
             budget,
             limits,
         )?;
-        let result = f(&s, &control)?;
+        let result = f(&s, &control, &held.source)?;
         held.source.check()?;
         Ok(result)
     })
+}
+
+struct Commit {
+    tree: Id,
+    parents: Vec<Id>,
+}
+
+// Fetch commit metadata ahead of the more expensive tree comparisons. The
+// directory is only a split hint. Every restored row still requires a MAC.
+fn window(
+    s: &SnapshotSession<LazySnapshot>,
+    start: Id,
+    store: Option<&Store<'_>>,
+    seen: impl Fn(&Id) -> bool,
+    control: &Control,
+) -> Result<(VecDeque<Commit>, bool)> {
+    let mut commits = VecDeque::new();
+    let mut ids = Vec::new();
+    let mut current = start;
+    for _ in 0..64 {
+        control.check()?;
+        let (tree, parents) = census::commit(s, current)?;
+        let next = parents.first().copied();
+        commits.push_back(Commit { tree, parents });
+        let Some(parent) = next.filter(|id| !seen(id)) else {
+            break;
+        };
+        ids.push(parent);
+        current = parent;
+    }
+    if let Some(store) = store
+        && !ids.is_empty()
+        && let Some(index) = store.boundary(&ids, control)?
+    {
+        commits.truncate(index + 1);
+        return Ok((commits, true));
+    }
+    Ok((commits, false))
 }
 
 // Stop at already-counted commits. Retaining old counts is sound only when
@@ -94,38 +168,116 @@ fn with_snapshot<T>(
 fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Result<Option<Index>> {
     let mut need: BTreeSet<Id> = base.heads.iter().map(|h| Id::from(h.tip.0)).collect();
     let mut delta = Index::default();
-    let mut edges = 0;
-    let mut diff = census::state();
+    let mut diff = None;
     for head in heads {
         let mut pending = vec![Id::from(head.tip.0)];
-        while !pending.is_empty() {
-            with_snapshot(env, head, seconds, |s, control| {
-                for _ in 0..COMMITS_PER_HOLD {
+        while let Some(&start) = pending.last() {
+            if base.seen.contains(&start) || delta.seen.contains(&start) {
+                pending.pop();
+                need.remove(&start);
+                continue;
+            }
+            with_snapshot(env, head, seconds, |s, control, source| {
+                let store = env
+                    .derived
+                    .as_ref()
+                    .zip(env.writer.as_ref())
+                    .map(|(cache, proof)| Store::new(cache, proof, source, &head.principal));
+                let cached = match &store {
+                    Some(store) => store.load(&start.as_slice().try_into()?, control)?,
+                    None => None,
+                };
+                let mut fresh = Block::default();
+                let mut ahead = VecDeque::new();
+                let mut boundary = false;
+                let limit = cached.as_ref().map_or(ROWS, Vec::len);
+                let mut rows = cached.into_iter().flatten();
+                for _ in 0..limit {
                     let Some(id) = pending.pop() else { break };
                     control.check()?;
                     if base.seen.contains(&id) {
                         need.remove(&id);
-                        continue;
+                        break;
                     }
                     if !delta.seen.insert(id) {
-                        continue;
+                        break;
                     }
                     if delta.seen.len() + base.seen.len() > MAX_COMMITS {
                         return Err(invalid("warm census commit capacity exceeded"));
                     }
-                    let (tree, parents) = census::commit(s, id)?;
-                    edges += parents.len();
-                    if edges > MAX_EDGES {
+                    let (row, local) = if let Some(row) = rows.next() {
+                        if id.as_slice() != row.id {
+                            return Err(invalid("history index cursor mismatch"));
+                        }
+                        delta.reused += 1;
+                        (row, false)
+                    } else {
+                        if ahead.is_empty() {
+                            (ahead, boundary) = window(
+                                s,
+                                id,
+                                store.as_ref(),
+                                |p| base.seen.contains(p) || delta.seen.contains(p),
+                                control,
+                            )?;
+                        }
+                        let Commit { tree, parents } =
+                            ahead.pop_front().expect("window includes start");
+                        let old_tree = match ahead.front() {
+                            Some(parent) => Some(parent.tree),
+                            None => parents
+                                .first()
+                                .map(|p| census::commit(s, *p).map(|(t, _)| t))
+                                .transpose()?,
+                        };
+                        let changes = census::changed(
+                            s,
+                            old_tree,
+                            tree,
+                            diff.get_or_insert_with(census::state),
+                            control,
+                        )?;
+                        (
+                            Row {
+                                id: id.as_slice().try_into()?,
+                                parents: parents
+                                    .iter()
+                                    .map(|p| p.as_slice().try_into())
+                                    .collect::<std::result::Result<_, _>>()?,
+                                files: changes.files,
+                                other: changes.other,
+                            },
+                            true,
+                        )
+                    };
+                    delta.edges += row.parents.len();
+                    if base.edges + delta.edges > MAX_EDGES {
                         return Err(invalid("warm census graph edge capacity exceeded"));
                     }
-                    let old_tree = parents
-                        .first()
-                        .map(|p| census::commit(s, *p).map(|(t, _)| t))
-                        .transpose()?;
-                    for path in census::changed(s, old_tree, tree, &mut diff, control)? {
-                        delta.counts.add(path, 1)?;
+                    // Visit first parents contiguously; never put two unrelated
+                    // sides of a merge in the same authenticated chain.
+                    pending.extend(row.parents.iter().rev().copied().map(Id::from));
+                    let end = row.parents.is_empty() || (boundary && ahead.is_empty());
+                    if local && let Some(store) = &store {
+                        for path in &row.files {
+                            control.check()?;
+                            delta.counts.add(path.clone(), 1)?;
+                        }
+                        if let Some(full) = fresh.push(row) {
+                            store.save(full, control)?;
+                        }
+                    } else {
+                        for path in row.files {
+                            control.check()?;
+                            delta.counts.add(path, 1)?;
+                        }
                     }
-                    pending.extend(parents);
+                    if end {
+                        break;
+                    }
+                }
+                if let Some(store) = store {
+                    store.save(fresh, control)?;
                 }
                 Ok(())
             })?;
@@ -144,7 +296,9 @@ fn pass(
     let list = || Operation::new(5).enter(warm::heads);
     let heads = list()?;
     let mut scanned = 0;
+    let mut restored = 0;
     if heads != index.heads {
+        index.selection = Selection::default();
         if !heads
             .first()
             .zip(index.heads.first())
@@ -180,28 +334,36 @@ fn pass(
             index.counts.add(path, n)?;
         }
         scanned = delta.seen.len();
+        restored = delta.reused;
+        index.edges += delta.edges;
         index.seen.append(&mut delta.seen);
-        index.heads = heads.clone();
+        index.heads = heads;
     }
     let mut attempted = 0usize;
     let mut failures = 0usize;
     let mut tips = BTreeSet::<Oid>::new();
-    let mut diff = census::state();
-    for head in &heads {
+    let mut diff = None;
+    let mut tip_scans = 0;
+    for head in &index.heads {
         if !tips.insert(head.tip) {
             continue;
         }
-        let selected = with_snapshot(env, head, seconds, |s, control| {
-            let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
-            let mut paths = census::changed(s, None, tree, &mut diff, control)?;
-            paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
-            Ok(paths)
+        let selected = index.selection.paths(head.tip, || {
+            tip_scans += 1;
+            let state = diff.get_or_insert_with(census::state);
+            with_snapshot(env, head, seconds, |s, control, _| {
+                let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
+                let mut paths = census::changed(s, None, tree, state, control)?.files;
+                paths.retain(|p| index.counts.changed.get(p).is_some_and(|n| *n > threshold));
+                Ok(paths)
+            })
         })?;
-        for path in selected {
+        // A selection is not evidence that a body is ready or still authorized.
+        for path in selected.iter() {
             attempted += 1;
             if initial::run(
                 env,
-                Target::Head(head, &path),
+                Target::Head(head, path),
                 limits,
                 Instant::now() + limits.total,
             )
@@ -212,9 +374,9 @@ fn pass(
         }
     }
     eprintln!(
-        "repository_warm commits={} heads={} selected={} failures={} census_new={scanned}",
+        "repository_warm index_hits={restored} tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned}",
         index.seen.len(),
-        heads.len(),
+        index.heads.len(),
         attempted,
         failures
     );
@@ -256,5 +418,37 @@ pub(super) fn run(
             eprintln!("repository warm pass incomplete: {error}");
         }
         thread::sleep(Duration::from_secs(interval));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_reuses_complete_scans_only_and_never_truncates() -> Result<()> {
+        let tip = Oid([1; 20]);
+        let mut selection = Selection::default();
+        let paths = BTreeSet::from([b"hot".to_vec(), b"nested/\xff".to_vec()]);
+        assert!(
+            selection
+                .paths(tip, || Err(invalid("interrupted")))
+                .is_err()
+        );
+        assert_eq!(*selection.paths(tip, || Ok(paths.clone()))?, paths);
+        let rescan = || panic!("stable tip rescanned");
+        assert_eq!(*selection.paths(tip, rescan)?, paths);
+        let other = Oid([2; 20]);
+        assert!(selection.paths(other, || Ok(BTreeSet::new()))?.is_empty());
+        assert!(selection.paths(other, rescan)?.is_empty());
+        let mut full = Selection {
+            bytes: SELECTION_BYTES,
+            ..Selection::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(*full.paths(tip, || Ok(paths.clone()))?, paths);
+        }
+        assert!(full.tips.is_empty());
+        Ok(())
     }
 }

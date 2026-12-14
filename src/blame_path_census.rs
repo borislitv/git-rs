@@ -52,10 +52,27 @@ pub(super) fn commit<P: VerifiedObjectProvider>(
     Ok((root, parents))
 }
 
+pub(super) struct Changes {
+    pub files: BTreeSet<Vec<u8>>,
+    // Gitoxide visits changed directories (including empty ones) and gitlinks
+    // too. They are relevant for history, but not eligible for file warming.
+    pub other: Option<BTreeSet<Vec<u8>>>,
+}
+
+impl Default for Changes {
+    fn default() -> Self {
+        Self {
+            files: BTreeSet::new(),
+            other: Some(BTreeSet::new()),
+        }
+    }
+}
+
 struct Paths<'a> {
     tracker: tree::Recorder,
-    paths: BTreeSet<Vec<u8>>,
+    changes: Changes,
     bytes: usize,
+    other_bytes: usize,
     control: &'a Control,
 }
 
@@ -100,7 +117,16 @@ impl tree::Visit for Paths<'_> {
             if self.bytes > DIFF_BYTES || self.control.check().is_err() {
                 return std::ops::ControlFlow::Break(());
             }
-            self.paths.insert(path.to_vec());
+            self.changes.files.insert(path.to_vec());
+        } else if let Some(other) = &mut self.changes.other {
+            let path: &[u8] = self.tracker.path().as_ref();
+            self.other_bytes += path.len() + 96;
+            if self.other_bytes > 256 << 10 || path.len() > 4096 {
+                // Incomplete structural information cannot give negative hints.
+                self.changes.other = None;
+            } else {
+                other.insert(path.to_vec());
+            }
         }
         std::ops::ControlFlow::Continue(())
     }
@@ -112,16 +138,17 @@ pub(super) fn changed<P: VerifiedObjectProvider>(
     after: ObjectId,
     state: &mut tree::State,
     control: &Control,
-) -> Result<BTreeSet<Vec<u8>>> {
+) -> Result<Changes> {
     if before == Some(after) {
-        return Ok(BTreeSet::new());
+        return Ok(Changes::default());
     }
     let before = before.map(|id| object(s, &id, Kind::Tree)).transpose()?;
     let after = object(s, &after, Kind::Tree)?;
     let mut visit = Paths {
         tracker: tree::Recorder::default(),
-        paths: BTreeSet::new(),
+        changes: Changes::default(),
         bytes: 0,
+        other_bytes: 0,
         control,
     };
     gix::diff::tree(
@@ -135,5 +162,5 @@ pub(super) fn changed<P: VerifiedObjectProvider>(
         &mut visit,
     )?;
     control.check()?;
-    Ok(visit.paths)
+    Ok(visit.changes)
 }

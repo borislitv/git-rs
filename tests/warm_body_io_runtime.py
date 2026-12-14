@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 """Owned large-v1 body I/O regression with a delayed, real VersityGW exchange."""
-import argparse
 from contextlib import contextmanager
-import os
-from pathlib import Path
 import select
-import signal
 import socket
 import socketserver
 import sys
@@ -13,7 +9,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from warm_reconcile_runtime import Fixture, eventually, http, require, stop
+from warm_reconcile_runtime import Fixture, eventually, fixture_parser, http, require
 
 
 @contextmanager
@@ -85,12 +81,8 @@ class LargeBody(Fixture):
         settings = dict(GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_CACHE_MEMORY_BYTES=str(384 << 20))
         self.warmer.update(settings)
         self.foreground.update(settings)
-        self.grant("alice", "reader")
-        self.checkout.mkdir()
-        self.native("init", "--quiet", "--initial-branch=main")
-        args = [self.cli, "serve", "--socket", self.directory / "receive.sock", "--health", "127.0.0.1:0",
-                "--dev-http", "127.0.0.1:0", "--dev-principal", "writer"]
-        with self.service("push", args, self.writer) as (health, listener):
+        self.prepare_client()
+        with self.service("push", self.receive_args(), self.writer) as (health, listener):
             eventually(lambda: http(health, "/readyz")[0] == 200, "receive metadata not ready")
             # 20 MiB + porcelain metadata; one commit, no imported evidence.
             lines = (b"x" * 4095 + b"\n") * 5120
@@ -109,14 +101,7 @@ class LargeBody(Fixture):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("config", "workdir", "git", "binary", "observer"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--owned-loopback", required=True, choices=["synthetic-only"])
-    args = parser.parse_args()
-    os.umask(0o077)
-    signal.signal(signal.SIGTERM, stop)
-    LargeBody(args).exercise()
+    LargeBody(fixture_parser(__doc__).parse_args()).exercise()
     print("large signed-body loopback contract passed: delayed staging, renewal and exact hit")
 
 

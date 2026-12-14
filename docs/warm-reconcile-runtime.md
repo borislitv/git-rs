@@ -237,13 +237,50 @@ distinct branch tip where it still exists. There is no configured path list or t
 can extend its RAM census by just the new commits when it proves all previous tips are still
 reachable. It recounts after restart, authority/epoch change or an unproven continuation.
 Exceeding a census bound fails the sweep instead of silently selecting a subset. In the log,
-`commits` is the index size, `census_new` the number merged into it this sweep, `selected` the
-number of (tip,path) attempts. File failures are counted and retried on a later sweep.
+`commits` is the index size, `census_new` the number merged into it this sweep (including
+`index_hits` restored from signed blocks), `selected` the
+number of (tip,path) attempts and `tip_scans` the number of tip trees enumerated to select
+them. File failures are counted and retried on a later sweep.
+
+The worker retains complete per-tip selections in RAM (8 MiB accounting limit, including
+empty selections). A wider selection is processed in full and rescanned next time. Any
+change in the visible branches, tips, repository, principal or storage epoch invalidates
+**all** selections: another branch can push a file over the threshold on an unchanged tip.
+Even when `tip_scans=0`, each target goes through fresh source acquisition and the normal
+signed-body readiness check. Selection reuse cannot hide expiration or a failed build.
+
+### Signed history blocks
+
+`warm-repository` saves completed first-parent runs in the independent derived
+cache. Each `history-index-v1` block contains up to 256 commits (1 MiB accounting
+limit), all parent IDs, and exact changed byte paths. Changes to trees and gitlinks
+are tracked separately from file counts. If that optional set is too large, all
+path queries for the row fall back to physical comparisons. A commit too wide for
+a block still counts in full; readers may have to walk it again.
+
+After restart, the worker starts from newly authorized branch heads. It counts each
+reachable commit once, following side parents separately. On a miss it checks up to
+64 first-parent IDs at a time for an older block boundary before diffing. Directory
+hits only suggest where to split. Each block needs a live source hold, normal cache
+integrity checks and a separate MAC over the namespace, writer, repository, principal,
+epoch, exact starting SHA-1, format, policy, producer and contents. Ref generation
+still fences live access but is absent from immutable keys. Only fresh physical
+comparisons are signed. Missing, expired or invalid blocks are recomputed; a failed
+authentication invalidates only the matching payload. Keep the signing key consistent
+on readers and writers. The worker checks the head set again before merging counts.
+
+`census_new - index_hits` measures commits processed physically for the census, not
+object reads or blame work. A stable in-memory sweep reports zero for both. The
+server index is never sent as a client commit-graph.
+
+### Attribution and runtime checks
 
 A signed exact body, or a signed body from a physically proven unchanged immediate parent, is
 already usable. Otherwise the worker computes a local result under fresh source holds and
 publishes the body and, when available, an attribution map. A foreground GET after a push can
-use a prior map and compute only the changed suffix; it never re-signs imported attribution.
+use a prior map and compute only the changed suffix. A composed response neither re-signs
+imported attribution nor claims the body key needed by the local worker. If the candidate
+is rejected, a completely local result may still claim that key before publication.
 Producing a new signed base on a **changed** file may therefore still traverse its history.
 The census and the durable attribution map are different things. Expired artifacts are misses;
 the all-PG worker runs a bounded, leased cache reclamation batch each sweep. Keep namespace
@@ -256,6 +293,9 @@ server and set `cache_pg_port` in the JSON (defaults to `pg_port`). Only the sou
 the read-only worker login. Cache S3 is unused. This contract prepares independent Git answers
 before the push, suspends the worker, reads the new SHA, its repeat and the old SHA to EOF,
 then resumes the same worker and verifies its incremental census and newly signed base.
+Fresh workers verify replay, a merge after a push and recovery from a corrupted block
+with repaired plain digests. A separate native clone checks local changed-path filters,
+fetch, log and blame, comparing with Git run with the commit-graph disabled.
 Instead of the slot harness run:
 
 ```sh

@@ -13,6 +13,9 @@ on:
       verified_images:
         description: Archive containing the exact image that passed release smoke
         value: ${{ jobs.release-smoke.outputs.artifact_id }}
+      verified_client:
+        description: Exact extension archive tested against the release image
+        value: ${{ jobs.release-smoke.outputs.client_id }}
 
 permissions:
   contents: read
@@ -35,12 +38,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
-      - name: Smart HTTP authentication and S3 endpoint/TLS tests
+      - name: Smart HTTP, S3 endpoint/TLS, history and warm selection tests
+        env:
+          # No incremental state survives this runner. Keep debug assertions enabled.
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-          cargo test --locked --test http_auth
-          cargo test --locked --lib blob::tests
+          cargo test --locked --test http_auth --test history_core
+          cargo test --locked --lib -- blob::tests blame::reconcile::repository blame::history_index derived_cache::codec::tests http::groups
       - name: Prepare chart validation dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/python"
@@ -197,15 +204,46 @@ jobs:
           path: |
             .local/blame-images/images.tar
             .local/blame-images/manifest.json
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      client_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.99.1
+      - name: Build and verify the external Git command
+        run: |
+          cargo test --locked --release -p git-rblame
+          cargo build --locked --release -p git-rblame
+          python3 -B tests/rblame.py target/release/git-rblame
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$(target/release/git-rblame --version)" = "git-rblame $version"
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/metadata.json"
+          python3 tools/dependency-notices.py --metadata "$RUNNER_TEMP/metadata.json" --output target/release/dependencies
+          tar czf "git-rblame-$version-linux-amd64.tar.gz" -C target/release git-rblame dependencies
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: archive
+        if: inputs.release
+        with:
+          name: git-rblame-linux-amd64
+          path: git-rblame-*-linux-amd64.tar.gz
+          if-no-files-found: error
   release-smoke:
     if: inputs.release
-    needs: blame-images
+    needs: [blame-images, client]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       artifact_id: ${{ steps.smoke.outputs.artifact_id }}
+      client_id: ${{ steps.smoke.outputs.client_id }}
     env:
       SMOKE_ARTIFACT_ID: ${{ needs.blame-images.outputs.artifact_id }}
+      CLIENT_ARTIFACT_ID: ${{ needs.client.outputs.client_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,6 +255,11 @@ jobs:
           artifact-ids: ${{ env.SMOKE_ARTIFACT_ID }}
           merge-multiple: true
           path: .local/release-images
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ env.CLIENT_ARTIFACT_ID }}
+          merge-multiple: true
+          path: .local/client
       - name: Verify the image handoff
         run: |
           python3 -B tests/blame_images.py load --directory .local/release-images \
@@ -224,9 +267,11 @@ jobs:
       - name: Synthetic bootstrap, root push/clone and warmer on the release image
         id: smoke
         run: |
-          python3 -B tests/release_smoke.py --image "$GIT_RS_TEST_RUNTIME_IMAGE" \
+          tar xzf ".local/client/git-rblame-${GITHUB_REF_NAME#v}-linux-amd64.tar.gz" -C .local/client git-rblame
+          PATH="$PWD/.local/client:$PATH" python3 -B tests/release_smoke.py --image "$GIT_RS_TEST_RUNTIME_IMAGE" \
             --commit "$GITHUB_SHA" --pull-fixtures
           printf 'artifact_id=%s\n' "$SMOKE_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+          printf 'client_id=%s\n' "$CLIENT_ARTIFACT_ID" >> "$GITHUB_OUTPUT"
   blame:
     if: github.event_name == 'workflow_dispatch'
     needs: blame-images
@@ -389,14 +434,6 @@ jobs:
           ref: f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f
           path: .local/iconv-native
           persist-credentials: false
-      - name: Check out the pinned owned zstd source and native gitlink
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: borislitv/zstd-rs
-          ref: a6adf4a49ab3b43e2b0279a4257f79dcc164478f
-          path: .local/zstd-rs
-          submodules: recursive
-          persist-credentials: false
       - name: Check out the pinned owned named-Lease implementation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -417,11 +454,8 @@ jobs:
         run: |
           test "${ZSTD_SYS_USE_PKG_CONFIG+x}" != x
           cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/zstd-app-metadata.json"
-          python3 -B tools/check-core-source.py --zstd-root .local/zstd-rs --cargo-metadata "$RUNNER_TEMP/zstd-app-metadata.json"
-          cargo test --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --test streaming_admission -- --test-threads=1
-          cargo test --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --doc
-          cargo clippy --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --all-targets -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path .local/zstd-rs/zstd-safe/Cargo.toml --no-default-features --features std,experimental,vendored --no-deps
+          python3 -B tools/check-core-source.py --cargo-metadata "$RUNNER_TEMP/zstd-app-metadata.json"
+          cargo test --locked --lib derived_cache::codec::tests -- --test-threads=1
   verify:
     if: github.event_name == 'workflow_dispatch'
     needs: preflight

@@ -69,6 +69,7 @@ COPY benches ./benches
 COPY tests/support ./tests/support
 COPY tests/receive_fixture.rs tests/blame_reuse.rs ./tests/
 COPY crates/git-core ./crates/git-core
+COPY crates/git-rblame ./crates/git-rblame
 COPY docs/*-source.json ./docs/
 COPY tools/check-core-source.py tools/dependency-notices.py ./tools/
 RUN python3 tools/check-core-source.py \
@@ -77,6 +78,7 @@ RUN python3 tools/check-core-source.py \
 FROM build-inputs AS build
 RUN cargo build --release --offline --locked \
     && cargo metadata --format-version 1 --offline --locked > /tmp/cargo-metadata.json \
+    && python3 tools/check-core-source.py --cargo-metadata /tmp/cargo-metadata.json \
     && python3 tools/dependency-notices.py --metadata /tmp/cargo-metadata.json --output /build/release-notices \
     && rm /tmp/cargo-metadata.json
 

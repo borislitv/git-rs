@@ -42,17 +42,14 @@ CODEC_REV = "f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f"
 KUBERT_REPOSITORY = "https://github.com/borislitv/kubert"
 KUBERT_REV = "5ebc70e236e14852c82ace1dc772e3c48c1839f7"
 KUBERT_FEATURES = ["lease", "openssl-tls"]
-ZSTD_REPOSITORY = "https://github.com/borislitv/zstd-rs"
-ZSTD_REV = "a6adf4a49ab3b43e2b0279a4257f79dcc164478f"
-ZSTD_NATIVE_REV = "f8745da6ff1ad1e7bab384bd1f9d742439278e99"
-ZSTD_PACKAGES = {"zstd": "0.14.3", "zstd-safe": "8.2.0", "zstd-sys": "2.1.2+zstd.1.5.7"}
-ZSTD_LICENSES = {"zstd": "BSD-3-Clause", "zstd-safe": "BSD-3-Clause",
+ZSTD_PACKAGES = {"zstd-safe": "8.4.0", "zstd-sys": "2.2.0+zstd.1.6.0"}
+ZSTD_CHECKSUMS = {"zstd-safe": "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793",
+                  "zstd-sys": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"}
+ZSTD_LICENSES = {"zstd-safe": "BSD-3-Clause",
                  "zstd-sys": "BSD-3-Clause AND BSD-2-Clause"}
-ZSTD_FEATURES = {"zstd": ["experimental", "vendored"],
-                 "zstd-safe": ["alloc", "experimental", "std", "vendored"],
-                 "zstd-sys": ["experimental", "std", "vendored"]}
-ZSTD_NOTICES = ["LICENSE", "zstd-safe/LICENSE", "zstd-safe/zstd-sys/LICENSE",
-                "zstd-safe/zstd-sys/LICENSE.BSD-2-Clause", "zstd-safe/zstd-sys/LICENSE.BSD-3-Clause"]
+ZSTD_FEATURES = {"zstd-safe": ["alloc", "std", "vendored"], "zstd-sys": ["std", "vendored"]}
+ZSTD_NOTICES = {"zstd-safe": ["LICENSE"], "zstd-sys": ["LICENSE", "LICENSE.BSD-2-Clause",
+                "LICENSE.BSD-3-Clause", "zstd/LICENSE", "zstd/COPYING"]}
 RECEIVE_DEPENDENCIES = {
     "gix-config": {"version": "=0.62.1"},
     "gix-pack": {"version": "=0.77.0", "features": ["generate", "streaming-input"]},
@@ -81,77 +78,55 @@ def git(root, *args):
                           capture_output=True, text=True, timeout=20).stdout.strip()
 
 
-def audit_zstd(root, manifests, lock, dependency=None, metadata=None):
+def audit_zstd(root, manifests, lock, metadata=None):
     if "ZSTD_SYS_USE_PKG_CONFIG" in os.environ:
         raise ValueError("ZSTD_SYS_USE_PKG_CONFIG must be absent, even when set to 0")
     provenance = json.loads((root / "docs/zstd-source.json").read_text())
     native = provenance["native"]
-    if (provenance["source"] != {"git": ZSTD_REPOSITORY, "rev": ZSTD_REV}
+    if (provenance["source"] != REGISTRY_SOURCE
             or provenance["packages"] != ZSTD_PACKAGES
+            or provenance["checksums"] != ZSTD_CHECKSUMS
             or provenance["licenses"] != ZSTD_LICENSES
-            or provenance["notices_in_source"] != ZSTD_NOTICES
-            or provenance["fork_provenance_in_source"] != "zstd-safe/FORK_PROVENANCE.md"
-            or provenance["upstream"] != {"git": "https://github.com/gyscos/zstd-rs",
-                                          "rev": "fa82b4c286e9a95e6681e59df5d0892ed89e75b9"}
+            or provenance["package_notices"] != ZSTD_NOTICES
+            or provenance["upstream"] != "https://github.com/gyscos/zstd-rs"
             or provenance["default_features"] is not False
-            or provenance["features"] != ZSTD_FEATURES["zstd"]
+            or provenance["features"] != ["std", "vendored"]
             or provenance["resolved_features"] != ZSTD_FEATURES
             or provenance["forbidden_environment"] != ["ZSTD_SYS_USE_PKG_CONFIG"]):
-        raise ValueError("zstd provenance requires the qualified owned pin, features and licenses")
-    if native != {"git": "https://github.com/facebook/zstd", "rev": ZSTD_NATIVE_REV,
-                  "version": "1.5.7", "path": "zstd-safe/zstd-sys/zstd",
-                  "license": "BSD-3-Clause OR GPL-2.0-only", "selected_license": "BSD-3-Clause",
-                  "notices_in_source": ["LICENSE", "COPYING"]}:
+        raise ValueError("zstd provenance requires the registry checksums, features and licenses")
+    if native != {"git": "https://github.com/facebook/zstd", "version": "1.6.0", "package": "zstd-sys",
+                  "license": "BSD-3-Clause OR GPL-2.0-only", "selected_license": "BSD-3-Clause"}:
         raise ValueError("zstd native provenance differs")
-    required = {"git": ZSTD_REPOSITORY, "rev": ZSTD_REV, "default-features": False,
-                "features": ZSTD_FEATURES["zstd"]}
+    required = {"version": "=8.4.0", "default-features": False, "features": ["std", "vendored"]}
+    names = set(ZSTD_PACKAGES) | {"zstd"}
     direct = []
     for index, manifest in enumerate(manifests):
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             for name, spec in manifest.get(section, {}).items():
-                if name in ZSTD_PACKAGES or (isinstance(spec, dict) and spec.get("package") in ZSTD_PACKAGES):
-                    if index != 0 or section != "dependencies" or name != "zstd" or spec != required:
-                        raise ValueError("zstd requires one normal root Git dependency with exact minimal features")
+                if name in names or (isinstance(spec, dict) and spec.get("package") in names):
+                    if index != 0 or section != "dependencies" or name != "zstd-safe" or spec != required:
+                        raise ValueError("zstd requires one normal root registry dependency with exact minimal features")
                     direct.append(name)
-    if direct != ["zstd"]:
-        raise ValueError("zstd requires one normal root Git dependency with exact minimal features")
-    source = f"git+{ZSTD_REPOSITORY}?rev={ZSTD_REV}#{ZSTD_REV}"
-    packages = [p for p in lock["package"] if p["name"] in ZSTD_PACKAGES]
-    if (len(packages) != 3 or {p["name"]: p["version"] for p in packages} != ZSTD_PACKAGES
-            or any(p.get("source") != source for p in packages)):
-        raise ValueError("zstd requires three unique same-revision owned Git lock packages")
+    if direct != ["zstd-safe"]:
+        raise ValueError("zstd requires one normal root registry dependency with exact minimal features")
+    packages = [p for p in lock["package"] if p["name"] in names]
+    if (len(packages) != 2 or {p["name"]: p["version"] for p in packages} != ZSTD_PACKAGES
+            or any(p.get("source") != REGISTRY_SOURCE or p.get("checksum") != ZSTD_CHECKSUMS[p["name"]] for p in packages)):
+        raise ValueError("zstd requires two unique checksummed registry packages")
     if metadata is not None:
         graph = json.loads(metadata.read_text())
-        ids = {p["id"]: p["name"] for p in graph["packages"] if p["name"] in ZSTD_PACKAGES}
+        ids = {p["id"]: p["name"] for p in graph["packages"] if p["name"] in names}
         resolved = {ids[n["id"]]: sorted(n["features"]) for n in graph["resolve"]["nodes"] if n["id"] in ids}
-        if (len(ids) != 3 or resolved != ZSTD_FEATURES
-                or any(p.get("source") != source or p["version"] != ZSTD_PACKAGES[p["name"]]
+        if (len(ids) != 2 or resolved != ZSTD_FEATURES
+                or any(p.get("source") != REGISTRY_SOURCE or p["version"] != ZSTD_PACKAGES[p["name"]]
+                       or p["license"] != ZSTD_LICENSES[p["name"]]
                        for p in graph["packages"] if p["id"] in ids)):
             raise ValueError("zstd resolved Cargo source/features differ from the minimal profile")
-    if dependency is not None:
-        if (git(dependency, "rev-parse", "HEAD") != ZSTD_REV
-                or git(dependency, "remote", "get-url", "origin").removesuffix(".git") != ZSTD_REPOSITORY
-                or git(dependency, "status", "--porcelain", "--untracked-files=no")):
-            raise ValueError("external zstd checkout is not the clean qualified owned revision")
-        paths = {"zstd": "Cargo.toml", "zstd-safe": "zstd-safe/Cargo.toml",
-                 "zstd-sys": "zstd-safe/zstd-sys/Cargo.toml"}
-        for name, path in paths.items():
-            package = tomllib.loads((dependency / path).read_text())["package"]
-            if package["version"] != ZSTD_PACKAGES[name] or package["license"] != ZSTD_LICENSES[name]:
-                raise ValueError(f"{name}: external zstd package identity/license differs")
-        native_root = dependency / native["path"]
-        if (git(dependency, "ls-tree", "HEAD", native["path"]) !=
-                f"160000 commit {ZSTD_NATIVE_REV}\t{native['path']}"
-                or git(native_root, "rev-parse", "HEAD") != ZSTD_NATIVE_REV
-                or git(native_root, "status", "--porcelain", "--untracked-files=no")
-                or git(dependency, "config", "--file", ".gitmodules", "--get",
-                       "submodule.zstd-safe/zstd-sys/zstd.url") != native["git"]):
-            raise ValueError("external zstd native submodule is not the clean pinned gitlink")
-        notices = [dependency / p for p in provenance["notices_in_source"]]
-        notices += [native_root / p for p in native["notices_in_source"]]
-        notices.append(dependency / provenance["fork_provenance_in_source"])
-        if any(not path.is_file() for path in notices):
-            raise ValueError("external zstd license/provenance notice missing")
+        for package in graph["packages"]:
+            if package["id"] in ids:
+                directory = Path(package["manifest_path"]).parent
+                if any(not (directory / path).is_file() for path in ZSTD_NOTICES[package["name"]]):
+                    raise ValueError("zstd license notice missing")
 
 
 def audit_gzip(root, manifests, lock, metadata=None, registry=None):
@@ -274,7 +249,7 @@ def audit_kubert(root, manifests, lock, metadata=None, dependency=None):
                 raise ValueError(f"{path}: controlled Lease source hash differs")
 
 
-def audit(root, dependency=None, codec_dependency=None, zstd_dependency=None, metadata=None, gzip_registry=None,
+def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_registry=None,
           rustix_dependency=None, kubert_dependency=None):
     provenance = json.loads((root / "docs/gitoxide-source.json").read_text())
     source = provenance["source"]
@@ -326,7 +301,7 @@ def audit(root, dependency=None, codec_dependency=None, zstd_dependency=None, me
             "git": REPOSITORY, "rev": rev, "default-features": False, **RECEIVE_DEPENDENCIES["gix-packetline"]}:
         raise ValueError("receive requires the exact root packetline blocking-io dependency")
     lock = tomllib.loads((root / "Cargo.lock").read_text())
-    audit_zstd(root, manifests, lock, zstd_dependency, metadata)
+    audit_zstd(root, manifests, lock, metadata)
     audit_gzip(root, manifests, lock, metadata, gzip_registry)
     audit_rustix(root, manifests, lock, metadata, rustix_dependency)
     codecs = [p for p in lock["package"] if p["name"] == "iconv-native"]
@@ -398,7 +373,7 @@ def audit(root, dependency=None, codec_dependency=None, zstd_dependency=None, me
     print(f"Core source audit passed: {len(packages)} Gitoxide packages, {REPOSITORY}@{rev}"
           + ("; external checkout/licenses verified" if dependency else "")
           + f"; codec {CODEC_REPOSITORY}@{CODEC_REV}"
-          + f"; zstd {ZSTD_REPOSITORY}@{ZSTD_REV} (3 packages)"
+          + "; zstd-safe 8.4.0 (2 registry packages)"
           + "; gzip flate2 1.1.10 / zlib-rs 0.6.8"
            + "; rustix 1.1.6 I/O profile"
           + f"; kubert {KUBERT_REPOSITORY}@{KUBERT_REV} Lease/TLS profile"
@@ -410,7 +385,6 @@ def main():
     parser.add_argument("--project-root", type=Path, default=ROOT)
     parser.add_argument("--dependency-root", type=Path)
     parser.add_argument("--codec-root", type=Path)
-    parser.add_argument("--zstd-root", type=Path)
     parser.add_argument("--gzip-registry-root", type=Path,
                         help="registry source directory containing flate2-1.1.10 and zlib-rs-0.6.8")
     parser.add_argument("--rustix-root", type=Path)
@@ -418,7 +392,7 @@ def main():
     parser.add_argument("--cargo-metadata", type=Path,
                         help="cargo metadata --locked --format-version 1 output; verifies feature unification")
     args = parser.parse_args()
-    audit(args.project_root, args.dependency_root, args.codec_root, args.zstd_root, args.cargo_metadata,
+    audit(args.project_root, args.dependency_root, args.codec_root, args.cargo_metadata,
           args.gzip_registry_root, args.rustix_root, args.kubert_root)
 
 
