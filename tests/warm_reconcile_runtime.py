@@ -432,6 +432,8 @@ class Fixture:
                         and b'git_rs_fixture_body_hits_total 0' in counters
                         and b'git_rs_fixture_work_completions{kind="foreground"} 1' in counters,
                         "foreground did not consume the earlier warm map")
+                require(b'git_rs_fixture_body_build_claims_total{outcome="owned"} 0' in counters,
+                        "a composed answer claimed the body that only a local producer can sign")
             else:
                 check_counts(int(hit))
             self.drain()

@@ -287,15 +287,23 @@ pub(super) fn derive_source(
     } else {
         Some(preflight)
     };
-    let body_claim = if reconcile {
-        early_claim
-    } else {
-        claim_body()?
-    };
-    let (body_build, phase) = match body_claim {
+    let classify = |claim| match claim {
         Some(BuildLookup::Claimed(build)) => (Some(build), Phase::BodyBuildClaimed),
         Some(BuildLookup::Pending) => (None, Phase::BodyBuildPending),
         None => (None, Phase::BodyBuildUnavailable),
+    };
+    // A graft may be served but never signed. Claiming its body speculatively
+    // would fence the independent local warmer until the unused lease expires.
+    let (mut body_build, claim_phase) = if imported.is_some() {
+        (None, None)
+    } else {
+        let claim = if reconcile {
+            early_claim
+        } else {
+            claim_body()?
+        };
+        let (build, phase) = classify(claim);
+        (build, Some(phase))
     };
     let Attempt {
         outcome,
@@ -318,7 +326,7 @@ pub(super) fn derive_source(
                 candidate,
                 attempt_map,
                 body_build.as_ref(),
-                phase,
+                claim_phase,
             )
         },
         || {
@@ -327,6 +335,13 @@ pub(super) fn derive_source(
         },
     )?;
     source.check()?;
+    // A rejected map or a capacity retry can still yield a fully local answer.
+    // Only that answer may now compete for publication under the original deadline.
+    if claim_phase.is_none() && publishable && matches!(&outcome, Outcome::Complete(_)) {
+        let (build, phase) = classify(claim_body()?);
+        observe(&env.observer, phase, control)?;
+        body_build = build;
+    }
     let published = if let (
         Some(cache),
         Some(build),
@@ -426,7 +441,7 @@ fn run_attempt(
     mut imported: Option<completed::Imported>,
     attempt_map: bool,
     body_build: Option<&BuildLease>,
-    phase: Phase,
+    claim_phase: Option<Phase>,
 ) -> Result<Attempt> {
     let reconcile = lane == Lane::Reconcile;
     let options = &env.options;
@@ -476,7 +491,9 @@ fn run_attempt(
         None
     };
     source.check()?;
-    observe(&env.observer, phase, control)?;
+    if let Some(phase) = claim_phase {
+        observe(&env.observer, phase, control)?;
+    }
     let checkpoint_build = checkpoints.as_ref().and_then(Checkpoints::build);
     let attempted = std::cell::Cell::new(false);
     let mut outcome = None;
@@ -641,7 +658,7 @@ fn run_attempt(
                     }
                     match encoded {
                         Some(body) => {
-                            if body_build.is_some()
+                            if (body_build.is_some() || claim_phase.is_none())
                                 && publishable
                                 && (completed::enabled(env) || replacement::enabled(env))
                             {

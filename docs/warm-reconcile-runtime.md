@@ -251,7 +251,9 @@ signed-body readiness check. Selection reuse cannot hide expiration or a failed 
 A signed exact body, or a signed body from a physically proven unchanged immediate parent, is
 already usable. Otherwise the worker computes a local result under fresh source holds and
 publishes the body and, when available, an attribution map. A foreground GET after a push can
-use a prior map and compute only the changed suffix; it never re-signs imported attribution.
+use a prior map and compute only the changed suffix. A composed response neither re-signs
+imported attribution nor claims the body key needed by the local worker. If the candidate
+is rejected, a completely local result may still claim that key before publication.
 Producing a new signed base on a **changed** file may therefore still traverse its history.
 The census and the durable attribution map are different things. Expired artifacts are misses;
 the all-PG worker runs a bounded, leased cache reclamation batch each sweep. Keep namespace

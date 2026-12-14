@@ -153,11 +153,11 @@ class Repository(Fixture):
                     require(not any(self.artifacts(tip, k) for k in (BODY_KIND, MAP_KIND)),
                             "foreground must not re-sign imported data")
                     worker.send_signal(signal.SIGCONT)
-                    eventually(lambda: ready(tip, [HOT[0]]), "missing local body/map after foreground claim expired",
-                               seconds=240)
-                    require(any("commits=1002 heads=2 selected=4 " in line and line.endswith("census_new=1")
-                                for line in (self.directory / "warmer.log").read_text().splitlines()),
-                            "worker did not extend its census by one commit")
+                    # The body can be visible before the remaining paths finish.
+                    # Wait for the completed pass, then check its durable output.
+                    eventually(lambda: self.pass_logged("tip_scans=2 commits=1002 heads=2 selected=4 failures=0 census_new=1"),
+                               "first incremental sweep did not complete successfully", seconds=240)
+                    require(ready(tip, [HOT[0]]), "missing local body/map after foreground reuse")
                     self.parity(get, tip, HOT)
                     require(b"git_rs_fixture_body_hits_total 4\n" in http(metrics, "/metrics")[1], "new tip exact hit")
                     self.parity(get, base, HOT)
