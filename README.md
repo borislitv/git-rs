@@ -60,13 +60,12 @@ Convert legacy histories (for example CVS) to ordinary Git commits and refs befo
 Keep revision mappings and conversion policy with the importer. The server uses the same
 merge graph, byte paths, access checks and backup format for imported and native repositories.
 
-For a file or directory, [history `--path`](OPERATIONS.md#native-compatible-backups-and-ordered-history)
-compares tree entries against the first parent while walking every side branch. A query
-reuses verified commit headers and remembers hits and misses by root tree ID. It needs no
-checkout, leaf blob reads or permanent path index. The trade-off is a full commit inventory
-and potentially many tree reads on a cold query. As with Git's
-[commit-graph](https://git-scm.com/docs/commit-graph), an acceleration index should be
-rebuildable from Git objects; it must never define which commits a reader can see.
+Use [ordinary Git](#native-client-usage) for path history and blame. On the server,
+[history `--path`](OPERATIONS.md#native-compatible-backups-and-ordered-history) is an
+administrative query with a different merge policy: it compares tree entries against
+the first parent while walking every side branch. The [repository warmer](docs/warm-reconcile-runtime.md)
+can share signed parent and changed-path blocks across processes. The query still
+verifies the full commit inventory; it can skip tree comparisons for known misses.
 
 ## Releases and Helm
 
@@ -119,9 +118,11 @@ Verify the server host key through a trusted channel before connecting.
 
 ```sh
 git clone git-rs@git.example.invalid:team/project.git
-git remote add backend git-rs@git.example.invalid:team/project.git
-git push backend main
-git fetch backend
+cd project
+git fetch origin
+git log -- src/lib.rs
+git blame -- src/lib.rs
+git push origin main
 ```
 
 The supported URL form is `USER@HOST:relative/slug.git`. Slugs are logical names, not server
@@ -134,6 +135,23 @@ Git credential helper with a server-issued principal/token. Do not embed tokens 
 ```sh
 git clone https://git.example.invalid/team/project.git
 ```
+
+`git log` and `git blame` operate on the clone. In a full clone, Git can build
+its own [commit-graph](https://git-scm.com/docs/git-commit-graph) with changed-path
+Bloom filters. For example, with Git 2.56, run these **inside the clone**:
+
+```sh
+git config --local fetch.writeCommitGraph true
+git config --local commitGraph.changedPaths true
+git commit-graph write --reachable --changed-paths
+git commit-graph verify
+```
+
+Subsequent fetches can update the graph incrementally. For a manual refresh use
+`git commit-graph write --reachable --changed-paths --split` after fetching.
+These settings are per clone. Filters can skip unrelated changes; a file edited
+in every commit can still require every diff. Git transfers normal objects and
+refs. The server's optional caches are independent of this local index.
 
 The gateway terminates HTTPS, preserves `Authorization`, and connects over a trusted/encrypted
 path to the backend. The application HTTP listener is plaintext; HTTPRoute alone supplies neither
