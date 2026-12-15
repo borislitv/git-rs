@@ -69,6 +69,10 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.3** reuses prepared lines inside each adaptive window and batches lane-local
+memory reservations against the job budget. The new producer needs a fresh warm
+pass. The database layouts and client protocol are unchanged from 0.1.2.
+
 **0.1.2** adds [adaptive repository warming](docs/warm-reconcile-runtime.md#adaptive-repository-warming):
 resumable linear blame, indexed group reads, shared pack decoding and a PostgreSQL
 work queue. Existing installations must run `git-rs migrate` before `init-source`.
