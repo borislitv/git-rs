@@ -67,6 +67,12 @@ pub trait PackSource {
     }
 }
 
+/// A source that can bind each verified index to an immutable catalog entry.
+/// The returned digest must be the one checked by `PackSource::index`.
+pub trait IndexedSource: PackSource {
+    fn index_identity(&self, pack: usize) -> Result<(u64, [u8; 32])>;
+}
+
 trait RangeBytes: AsRef<[u8]> + Send + Sync {}
 impl<T: AsRef<[u8]> + Send + Sync> RangeBytes for T {}
 
@@ -124,6 +130,63 @@ struct Index {
     file: gix_pack::index::File<IndexBytes>,
     offsets: Vec<(u64, u32)>,
     _capacity: CapacityReservation,
+}
+
+/// One job's immutable catalog, without a lease, provider, cancellation flag
+/// or mutable decode plan. A lane supplies its own held source each time.
+pub struct SharedCatalog {
+    indexes: Vec<Option<Arc<Index>>>,
+    fingerprint: [u8; 32],
+    runtime: Arc<Runtime>,
+    identity: SnapshotIdentity,
+    budget: CapacityBudget,
+    limits: ReadLimits,
+    _capacity: CapacityReservation,
+}
+
+fn fingerprint(source: &impl IndexedSource, control: &Control) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for ordinal in 0..source.pack_count() {
+        control.check()?;
+        hash.update(source.pack_size(ordinal)?.to_be_bytes());
+        hash.update(source.pack_digest(ordinal)?);
+        hash.update(source.pack_hash(ordinal)?.as_slice());
+        let (size, digest) = source.index_identity(ordinal)?;
+        hash.update(size.to_be_bytes());
+        hash.update(digest);
+    }
+    Ok(hash.finalize().into())
+}
+
+impl SharedCatalog {
+    pub fn lane<S: IndexedSource>(
+        &self,
+        source: S,
+        expected: &SnapshotIdentity,
+        control: &Control,
+    ) -> Result<RangePackSet<S>> {
+        control.check()?;
+        if expected != &self.identity
+            || self.indexes.len() != source.pack_count()
+            || self.fingerprint != fingerprint(&source, control)?
+        {
+            return Err(invalid("shared decoder catalog changed"));
+        }
+        let mut lane = RangePackSet::from_runtime(
+            source,
+            expected.clone(),
+            self.budget.clone(),
+            self.limits,
+            self.runtime.clone(),
+            control,
+        )?;
+        lane.indexes.get_mut().clone_from_slice(&self.indexes);
+        Ok(lane)
+    }
+
+    pub fn statistics(&self, control: &Control) -> Result<DecoderCacheStats> {
+        self.runtime.stats(control)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,7 +291,7 @@ impl PendingRead {
 /// caches and temporary backing drop before the source hold. No network operation
 /// is performed with a state/cache lock or RefCell borrow held.
 pub struct RangePackSet<S> {
-    indexes: RefCell<Vec<Option<Index>>>,
+    indexes: RefCell<Vec<Option<Arc<Index>>>>,
     proofs: RefCell<Vec<Option<PackProof>>>,
     verified_blocks: RefCell<[Option<VerifiedBlock>; VERIFIED_BLOCK_SLOTS]>,
     prepare_next_read: bool,
@@ -254,6 +317,38 @@ impl<S: PackSource> RangePackSet<S> {
         control: &Control,
     ) -> Result<Self> {
         control.check()?;
+        let runtime = Runtime::new(options, budget.clone(), control)?;
+        Self::from_runtime(source, identity, budget, limits, runtime, control)
+    }
+
+    pub fn into_shared(self, control: &Control) -> Result<SharedCatalog>
+    where
+        S: IndexedSource,
+    {
+        let fingerprint = fingerprint(&self.source, control)?;
+        for pack in 0..self.source.pack_count() {
+            self.index(pack, control)?;
+        }
+        Ok(SharedCatalog {
+            indexes: self.indexes.into_inner(),
+            fingerprint,
+            runtime: self.runtime,
+            identity: self.identity,
+            budget: self.budget,
+            limits: self.limits,
+            _capacity: self._capacity,
+        })
+    }
+
+    fn from_runtime(
+        source: S,
+        identity: SnapshotIdentity,
+        budget: CapacityBudget,
+        limits: ReadLimits,
+        runtime: Arc<Runtime>,
+        control: &Control,
+    ) -> Result<Self> {
+        control.check()?;
         limits.validate()?;
         let count = source.pack_count();
         if count > 4096 || count > limits.max_graph_objects {
@@ -261,7 +356,8 @@ impl<S: PackSource> RangePackSet<S> {
         }
         let mut capacity = budget.reservation(
             count
-                * (std::mem::size_of::<Option<Index>>() + std::mem::size_of::<Option<PackProof>>()),
+                * (std::mem::size_of::<Option<Arc<Index>>>()
+                    + std::mem::size_of::<Option<PackProof>>()),
         )?;
         let mut indexes = Vec::new();
         indexes.try_reserve_exact(count)?;
@@ -270,7 +366,7 @@ impl<S: PackSource> RangePackSet<S> {
         proofs.try_reserve_exact(count)?;
         proofs.resize_with(count, || None);
         capacity.resize(
-            indexes.capacity() * std::mem::size_of::<Option<Index>>()
+            indexes.capacity() * std::mem::size_of::<Option<Arc<Index>>>()
                 + proofs.capacity() * std::mem::size_of::<Option<PackProof>>(),
         )?;
         Ok(Self {
@@ -282,7 +378,7 @@ impl<S: PackSource> RangePackSet<S> {
             pending_read: RefCell::new(None),
             journal: RefCell::new(None),
             verification: None,
-            runtime: Runtime::new(options, budget.clone(), control)?,
+            runtime,
             identity,
             budget,
             limits,
@@ -463,10 +559,11 @@ impl<S: PackSource> RangePackSet<S> {
         let metadata_bytes = count
             .checked_mul(std::mem::size_of::<(u64, u32)>())
             .ok_or_else(|| invalid("range-backed index metadata overflow"))?;
-        let mut capacity = self.budget.reservation(metadata_bytes)?;
+        let owner = std::mem::size_of::<Index>() + 2 * std::mem::size_of::<usize>();
+        let mut capacity = self.budget.reservation(metadata_bytes + owner)?;
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(count)?;
-        capacity.resize(offsets.capacity() * std::mem::size_of::<(u64, u32)>())?;
+        capacity.resize(offsets.capacity() * std::mem::size_of::<(u64, u32)>() + owner)?;
         let mut previous: Option<ObjectId> = None;
         for position in 0..file.num_objects() {
             if position % 1024 == 0 {
@@ -502,11 +599,11 @@ impl<S: PackSource> RangePackSet<S> {
             }
         }
         control.check()?;
-        self.indexes.borrow_mut()[pack] = Some(Index {
+        self.indexes.borrow_mut()[pack] = Some(Arc::new(Index {
             file,
             offsets,
             _capacity: capacity,
-        });
+        }));
         Ok(())
     }
 

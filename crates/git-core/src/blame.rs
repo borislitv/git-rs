@@ -23,6 +23,8 @@ mod replacement;
 pub use replacement::{ReplacementBlame, ReplacementSeed};
 #[path = "blame_completed.rs"]
 mod completed;
+#[path = "blame_lineage.rs"]
+pub mod lineage;
 #[path = "blame_segments.rs"]
 pub mod segments;
 pub use completed::{CompletedBlameMap, MAX_COMPLETED_MAP_BYTES};
@@ -252,6 +254,8 @@ impl ProducerVersion {
                 include_bytes!("blame_replacement.rs").as_slice(),
                 include_bytes!("blame_completed.rs").as_slice(),
                 include_bytes!("blame_segments.rs").as_slice(),
+                include_bytes!("blame_lineage.rs").as_slice(),
+                include_bytes!("pack_ranges.rs").as_slice(),
                 include_bytes!("porcelain.rs").as_slice(), include_bytes!("objects.rs").as_slice(),
                 include_bytes!("graph.rs").as_slice(), include_bytes!("pack.rs").as_slice(),
                 include_bytes!("pack_cache.rs").as_slice(), include_bytes!("control.rs").as_slice(),
