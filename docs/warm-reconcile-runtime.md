@@ -354,7 +354,8 @@ For regular files present under one literal path through a linear ancestry,
 `blame-transition-v1` records complete signed Myers edits. Inside a physical window
 the worker keeps one controlled line dictionary and reuses the already prepared
 side of the next comparison. A position hint requires exact line bytes including
-the terminator. Myers and line sliders still see both full sequences. Per-lane
+the terminator. Myers and line sliders use Git's zero-context shared-tail view;
+the next comparison still has the full prepared sequence. Per-lane
 scratch reserves pages against the job before use and returns the charge on
 cleanup; no dictionary or token ID is persisted. Each completed physical
 span reduces to a dictionary of surviving origins and ordered source ranges.

@@ -10,6 +10,43 @@ use git_rs_core::{BlameOptions, BlameRequest, CapacityBudget, Control, Porcelain
 use gix_object::Kind;
 
 #[test]
+fn zero_context_shared_tail_matches_native_blame() {
+    use git_rs_core::blame::lineage::Replay;
+    let path = b"notes";
+    let mut repo = Fixture::new();
+    for (size, lf) in [(1023, true), (1024, true), (1025, true), (2048, false)] {
+        // A repeated heading can be attributed to either end of the insert.
+        // Vary only the amount of identical text following the edit.
+        let mut tail = b"\nheading\n\n".to_vec();
+        tail.resize(size - usize::from(lf), b'z');
+        if lf {
+            tail.push(b'\n');
+        }
+        let parent = [b"old\nintro\nfirst\nsecond\nthird".as_slice(), &tail].concat();
+        let child = [
+            b"new\nintro\nfirst\nsecond\nthird\nheading\n\nextra\nlast".as_slice(),
+            &tail,
+        ]
+        .concat();
+        let base = repo.commit(&[(path, &parent, "100644")], &[], 1, b"base\n", None);
+        let tip = repo.commit(&[(path, &child, "100644")], &[base], 2, b"insert\n", None);
+        let expected = repo.native(tip, path);
+        let budget = CapacityBudget::new(32 << 20);
+        let control = control();
+        let session = repo.session(budget.clone(), control.clone());
+        let req = BlameRequest { commit: &tip, path };
+        let block = session.lineage_block(req, 2).unwrap().unwrap();
+        let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
+        assert_eq!(replay.authenticated(block.bytes()).unwrap(), None);
+        let actual = replay.render(&session, req).unwrap();
+        assert!(
+            actual.chunks().flatten().copied().eq(expected),
+            "tail={size}, lf={lf}"
+        );
+    }
+}
+
+#[test]
 fn shared_window_handles_shifts_long_lines_and_memory_pressure() {
     use git_rs_core::blame::lineage::{BLOCK_LIMIT, Replay};
     let path = b"rows";
