@@ -225,6 +225,21 @@ pub(super) fn derive_source(
     let mut imported = None;
     let mut phase = Phase::CacheHit;
     if !reconcile && cached.is_none() {
+        if attempt_map
+            && let Some(result) = super::lineage::lookup(
+                &env, &source, &principal, &query, &preflight, budget, control,
+            )?
+        {
+            drop(preflight);
+            observe(&env.observer, Phase::CacheHit, control)?;
+            observe(&env.observer, Phase::Complete, control)?;
+            source.check()?;
+            return Ok(Outcome::Complete(Body {
+                bytes: result,
+                source,
+                work: None,
+            }));
+        }
         if attempt_map {
             imported = completed::exact(&env, &source, &principal, request, control, budget)?;
         }

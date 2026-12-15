@@ -118,6 +118,7 @@ pub(super) fn parent_body(
     let parent_request = Request {
         commit: Oid(parent.as_slice().try_into()?),
         path: request.path.to_vec(),
+        groups: None,
     };
     let parent_key = artifact_key(
         &source.snapshot,

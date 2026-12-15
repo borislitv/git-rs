@@ -119,6 +119,12 @@ pub struct CompleteArtifact {
     kind: ArtifactKind,
 }
 impl CompleteArtifact {
+    /// Compare-and-invalidate just this manifest when an application-level
+    /// certificate is no longer valid. Never retire a replacement by key alone.
+    pub(crate) fn payload_id(&self) -> Option<&str> {
+        self.root.identity()
+    }
+
     pub fn len(&self) -> usize {
         self.size
     }

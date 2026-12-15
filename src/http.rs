@@ -400,7 +400,10 @@ fn handle_blame(
             }
         });
         let _finish = Finish(&finished);
-        engine.blame(slug, principal, query)
+        match groups {
+            Some(selection) => engine.blame(slug, principal, &selection.query(query)),
+            None => engine.blame(slug, principal, query),
+        }
     });
     let status = match response {
         Ok(crate::blame::Response::Complete(body)) => {

@@ -1,5 +1,4 @@
-//! A projection of the sealed NativeRootV1 answer. The cache and CPU job
-//! still own one complete answer, independent of the requested line range.
+//! A projection of the sealed NativeRootV1 answer or verified linear index.
 use crate::{Result, blame, invalid};
 use flate2::{Compression, write::GzEncoder};
 use openssl::sha::Sha256;
@@ -17,6 +16,9 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn query(self, query: &blame::Request) -> blame::Request {
+        query.for_groups(self.first, self.last)
+    }
     pub fn parse(headers: &BTreeMap<String, String>) -> Result<Option<Self>> {
         if !headers.get("accept").is_some_and(|v| v == MEDIA) {
             return Ok(None);
@@ -48,7 +50,21 @@ pub(super) fn send(
         "HTTP/1.1 200 OK\r\nContent-Type: {MEDIA}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     )?;
     let mut groups = Groups::new(stream, selection, &query.commit().hex(), query.path());
-    body.write_to(&mut groups)?;
+    if let Some(index) = body.groups() {
+        for chunk in index.headers() {
+            crate::process::check_operation()?;
+            groups.out.write_all(chunk)?;
+        }
+        for bytes in index.blob().chunks(32 * 1024) {
+            crate::process::check_operation()?;
+            groups.digest.update(bytes);
+        }
+        if !index.blob().is_empty() && !index.blob().ends_with(b"\n") {
+            groups.digest.update(b"\n");
+        }
+    } else {
+        body.write_to(&mut groups)?;
+    }
     // Never emit the completion record if the source, cache or producer
     // failed the final consumption check (even if gzip finalizes on drop).
     body.check()?;

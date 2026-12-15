@@ -113,6 +113,7 @@ impl Task {
             Request {
                 commit: hint.tip,
                 path: policy.path.clone(),
+                groups: None,
             },
             Some(Expected {
                 repository: hint.repository,

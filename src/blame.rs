@@ -27,6 +27,8 @@ mod derive;
 pub(crate) mod history_index;
 #[path = "blame_jobs.rs"]
 mod jobs;
+#[path = "blame_lineage.rs"]
+mod lineage;
 #[path = "blame_lookup.rs"]
 mod lookup;
 #[path = "blame_memo.rs"]
@@ -50,8 +52,15 @@ pub const MAX_OUTPUT: u64 = 256 * 1024 * 1024;
 pub struct Request {
     commit: Oid,
     path: Vec<u8>,
+    groups: Option<(u32, u32)>,
 }
 impl Request {
+    pub(crate) fn for_groups(&self, first: u32, last: u32) -> Self {
+        Self {
+            groups: Some((first, last)),
+            ..self.clone()
+        }
+    }
     pub fn commit(&self) -> Oid {
         self.commit
     }
@@ -94,7 +103,11 @@ impl Request {
         {
             return Err(invalid("invalid immutable blame target"));
         }
-        Ok(Self { commit, path })
+        Ok(Self {
+            commit,
+            path,
+            groups: None,
+        })
     }
 }
 pub struct Blame {
@@ -334,11 +347,18 @@ struct Body {
 enum Bytes {
     Local(CompletePorcelain),
     Cached(CompleteArtifact),
+    Groups(git_rs_core::porcelain::IndexedGroups),
 }
 pub struct CompleteResponse {
     owner: Arc<Completed<Outcome>>,
 }
 impl CompleteResponse {
+    pub(crate) fn groups(&self) -> Option<&git_rs_core::porcelain::IndexedGroups> {
+        match &self.body().bytes {
+            Bytes::Groups(groups) => Some(groups),
+            _ => None,
+        }
+    }
     fn body(&self) -> &Body {
         match &**self.owner {
             Outcome::Complete(body) => body,
@@ -354,6 +374,7 @@ impl CompleteResponse {
         match &self.body().bytes {
             Bytes::Local(body) => body.len(),
             Bytes::Cached(body) => body.len() as u64,
+            Bytes::Groups(groups) => groups.header_bytes(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -394,6 +415,7 @@ impl CompleteResponse {
                 }
             }
             Bytes::Cached(body) => body.with_chunks(consume)?,
+            Bytes::Groups(_) => return Err(invalid("group selection requires group transport")),
         }
         // Preserve the source/runtime/cache pre-tail and post-flush fences.
         self.check()?;
@@ -418,6 +440,12 @@ impl Engine {
         ] {
             key.extend_from_slice(&(field.len() as u32).to_be_bytes());
             key.extend_from_slice(field);
+        }
+        // Only in-process jobs select their output. Artifact keys always
+        // name complete versions independent of the requested line interval.
+        if let Some((first, last)) = query.groups {
+            key.extend_from_slice(&first.to_be_bytes());
+            key.extend_from_slice(&last.to_be_bytes());
         }
         let (slug, principal, query, environment) = (
             slug.to_owned(),

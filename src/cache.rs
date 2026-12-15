@@ -70,9 +70,28 @@ pub struct Cache {
     budget: CapacityBudget,
     flight_budget: CapacityBudget,
     max_entry: usize,
+    dense_limit: usize,
 }
 
 impl Cache {
+    /// Only a dedicated dense reader may admit whole verified packs. Leave a
+    /// quarter of the source budget for indexes, flights and sparse fallback.
+    pub fn dense(capacity: usize) -> Self {
+        let dense_limit = (capacity / 4) * 3;
+        Self {
+            dense_limit,
+            ..Self::new(capacity, dense_limit)
+        }
+    }
+
+    pub fn dense_limit(&self) -> usize {
+        self.dense_limit
+    }
+
+    pub(crate) fn fits_catalog(&self, packs: usize) -> bool {
+        self.dense_limit > 0 && packs <= SLOTS / 2
+    }
+
     /// Keep a large immutable index eligible for single-flight across lanes
     /// without letting one entry take the whole range cache. The normal
     /// reservation, eviction and private-read fallback still apply.
@@ -97,6 +116,7 @@ impl Cache {
             budget: CapacityBudget::new(capacity - flights),
             flight_budget: CapacityBudget::new(flights),
             max_entry,
+            dense_limit: 0,
         }
     }
 
