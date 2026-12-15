@@ -24,15 +24,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "blame_lineage_warm.rs"]
+mod lineage;
+
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub total: Duration,
     quantum: Duration,
     slices: u64,
     edges: usize,
-    lanes: usize,
-    bytes: usize,
+    pub(super) lanes: usize,
+    pub(super) bytes: usize,
     pub range_bytes: usize,
+    pub adaptive: bool,
     pause: Duration,
 }
 
@@ -44,7 +48,7 @@ impl Limits {
         } else {
             0
         };
-        Ok(Self {
+        let mut limits = Self {
             total: Duration::from_secs(setting("GIT_RS_WARM_INITIAL_SECONDS", 600, 7200)?),
             quantum: Duration::from_secs(seconds),
             slices: setting("GIT_RS_WARM_INITIAL_SEGMENTS", 2048, 4096)?,
@@ -54,7 +58,45 @@ impl Limits {
             bytes: (setting("GIT_RS_WARM_INITIAL_MIB", 4096, 32768)? as usize) << 20,
             range_bytes: (setting("GIT_RS_WARM_INITIAL_RANGE_MIB", 32, 1024)? as usize) << 20,
             pause: Duration::from_millis(pause),
-        })
+            adaptive: false,
+        };
+        if std::env::var_os("GIT_RS_WARM_MEMORY_LIMIT_BYTES").is_some() {
+            let memory = setting("GIT_RS_WARM_MEMORY_LIMIT_BYTES", 0, isize::MAX as u64)? as usize;
+            let cpu = setting("GIT_RS_WARM_CPU_LIMIT_MILLI", 0, u32::MAX as u64)? as usize;
+            if ["INITIAL_LANES", "INITIAL_RANGE_MIB", "INITIAL_MIB"]
+                .iter()
+                .any(|k| std::env::var_os(format!("GIT_RS_WARM_{k}")).is_some())
+            {
+                return Err(invalid(
+                    "manual warm budgets conflict with container limits",
+                ));
+            }
+            limits.scale(
+                memory,
+                cpu,
+                thread::available_parallelism().map_or(1, |n| n.get()),
+            )?;
+        } else if std::env::var_os("GIT_RS_WARM_CPU_LIMIT_MILLI").is_some() {
+            return Err(invalid("missing warmer memory limit"));
+        }
+        Ok(limits)
+    }
+
+    fn scale(&mut self, memory: usize, cpu_milli: usize, available: usize) -> Result<()> {
+        if usize::BITS < 64 || memory < 4usize << 30 || cpu_milli == 0 {
+            return Err(invalid(
+                "adaptive warming requires CPU and >=4 GiB memory limits",
+            ));
+        }
+        self.adaptive = true;
+        self.bytes = memory / 2;
+        self.range_bytes = memory / 4;
+        self.lanes = (cpu_milli / 1000)
+            .max(1)
+            .min(available)
+            .min(self.bytes / (512 << 20))
+            .min(128);
+        Ok(())
     }
 
     fn operation(self, end: Instant) -> Arc<Operation> {
@@ -117,6 +159,12 @@ pub(super) fn run(
     end: Instant,
     parents: Option<&derive::segments::Parents>,
 ) -> Result<()> {
+    if limits.adaptive
+        && let (crate::metadata::warm::Target::Head(head, path), Some(parents)) = (slot, parents)
+        && lineage::build(env, head, path, limits, end, parents)?
+    {
+        return Ok(());
+    }
     let budget = CapacityBudget::new(limits.bytes);
     let read = env.resources.read_limits(&env.options);
     let mut receipt = LocalSegmentRun::default();

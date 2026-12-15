@@ -10,6 +10,102 @@ use git_rs_core::{BlameOptions, BlameRequest, CapacityBudget, Control, Porcelain
 use gix_object::Kind;
 
 #[test]
+fn compact_spans_match_git_at_historical_tips() {
+    use git_rs_core::blame::lineage::{LocalSpan, Replay};
+    let path = b"file with spaces";
+    let mut repo = Fixture::new();
+    let mut history = Vec::new();
+    let mut lines = vec![b"a\n".as_slice(), b"a\n", b"\n", b"x\r\n", b"x\r\n", b"b\n"];
+    let mut state = 0x361b7u32;
+    for i in 0..53 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let pos = state as usize % lines.len();
+        match i % 7 {
+            1 => {
+                lines.remove(pos);
+            }
+            2 => lines.insert(pos, b"a\n"),
+            3 => lines.reverse(),
+            4 => lines.insert(pos, b"\n"),
+            5 => lines[pos] = b"x\r\n",
+            _ => (),
+        }
+        let mut data = if i == 0 || i == 18 {
+            Vec::new()
+        } else {
+            lines.concat()
+        };
+        if i % 5 == 2 {
+            data.extend_from_slice(b"end");
+        }
+        let mode = if i % 2 == 0 { "100644" } else { "100755" };
+        let id = repo.commit(
+            &[(path, &data, mode)],
+            history.last().map(std::slice::from_ref).unwrap_or_default(),
+            i + 1,
+            b"edit\n",
+            None,
+        );
+        history.push(id);
+    }
+    let budget = CapacityBudget::new(96 << 20);
+    let control = control();
+    let session = repo.session(budget.clone(), control.clone());
+    for (i, tip) in history.iter().enumerate() {
+        let expected = repo.native(*tip, path);
+        let request = BlameRequest { commit: tip, path };
+        let mut certs = Vec::new();
+        let mut start = *tip;
+        loop {
+            let mut span = LocalSpan::new(start.as_slice().try_into().unwrap(), &budget).unwrap();
+            for _ in 0..3 {
+                let block = session
+                    .lineage_block(
+                        BlameRequest {
+                            commit: &start,
+                            path,
+                        },
+                        1 + i % 6,
+                    )
+                    .unwrap()
+                    .unwrap();
+                span.push(&block, &control).unwrap();
+                let Some(next) = block.next() else {
+                    break;
+                };
+                start = next.commit.into();
+            }
+            let cert = span.compact(&control).unwrap();
+            let done = cert.next().is_none();
+            certs.push(cert);
+            if done {
+                break;
+            }
+        }
+        let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
+        for cert in &certs {
+            assert_eq!(replay.authenticated(cert.bytes()).unwrap(), cert.next());
+        }
+        assert_eq!(replay.steps(), i + 1);
+        let actual: Vec<u8> = replay
+            .render(&session, request)
+            .unwrap()
+            .chunks()
+            .flatten()
+            .copied()
+            .collect();
+        assert!(
+            actual == expected,
+            "different attribution at {i}: {:?} vs {:?}",
+            String::from_utf8_lossy(&actual),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+    drop(session);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn independent_segments_match_flat_and_native_porcelain() {
     let mut repo = Fixture::new();
     let path = b"raw-\xff";
@@ -45,6 +141,48 @@ fn independent_segments_match_flat_and_native_porcelain() {
 
     let request = BlameRequest { commit: &tip, path };
     let session = repo.session(budget.clone(), control.clone());
+    for width in [1, 2, 3, 4, 64] {
+        let mut records = Vec::new();
+        let mut start = tip;
+        loop {
+            let block = session
+                .lineage_block(
+                    BlameRequest {
+                        commit: &start,
+                        path,
+                    },
+                    width,
+                )
+                .unwrap()
+                .unwrap();
+            records.push(block.bytes().to_vec());
+            let Some(link) = block.next() else { break };
+            start = link.commit.into();
+        }
+        let mut replay = git_rs_core::blame::lineage::Replay::new(
+            tip.as_slice().try_into().unwrap(),
+            &control,
+            &budget,
+        );
+        for record in &records {
+            replay.authenticated(record).unwrap();
+        }
+        let recovered = replay.render(&session, request).unwrap();
+        assert_eq!(
+            recovered.chunks().flatten().copied().collect::<Vec<_>>(),
+            expected,
+            "lineage width {width}"
+        );
+        let mut bad = git_rs_core::blame::lineage::Replay::new(
+            tip.as_slice().try_into().unwrap(),
+            &control,
+            &budget,
+        );
+        assert!(
+            bad.authenticated(&records[0][..records[0].len() - 1])
+                .is_err()
+        );
+    }
     let bad = Endpoint {
         commit: points[2].commit,
         blob: points[1].blob,

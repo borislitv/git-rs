@@ -129,6 +129,8 @@ postgresql:
 pgClusters: {}
 repositoryWarmer:
   enabled: false
+  adaptive: false # Container-derived budgets, durable transitions, generation queue.
+  replicas: 1 # With adaptive mode, workers share work at repository granularity.
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.
   allReadable: false # Explicit alternative to repository; scoped to the Git principal below.
   principal: ""

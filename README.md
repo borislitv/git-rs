@@ -69,6 +69,9 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.2** adds [adaptive repository warming](docs/warm-reconcile-runtime.md#adaptive-repository-warming):
+resumable linear blame, indexed group reads, shared pack decoding and a PostgreSQL
+work queue. Existing installations must run `git-rs migrate` before `init-source`.
 **0.1.1** ships [git rblame](docs/rblame.md) alongside the runtime and chart,
 adds incremental warming across readable repositories and supports persistent
 blame results, attribution maps and signed history blocks.
@@ -77,7 +80,7 @@ for the first Smart HTTP push to an empty repository. It drops the fixed HTTP
 receive body ceiling for that profile and verifies the stored pack before
 publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
-bootstraps independent source and cache databases and runs a single repository-wide warmer.
+bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
 For example, the **0.1.0-rc.3** release provides:
 

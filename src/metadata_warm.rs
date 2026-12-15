@@ -4,14 +4,72 @@ use super::{Barrier, Snapshot, bytes, lease_seconds, read_snapshot, sql, text};
 use crate::protocol::{Oid, unhex};
 use crate::{Result, auth, invalid, metrics::Stage, process, repository, scratch};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub repo: String,
+    token: String,
+}
+
+impl Claim {
+    pub fn next() -> Result<Option<Self>> {
+        let token = scratch::identifier()?;
+        let repo = sql(&format!(
+            "SELECT git_rs.warm_claim({}::uuid);",
+            text(&token)
+        ))?;
+        let repo = repo.trim();
+        if repo.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            repo: repo.to_owned(),
+            token,
+        }))
+    }
+    pub fn finish(&self, delay: u64) -> Result<()> {
+        let finished = sql(&format!(
+            "SELECT git_rs.warm_finish({}::uuid,{}::uuid,{delay});",
+            text(&self.repo),
+            text(&self.token)
+        ))?;
+        if finished.trim() != "t" {
+            return Err(invalid("lost warm queue claim"));
+        }
+        Ok(())
+    }
+    pub fn heads(&self) -> Result<Vec<Head>> {
+        let mut list = heads(&self.repo)?;
+        for head in &mut list {
+            head.claim = Some(self.token.clone());
+        }
+        Ok(list)
+    }
+}
+
+pub(crate) fn pending() -> Result<bool> {
+    Ok(sql("SELECT git_rs.warm_pending();")?.trim() == "t")
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Head {
     pub repo: String,
     pub principal: String,
     pub epoch: u64,
     pub branch: Vec<u8>,
     pub tip: Oid,
+    claim: Option<String>,
 }
+
+// Scheduling tokens rotate on every delivery; they are not branch identity.
+impl PartialEq for Head {
+    fn eq(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.principal == other.principal
+            && self.epoch == other.epoch
+            && self.branch == other.branch
+            && self.tip == other.tip
+    }
+}
+impl Eq for Head {}
 
 pub(crate) fn repositories(after: Option<&str>) -> Result<Vec<String>> {
     let cursor = after.map_or_else(|| "NULL".to_owned(), text);
@@ -48,6 +106,7 @@ pub(crate) fn heads(repository: &str) -> Result<Vec<Head>> {
             epoch: epoch.parse()?,
             branch,
             tip: Oid::parse(tip.as_bytes())?,
+            claim: None,
         };
         if head.repo != repository
             || heads.last().is_some_and(|last: &Head| {
@@ -90,6 +149,18 @@ pub(crate) struct HeldTarget {
 }
 
 pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
+    if let Target::Head(head, _) = target
+        && let Some(token) = &head.claim
+    {
+        let renewed = sql(&format!(
+            "SELECT git_rs.warm_renew({}::uuid,{}::uuid);",
+            text(&head.repo),
+            text(token)
+        ))?;
+        if renewed.trim() != "t" {
+            return Err(invalid("warm generation changed or queue claim lost"));
+        }
+    }
     // Create the cleanup guard even before a possibly ambiguous implicit
     // commit. A failed release remains safe until the DB-clock expiry.
     let mut lease = Barrier {

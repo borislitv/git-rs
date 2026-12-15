@@ -161,6 +161,15 @@ impl WriterProof {
         self.artifact_tag(b"git-rs/history-index/v1\0", key, data, control)
     }
 
+    pub(super) fn lineage_tag(
+        &self,
+        key: &ArtifactKey,
+        data: &[u8],
+        control: &Control,
+    ) -> Result<[u8; 32]> {
+        self.artifact_tag(b"git-rs/lineage-block/v1\0", key, data, control)
+    }
+
     fn artifact_tag(
         &self,
         domain: &[u8],

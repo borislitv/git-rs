@@ -62,6 +62,10 @@ pub enum Lookup {
 }
 
 impl DerivedCache {
+    pub(crate) fn persistent(&self) -> bool {
+        self.inner.config.persistent
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::open(CacheConfig::from_env()?)
     }

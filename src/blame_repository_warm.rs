@@ -131,11 +131,12 @@ fn with_snapshot<T>(
     env: &Environment,
     head: &Head,
     seconds: u64,
+    bytes: usize,
     f: impl FnOnce(&SnapshotSession<LazySnapshot>, &Control, &std::sync::Arc<Source>) -> Result<T>,
 ) -> Result<T> {
     let operation = Operation::new(seconds);
     let control = Control::new(operation.deadline());
-    let budget = CapacityBudget::new(env.resources.job_bytes());
+    let budget = CapacityBudget::new(bytes);
     operation.enter(|| {
         let held = Source::acquire_warm(Target::Head(head, &[]), operation.clone(), &budget)?
             .ok_or_else(|| invalid("warm census head busy or changed"))?;
@@ -202,7 +203,13 @@ fn window(
 
 // Stop at already-counted commits. Retaining old counts is sound only when
 // *every* old branch tip was encountered: their ancestry is then still reachable.
-fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Result<Option<Index>> {
+fn advance(
+    env: &Environment,
+    heads: &[Head],
+    base: &Index,
+    seconds: u64,
+    bytes: usize,
+) -> Result<Option<Index>> {
     let mut need: BTreeSet<Id> = base.heads.iter().map(|h| Id::from(h.tip.0)).collect();
     let mut delta = Index::default();
     let mut diff = None;
@@ -214,7 +221,7 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
                 need.remove(&start);
                 continue;
             }
-            with_snapshot(env, head, seconds, |s, control, source| {
+            with_snapshot(env, head, seconds, bytes, |s, control, source| {
                 let store = env
                     .derived
                     .as_ref()
@@ -334,13 +341,24 @@ fn advance(env: &Environment, heads: &[Head], base: &Index, seconds: u64) -> Res
 fn pass(
     env: &Environment,
     repo: &str,
+    claim: Option<&warm::Claim>,
     index: &mut Index,
     threshold: u32,
     limits: initial::Limits,
     seconds: u64,
 ) -> Result<()> {
-    let list = || Operation::new(5).enter(|| warm::heads(repo));
+    let list = || {
+        Operation::new(5).enter(|| match claim {
+            Some(c) => c.heads(),
+            None => warm::heads(repo),
+        })
+    };
     let heads = list()?;
+    let census_bytes = if limits.adaptive {
+        limits.bytes
+    } else {
+        env.resources.job_bytes()
+    };
     let mut scanned = 0;
     let mut restored = 0;
     if heads != index.heads {
@@ -353,13 +371,14 @@ fn pass(
         {
             *index = Index::default();
         }
-        let delta = if let Some(new) = advance(env, &heads, index, seconds)? {
+        let delta = if let Some(new) = advance(env, &heads, index, seconds, census_bytes)? {
             new
         } else {
             // Ref deletion, reset or a non-provable fast-forward: lose the cache
             // of counts, never retain contributions from unreachable history.
             *index = Index::default();
-            advance(env, &heads, index, seconds)?.expect("empty index has no previous tips")
+            advance(env, &heads, index, seconds, census_bytes)?
+                .expect("empty index has no previous tips")
         };
         if list()? != heads {
             return Err(invalid("repository heads changed during census"));
@@ -389,8 +408,9 @@ fn pass(
         restored = delta.reused;
         index.edges += delta.edges;
         index.seen.extend(delta.seen);
-        index.heads = heads;
     }
+    // Even stable tips need the new scheduling token on every delivery.
+    index.heads = heads;
     let mut attempted = 0usize;
     let mut failures = 0usize;
     let mut tips = BTreeSet::<Oid>::new();
@@ -402,7 +422,7 @@ fn pass(
         }
         let selected = index.selection.paths(head.tip, || {
             tip_scans += 1;
-            with_snapshot(env, head, seconds, |s, control, _| {
+            with_snapshot(env, head, seconds, census_bytes, |s, control, _| {
                 let (tree, _) = census::commit(s, Id::from(head.tip.0))?;
                 census::select(s, tree, &index.counts.hot, control, &mut tip_trees)
             })
@@ -475,7 +495,7 @@ fn sweep(
         cursor = page.last().cloned();
         for repo in page {
             let mut index = indexes.remove(&repo).unwrap_or_default();
-            if let Err(error) = pass(env, &repo, &mut index, threshold, limits, seconds) {
+            if let Err(error) = pass(env, &repo, None, &mut index, threshold, limits, seconds) {
                 eprintln!("repository warm pass incomplete: {error}");
             }
             let cost = index.cost();
@@ -494,6 +514,47 @@ fn sweep(
     Ok(())
 }
 
+fn dispatch(
+    env: &Environment,
+    indexes: &mut BTreeMap<String, Index>,
+    threshold: u32,
+    limits: initial::Limits,
+    seconds: u64,
+    interval: u64,
+) -> Result<bool> {
+    let Some(claim) = Operation::new(5).enter(warm::Claim::next)? else {
+        return Ok(false);
+    };
+    let mut index = indexes.remove(&claim.repo).unwrap_or_default();
+    let pass = pass(
+        env,
+        &claim.repo,
+        Some(&claim),
+        &mut index,
+        threshold,
+        limits,
+        seconds,
+    );
+    let delay = if pass.is_ok() {
+        interval
+    } else {
+        interval.min(5)
+    };
+    Operation::new(5).enter(|| claim.finish(delay))?;
+    let cost = index.cost();
+    if !index.heads.is_empty() && cost <= RETAINED_BYTES {
+        let mut used = indexes.values().map(Index::cost).sum::<usize>();
+        while used + cost > RETAINED_BYTES {
+            let Some((_, evicted)) = indexes.pop_first() else {
+                break;
+            };
+            used -= evicted.cost();
+        }
+        indexes.insert(claim.repo, index);
+    }
+    pass.map(|_| true)
+}
+
 pub(super) fn run(
     env: &Environment,
     limits: initial::Limits,
@@ -509,8 +570,10 @@ pub(super) fn run(
         .as_ref()
         .filter(|_| std::env::var_os("GIT_RS_CACHE_S3_ENDPOINT").is_none())
         .map(CacheMaintenance::new);
+    let mut next_maintenance = Instant::now();
     loop {
-        if let Some(maintenance) = &maintenance
+        if Instant::now() >= next_maintenance
+            && let Some(maintenance) = &maintenance
             && let Err(error) = Operation::new(10).enter(|| -> Result<()> {
                 if let Some(lease) = maintenance.claim()? {
                     maintenance.expire_batch(&lease)?;
@@ -521,6 +584,18 @@ pub(super) fn run(
             })
         {
             eprintln!("repository warm cache reclamation incomplete: {error}");
+        }
+        if Instant::now() >= next_maintenance {
+            next_maintenance = Instant::now() + Duration::from_secs(interval);
+        }
+        if limits.adaptive {
+            match dispatch(env, &mut indexes, threshold, limits, seconds, interval) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => eprintln!("repository warm dispatch incomplete: {error}"),
+            }
+            thread::sleep(Duration::from_secs(1));
+            continue;
         }
         if let Err(error) = sweep(env, &mut indexes, threshold, limits, seconds) {
             eprintln!("repository warm pass incomplete: {error}");

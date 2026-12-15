@@ -1,0 +1,448 @@
+//! Reusable signed linear history. A bundle is an untrusted concatenation of
+//! independent local certificates, never a new signature over imported work.
+//! Membership, the expected path and permission come from the leased source.
+use super::{SourceAccess, batch::WriterProof, derive::Environment, memo::Profile};
+use crate::{
+    Result,
+    derived_cache::{
+        ArtifactKey, ArtifactKind, BlameArtifacts, BlameBuilds, BuildLimits, BuildLookup,
+        DerivedCache, KeyParts, Lookup, MAX_BODY_BYTES, MAX_CHUNK_BYTES,
+    },
+    invalid,
+    object_source::Source,
+};
+use git_rs_core::{
+    CapacityBudget, CapacityBuffer, Control, SnapshotSession, VerifiedObjectProvider,
+    blame::{
+        BlameRequest,
+        lineage::{BLOCK_LIMIT, INDEX_LIMIT, LocalBlock, LocalProjection, Replay},
+    },
+    porcelain::CompletePorcelain,
+};
+use std::sync::Arc;
+
+type Id = [u8; 20];
+const HEADER: usize = 28;
+const TAG: usize = 32;
+const TERMINAL: Id = [0; 20];
+const BUNDLE: ArtifactKind = ArtifactKind::CompleteMappingBatch;
+const BAD: &str = "invalid lineage certificate";
+const MAX_LAYERS: usize = 8;
+const EDGE: &str = "blame-transition-v1";
+const INDEX: &str = "blame-lineage-v1";
+const SPAN: &str = "blame-span-v1";
+
+pub(super) struct Bundle {
+    pub bytes: CapacityBuffer,
+    pub steps: usize,
+    pub linkable: bool,
+}
+
+pub(super) struct Store<'a> {
+    cache: &'a DerivedCache,
+    proof: &'a WriterProof,
+    source: &'a Arc<Source>,
+    principal: &'a str,
+    path: &'a [u8],
+    env: &'a Environment,
+    profile: Profile,
+}
+
+impl<'a> Store<'a> {
+    pub fn new(
+        env: &'a Environment,
+        source: &'a Arc<Source>,
+        principal: &'a str,
+        path: &'a [u8],
+    ) -> Result<Self> {
+        Ok(Self {
+            cache: env
+                .derived
+                .as_ref()
+                .ok_or_else(|| invalid("missing lineage cache"))?,
+            proof: env
+                .writer
+                .as_ref()
+                .ok_or_else(|| invalid("missing lineage writer"))?,
+            source,
+            principal,
+            path,
+            env,
+            profile: Profile::verified(&env.options, env.resources)?,
+        })
+    }
+    fn key(&self, commit: &Id, kind: &str) -> Result<ArtifactKey> {
+        let snapshot = &self.source.snapshot;
+        ArtifactKey::new(KeyParts {
+            repository: snapshot.id.as_bytes(),
+            security: self.principal.as_bytes(),
+            object_format: "sha1",
+            kind,
+            inputs: &[&snapshot.storage_epoch.to_be_bytes(), commit, self.path],
+            options: self.env.options.canonical_bytes(),
+            representation: "linear-myers-v1",
+            producer: &self.profile.id,
+        })
+    }
+    fn access(&self, commit: &Id, kind: &str) -> Result<Arc<SourceAccess>> {
+        Ok(Arc::new(SourceAccess {
+            source: self.source.clone(),
+            key: self.key(commit, kind)?,
+        }))
+    }
+    pub fn boundary(&self, ids: &[Id]) -> Result<Option<usize>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let keys = ids
+            .iter()
+            .map(|id| self.key(id, EDGE))
+            .collect::<Result<Vec<_>>>()?;
+        self.cache
+            .first_ready_hint(&keys.iter().collect::<Vec<_>>())
+    }
+    /// Only physically produced projections can enter this signing path.
+    pub fn append_projection(
+        &self,
+        wire: &mut CapacityBuffer,
+        projection: LocalProjection,
+        control: &Control,
+    ) -> Result<()> {
+        let bytes = projection.bytes();
+        let id = bytes[4..24].try_into()?;
+        let key = self.key(&id, INDEX)?;
+        let start = wire.as_slice().len();
+        let next = projection.next().map_or(TERMINAL, |v| v.commit);
+        for field in [
+            &(bytes.len() as u32).to_be_bytes()[..],
+            &(projection.steps() as u32).to_be_bytes(),
+            &next,
+            bytes,
+        ] {
+            wire.extend_controlled(field, MAX_BODY_BYTES, control)?;
+        }
+        let tag = self
+            .proof
+            .lineage_tag(&key, &wire.as_slice()[start..], control)?;
+        wire.extend_controlled(&tag, MAX_BODY_BYTES, control)?;
+        // A completed span is an optional shortcut across multiple durable
+        // edge records. It carries the original projection certificate. Never
+        // use it as evidence that the endpoint itself is warm.
+        if projection.steps() >= 256 && bytes.len() <= BLOCK_LIMIT && next != TERMINAL {
+            let access = self.access(&id, SPAN)?;
+            self.source.check()?;
+            if let Lookup::Claimed(claim) = self.cache.get_or_claim(&access.key, access.clone())? {
+                self.cache
+                    .publish(&claim, access.as_ref(), &wire.as_slice()[start..])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save(
+        &self,
+        id: &Id,
+        block: &LocalBlock,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<()> {
+        let access = self.access(id, EDGE)?;
+        let bytes = block.bytes();
+        if bytes.get(4..24) != Some(id.as_slice()) || bytes.len() > BLOCK_LIMIT {
+            return Err(invalid(BAD));
+        }
+        let mut out = budget.buffer(bytes.len() + HEADER + TAG)?;
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes())?;
+        out.extend_from_slice(&(block.steps() as u32).to_be_bytes())?;
+        out.extend_from_slice(&block.next().map_or(TERMINAL, |l| l.commit))?;
+        out.extend_controlled(bytes, BLOCK_LIMIT + HEADER, control)?;
+        let tag = self
+            .proof
+            .lineage_tag(&access.key, out.as_slice(), control)?;
+        out.extend_from_slice(&tag)?;
+        self.source.check()?;
+        match self.cache.get_or_claim(&access.key, access.clone())? {
+            Lookup::Claimed(claim) => {
+                if !self
+                    .cache
+                    .publish(&claim, access.as_ref(), out.as_slice())?
+                {
+                    return Err(invalid("lineage block not confirmed"));
+                }
+            }
+            Lookup::Pending => return Err(invalid("lineage block publication pending")),
+            Lookup::Hit(payload) => {
+                payload.with_bytes(|frame| self.verify(id, frame, control).map(|_| ()))?;
+            }
+        }
+        self.source.check()
+    }
+    fn verify<'b>(
+        &self,
+        id: &Id,
+        frame: &'b [u8],
+        control: &Control,
+    ) -> Result<(&'b [u8], Id, usize)> {
+        if !(HEADER + TAG..=MAX_BODY_BYTES).contains(&frame.len()) {
+            return Err(invalid(BAD));
+        }
+        let (data, tag) = frame.split_at(frame.len() - TAG);
+        let projection = data.get(HEADER..HEADER + 4) == Some(b"GLP1");
+        if !openssl::memcmp::eq(
+            &self.proof.lineage_tag(
+                &self.key(id, if projection { INDEX } else { EDGE })?,
+                data,
+                control,
+            )?,
+            tag,
+        ) {
+            return Err(invalid(BAD));
+        }
+        let steps = u32::from_be_bytes(data[4..8].try_into()?) as usize;
+        if steps == 0
+            || frame_len(data)? != frame.len()
+            || data.get(HEADER + 4..HEADER + 24) != Some(id.as_slice())
+        {
+            return Err(invalid(BAD));
+        }
+        Ok((&data[HEADER..], data[8..28].try_into()?, steps))
+    }
+    pub fn load(
+        &self,
+        id: &Id,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<Option<(CapacityBuffer, Id, usize)>> {
+        if let Some(span) = self.record(id, SPAN, budget, control)? {
+            return Ok(Some(span));
+        }
+        self.record(id, EDGE, budget, control)
+    }
+    fn record(
+        &self,
+        id: &Id,
+        kind: &str,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<Option<(CapacityBuffer, Id, usize)>> {
+        let access = self.access(id, kind)?;
+        let Some(payload) = self.cache.get_verified(&access.key, access.clone())? else {
+            return Ok(None);
+        };
+        let loaded = payload.with_bytes(|frame| {
+            let Ok((block, next, steps)) = self.verify(id, frame, control) else {
+                control.check()?;
+                return Ok(None);
+            };
+            let magic = if kind == SPAN { b"GLP1" } else { b"GLN1" };
+            if !block.starts_with(magic) || block.len() > BLOCK_LIMIT {
+                return Ok(None);
+            }
+            let mut out = budget.buffer(frame.len())?;
+            out.extend_controlled(frame, BLOCK_LIMIT + HEADER + TAG, control)?;
+            Ok(Some((out, next, steps)))
+        })?;
+        if loaded.is_none()
+            && let Some(bad) = payload.identity()
+        {
+            self.cache.invalidate(&access.key, bad)?;
+        }
+        self.source.check()?;
+        Ok(loaded)
+    }
+    pub fn bundle(
+        &self,
+        id: &Id,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<Option<Bundle>> {
+        let artifacts = BlameArtifacts::new(self.cache);
+        let mut wire = budget.buffer(0)?;
+        let mut cursor = *id;
+        let mut steps = 0usize;
+        let mut roots = Vec::new();
+        // Only a signed continuation can select a base. Bound the depth and
+        // cumulative bytes even if an old root disappeared during recovery.
+        for depth in 1..=MAX_LAYERS {
+            let access = self.access(&cursor, INDEX)?;
+            let Some(blob) = artifacts.get_verified(&access.key, BUNDLE, access.clone())? else {
+                break;
+            };
+            if let Some(payload) = blob.payload_id() {
+                roots.push((access.clone(), payload.to_owned()));
+            }
+            let start = wire.as_slice().len();
+            blob.with_chunks(|parts| {
+                for part in parts {
+                    wire.extend_controlled(part, MAX_BODY_BYTES, control)?;
+                }
+                Ok(())
+            })?;
+            let mut part = &wire.as_slice()[start..];
+            if part.is_empty() {
+                break;
+            }
+            let valid = (|| -> Result<()> {
+                while !part.is_empty() {
+                    control.check()?;
+                    let (frame, rest) = part
+                        .split_at_checked(frame_len(part)?)
+                        .ok_or_else(|| invalid(BAD))?;
+                    let (_, next, n) = self.verify(&cursor, frame, control)?;
+                    steps = steps.checked_add(n).ok_or_else(|| invalid(BAD))?;
+                    cursor = next;
+                    part = rest;
+                    if cursor == TERMINAL && !part.is_empty() {
+                        return Err(invalid(BAD));
+                    }
+                }
+                Ok(())
+            })();
+            if valid.is_err() {
+                break;
+            }
+            if cursor == TERMINAL {
+                self.source.check()?;
+                return Ok(Some(Bundle {
+                    bytes: wire,
+                    steps,
+                    linkable: self.cache.persistent() && depth < MAX_LAYERS,
+                }));
+            }
+        }
+        control.check()?;
+        self.source.check()?;
+        for (access, payload) in roots {
+            self.cache.invalidate(&access.key, &payload)?;
+        }
+        Ok(None)
+    }
+    fn replay<'b>(
+        &self,
+        id: Id,
+        wire: &'b [u8],
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<Replay<'b>> {
+        let mut replay = Replay::new(id, control, budget);
+        let mut expected = id;
+        let mut bytes = wire;
+        while !bytes.is_empty() {
+            let (frame, rest) = bytes
+                .split_at_checked(frame_len(bytes)?)
+                .ok_or_else(|| invalid(BAD))?;
+            let (block, next, steps) = self.verify(&expected, frame, control)?;
+            let before = replay.steps();
+            if replay.authenticated(block)?.map_or(TERMINAL, |l| l.commit) != next
+                || replay.steps() - before != steps
+                || (next == TERMINAL) != rest.is_empty()
+            {
+                return Err(invalid(BAD));
+            }
+            expected = next;
+            bytes = rest;
+        }
+        self.source.check()?;
+        Ok(replay)
+    }
+    pub fn render<P: VerifiedObjectProvider>(
+        &self,
+        session: &SnapshotSession<P>,
+        id: Id,
+        wire: &[u8],
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<CompletePorcelain> {
+        let result = self.replay(id, wire, budget, control)?.render(
+            session,
+            BlameRequest {
+                commit: &gix::ObjectId::from(id),
+                path: self.path,
+            },
+        )?;
+        self.source.check()?;
+        Ok(result)
+    }
+    pub fn publish(&self, id: &Id, bytes: &[u8], control: &Control) -> Result<()> {
+        let access = self.access(id, INDEX)?;
+        let seconds = control.remaining().as_secs().min(300) as i32;
+        if seconds < 2 {
+            return Err(invalid("insufficient lineage publication time"));
+        }
+        let BuildLookup::Claimed(build) = BlameBuilds::new(self.cache).claim(
+            &access.key,
+            access.clone(),
+            BuildLimits {
+                hard_seconds: seconds,
+                lease_seconds: seconds.min(15),
+            },
+        )?
+        else {
+            return Err(invalid("lineage publication busy"));
+        };
+        let artifacts = BlameArtifacts::new(self.cache);
+        build.run_with_renewal(|_| {
+            let mut chunks = Vec::new();
+            for part in bytes.chunks(MAX_CHUNK_BYTES) {
+                control.check()?;
+                chunks.push(
+                    artifacts
+                        .stage_chunk(&build, part)?
+                        .ok_or_else(|| invalid("lineage chunk unavailable"))?,
+                );
+            }
+            if !artifacts.publish(&build, BUNDLE, &chunks)? {
+                return Err(invalid("lineage publication not confirmed"));
+            }
+            Ok(())
+        })?;
+        self.source.check()
+    }
+}
+
+fn frame_len(bytes: &[u8]) -> Result<usize> {
+    let len = u32::from_be_bytes(bytes.get(..4).ok_or_else(|| invalid(BAD))?.try_into()?) as usize;
+    if len > INDEX_LIMIT {
+        return Err(invalid(BAD));
+    }
+    Ok(HEADER + len + TAG)
+}
+
+pub(super) fn lookup<P: VerifiedObjectProvider>(
+    env: &Environment,
+    source: &Arc<Source>,
+    principal: &str,
+    query: &super::Request,
+    session: &SnapshotSession<P>,
+    budget: &CapacityBudget,
+    control: &Control,
+) -> Result<Option<super::Bytes>> {
+    let store = Store::new(env, source, principal, query.path())?;
+    let id = query.commit.0;
+    let Some(wire) = super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
+        store.bundle(&id, budget, control)
+    })?
+    .flatten() else {
+        return Ok(None);
+    };
+    let render = || -> Result<super::Bytes> {
+        let replay = store.replay(id, wire.bytes.as_slice(), budget, control)?;
+        let request = BlameRequest {
+            commit: &gix::ObjectId::from(id),
+            path: query.path(),
+        };
+        Ok(match query.groups {
+            Some(selection) => super::Bytes::Groups(replay.groups(session, request, selection)?),
+            None => super::Bytes::Local(replay.render(session, request)?),
+        })
+    };
+    match render() {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if super::codec_runtime_failure(e.as_ref()) => Err(e),
+        Err(_) => {
+            control.check()?;
+            source.check()?;
+            Ok(None)
+        }
+    }
+}

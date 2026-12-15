@@ -172,10 +172,85 @@ BEGIN
             principal=p_principal AND storage_epoch=p_epoch AND branch=p_branch AND oid=p_tip)
        OR EXISTS (SELECT FROM git_rs.repository_leases WHERE repo_id=p_repo AND exclusive AND expires_at>clock_timestamp())
        OR EXISTS (SELECT FROM git_rs.warm_reader_holds h JOIN git_rs.repository_leases l ON l.id=h.lease_id
-           WHERE h.worker=session_user AND h.slot=0 AND l.expires_at>clock_timestamp()) THEN RETURN NULL; END IF;
+            WHERE h.worker=session_user AND h.slot=0 AND l.repo_id=p_repo AND l.expires_at>clock_timestamp()) THEN RETURN NULL; END IF;
     INSERT INTO git_rs.repository_leases VALUES (p_lease,p_repo,false,clock_timestamp()+make_interval(secs=>p_seconds));
     INSERT INTO git_rs.warm_reader_holds VALUES (p_lease,session_user,0,p_principal,p_branch,p_path);
     RETURN p_repo;
 END;
 $$;
 REVOKE ALL ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer) FROM PUBLIC;
+
+-- repositories.generation is the transactional event sequence. A push already
+-- advances it with refs. Independent consumers track their own acknowledged
+-- generation. No trigger, cache connection, or notification on the push path.
+CREATE TABLE IF NOT EXISTS git_rs.warm_progress (
+    worker name NOT NULL REFERENCES git_rs.warm_repositories(worker) ON DELETE CASCADE,
+    repo_id uuid NOT NULL REFERENCES git_rs.repositories(id) ON DELETE CASCADE,
+    observed bigint NOT NULL,
+    principal text NOT NULL,
+    due timestamptz NOT NULL,
+    claim uuid,
+    lease_until timestamptz NOT NULL,
+    PRIMARY KEY (worker,repo_id)
+);
+REVOKE ALL ON git_rs.warm_progress FROM PUBLIC;
+
+CREATE OR REPLACE VIEW git_rs.warm_due AS
+SELECT DISTINCT s.repo_id,s.generation,s.principal,
+       (p.observed IS DISTINCT FROM s.generation OR p.principal IS DISTINCT FROM s.principal) AS dirty,
+       p.due
+FROM git_rs.warm_repository_heads s
+LEFT JOIN git_rs.warm_progress p ON p.worker=session_user AND p.repo_id=s.repo_id
+WHERE (p.claim IS NULL OR p.lease_until<=statement_timestamp())
+  AND (p.observed IS DISTINCT FROM s.generation OR p.principal IS DISTINCT FROM s.principal
+       OR p.due<=statement_timestamp());
+REVOKE ALL ON git_rs.warm_due FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION git_rs.warm_claim(p_token uuid) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE item record; result uuid;
+BEGIN
+    IF p_token IS NULL THEN RAISE EXCEPTION 'missing warm token'; END IF;
+    FOR item IN SELECT * FROM git_rs.warm_due ORDER BY dirty DESC,due NULLS FIRST,repo_id LIMIT 128 LOOP
+        INSERT INTO git_rs.warm_progress AS p(worker,repo_id,observed,principal,due,claim,lease_until)
+        VALUES(session_user,item.repo_id,item.generation,item.principal,clock_timestamp(),p_token,
+               clock_timestamp()+interval '330 seconds')
+        ON CONFLICT(worker,repo_id) DO UPDATE
+        SET observed=EXCLUDED.observed,principal=EXCLUDED.principal,claim=EXCLUDED.claim,
+            lease_until=EXCLUDED.lease_until,due=EXCLUDED.due
+        WHERE (p.claim IS NULL OR p.lease_until<=clock_timestamp())
+          AND (p.observed<>EXCLUDED.observed OR p.principal<>EXCLUDED.principal OR p.due<=clock_timestamp())
+        RETURNING repo_id INTO result;
+        IF FOUND THEN RETURN result; END IF;
+    END LOOP;
+    RETURN NULL;
+END;
+$$;
+
+-- A newer publication is not acknowledged by a stale consumer. Source leases
+-- remain separate, repository-local and subject to live ACL verification.
+CREATE OR REPLACE FUNCTION git_rs.warm_renew(p_repo uuid,p_token uuid) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    WITH updated AS (
+        UPDATE git_rs.warm_progress p SET lease_until=clock_timestamp()+interval '330 seconds'
+        WHERE p.worker=session_user AND p.repo_id=p_repo AND p.claim=p_token AND p.lease_until>clock_timestamp()
+          AND EXISTS (SELECT FROM git_rs.warm_repository_heads h WHERE h.repo_id=p.repo_id
+                      AND h.generation=p.observed AND h.principal=p.principal)
+        RETURNING 1
+    ) SELECT EXISTS (SELECT FROM updated);
+$$;
+
+CREATE OR REPLACE FUNCTION git_rs.warm_finish(p_repo uuid,p_token uuid,p_delay integer) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    WITH updated AS (
+        UPDATE git_rs.warm_progress p SET claim=NULL,due=clock_timestamp()+make_interval(secs=>p_delay)
+        WHERE p.worker=session_user AND p.repo_id=p_repo AND p.claim=p_token AND p.lease_until>clock_timestamp()
+          AND p_delay BETWEEN 1 AND 3600 RETURNING 1
+    ) SELECT EXISTS (SELECT FROM updated);
+$$;
+CREATE OR REPLACE FUNCTION git_rs.warm_pending() RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (SELECT FROM git_rs.warm_due WHERE dirty);
+$$;
+REVOKE ALL ON FUNCTION git_rs.warm_claim(uuid),git_rs.warm_renew(uuid,uuid),
+    git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending() FROM PUBLIC;

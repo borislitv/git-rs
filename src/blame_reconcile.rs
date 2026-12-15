@@ -63,16 +63,31 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
         None
     };
     ProducerVersion::verified()?;
-    let config = CacheConfig::from_env()?;
+    let mut config = CacheConfig::from_env()?;
+    if let Some(limits) = initial.filter(|l| l.adaptive) {
+        if !discover {
+            return Err(invalid("adaptive limits require repository discovery"));
+        }
+        config.memory_bytes = (limits.range_bytes / 8).min(1 << 30);
+        config.validate()?;
+        eprintln!(
+            "warm_limits lanes={} job_bytes={} source_bytes={} cache_bytes={}",
+            limits.lanes, limits.bytes, limits.range_bytes, config.memory_bytes
+        );
+    }
     let key_file = std::env::var_os("GIT_RS_BLAME_CHECKPOINT_KEY_FILE")
         .ok_or_else(|| invalid("warm reconciliation requires a protected blame signing file"))?;
     let writer = WriterProof::load(&config, Path::new(&key_file))?;
     let env = derive::Environment {
         store: Store::from_env()?,
-        files: Arc::new(Cache::source(
-            initial.map_or(32 * 1024 * 1024, |limits| limits.range_bytes),
-            resources == ResourceProfile::LargeV1,
-        )),
+        files: Arc::new(if let Some(limits) = initial.filter(|l| l.adaptive) {
+            Cache::dense(limits.range_bytes)
+        } else {
+            Cache::source(
+                initial.map_or(32 * 1024 * 1024, |limits| limits.range_bytes),
+                resources == ResourceProfile::LargeV1,
+            )
+        }),
         derived: Some(DerivedCache::open(config)?),
         writer: Some(writer),
         observer: None,

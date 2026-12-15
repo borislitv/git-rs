@@ -154,6 +154,22 @@ impl RenderOrigin<'_> {
         group: Option<u32>,
         bytes: &[u8],
     ) -> Result<(), BlameError> {
+        self.header(writer, source, target, group)?;
+        writer.write(b"\t")?;
+        writer.write(bytes)?;
+        if !bytes.ends_with(b"\n") {
+            writer.write(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn header(
+        &self,
+        writer: &mut ChunkWriter<'_>,
+        source: u32,
+        target: u32,
+        group: Option<u32>,
+    ) -> Result<(), BlameError> {
         write_oid(writer, self.commit)?;
         writer.write(b" ")?;
         write_number(
@@ -184,13 +200,94 @@ impl RenderOrigin<'_> {
         }
         writer.write(b"filename ")?;
         write_path(writer, self.path, writer.control)?;
-        writer.write(b"\n\t")?;
-        writer.write(bytes)?;
-        if !bytes.ends_with(b"\n") {
-            writer.write(b"\n")?;
-        }
-        Ok(())
+        writer.write(b"\n")
     }
+}
+
+/// A sealed group selection is a separate representation, never eligible for
+/// complete-porcelain publication. The full verified blob pins the v1 digest.
+pub struct IndexedGroups {
+    headers: CompletePorcelain,
+    blob: crate::objects::VerifiedObject,
+}
+
+impl IndexedGroups {
+    pub fn headers(&self) -> impl Iterator<Item = &[u8]> {
+        self.headers.chunks()
+    }
+    pub fn header_bytes(&self) -> u64 {
+        self.headers.len()
+    }
+    pub fn blob(&self) -> &[u8] {
+        self.blob.as_slice()
+    }
+}
+
+pub(crate) fn indexed_groups<'a>(
+    blob: crate::objects::VerifiedObject,
+    groups: impl Iterator<Item = (RenderOrigin<'a>, u32, u32)>,
+    (first, last): (u32, u32),
+    control: &Control,
+    budget: &CapacityBudget,
+) -> Result<IndexedGroups, BlameError> {
+    if first == 0 || last < first {
+        return Err(BlameError::InvalidRequest);
+    }
+    let mut writer = ChunkWriter::new(budget, control, MAX_BODY_BYTES)?;
+    let mut target = 0;
+    for (origin, source, count) in groups {
+        control.check()?;
+        if target >= last {
+            break;
+        }
+        if target + count >= first {
+            origin.header(&mut writer, source, target, Some(count))?;
+        }
+        target += count;
+    }
+    control.check()?;
+    ProducerVersion::verified()?;
+    Ok(IndexedGroups {
+        headers: writer.body,
+        blob,
+    })
+}
+
+/// Render a complete ordered partition with the ordinary NativeRootV1 encoder.
+/// The caller has verified the signed transitions and resolved every interval.
+pub(crate) fn indexed_body<'a>(
+    blob: &[u8],
+    groups: impl Iterator<Item = (RenderOrigin<'a>, u32, u32)>,
+    control: &Control,
+    budget: &CapacityBudget,
+) -> Result<CompletePorcelain, BlameError> {
+    let mut writer = ChunkWriter::new(budget, control, MAX_BODY_BYTES)?;
+    let mut cursor = 0;
+    let mut target = 0;
+    for (origin, start, count) in groups {
+        for i in 0..count {
+            control.check()?;
+            if cursor >= blob.len() {
+                return Err(BlameError::Corrupt("lineage exceeds target"));
+            }
+            let end = line_end(blob, cursor, control)?;
+            origin.line(
+                &mut writer,
+                start + i,
+                target,
+                (i == 0).then_some(count),
+                &blob[cursor..end],
+            )?;
+            cursor = end;
+            target += 1;
+        }
+    }
+    if cursor != blob.len() {
+        return Err(BlameError::Corrupt("lineage does not cover target"));
+    }
+    control.check()?;
+    ProducerVersion::verified()?;
+    Ok(writer.body)
 }
 
 pub(crate) fn replacement_body(
