@@ -381,7 +381,12 @@ pub struct CapacityBudget {
 struct CapacityState {
     limit: usize,
     used: usize,
+    parent: Option<CapacityReservation>,
 }
+
+// Small, short-lived line allocations in separate diff lanes must not all
+// serialize on the job mutex. The job still admits every byte before use.
+const CHARGE_PAGE: usize = 256 << 10;
 
 impl CapacityBudget {
     /// Whether both handles admit storage against the same live budget state.
@@ -392,8 +397,24 @@ impl CapacityBudget {
 
     pub fn new(limit: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(CapacityState { limit, used: 0 })),
+            inner: Arc::new(Mutex::new(CapacityState {
+                limit,
+                used: 0,
+                parent: None,
+            })),
         }
+    }
+
+    /// Private child for a lane's scratch only. Never pass it to the shared
+    /// decoder: identity and pins there must still refer to the job itself.
+    pub(crate) fn batched(&self) -> Result<Self, CapacityError> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(CapacityState {
+                limit: usize::MAX,
+                used: 0,
+                parent: Some(self.reservation(0)?),
+            })),
+        })
     }
     pub fn used(&self) -> usize {
         self.inner.lock().unwrap().used
@@ -403,11 +424,27 @@ impl CapacityBudget {
         if bytes > state.limit - state.used {
             return Err(CapacityError::Exhausted);
         }
-        state.used += bytes;
+        let next = state.used + bytes;
+        if let Some(parent) = &mut state.parent
+            && next > parent.charged
+        {
+            let rounded = next.checked_next_multiple_of(CHARGE_PAGE).unwrap_or(next);
+            parent.resize(rounded).or_else(|_| parent.resize(next))?;
+        }
+        state.used = next;
         Ok(())
     }
     fn release(&self, bytes: usize) {
-        self.inner.lock().unwrap().used -= bytes;
+        let mut state = self.inner.lock().unwrap();
+        state.used -= bytes;
+        let used = state.used;
+        if let Some(parent) = &mut state.parent
+            && (used == 0 || parent.charged - used >= 2 * CHARGE_PAGE)
+        {
+            parent
+                .resize(used.next_multiple_of(CHARGE_PAGE))
+                .expect("shrinking never needs admission");
+        }
     }
 
     /// Admit external backing storage without allocating that storage. Reserve a
@@ -437,6 +474,30 @@ impl CapacityBudget {
         owner.reservation.resize(actual)?;
         Ok(owner)
     }
+}
+
+#[test]
+fn batched_scratch_never_spends_another_lanes_reservation() {
+    let job = CapacityBudget::new(CHARGE_PAGE * 3 + 7);
+    let first = job.batched().unwrap();
+    let second = job.batched().unwrap();
+    let mut a = first.reservation(1).unwrap();
+    let b = second.reservation(CHARGE_PAGE * 2 + 7).unwrap();
+    assert_eq!(job.used(), CHARGE_PAGE * 3 + 7);
+    a.resize(CHARGE_PAGE).unwrap();
+    assert!(matches!(
+        a.resize(CHARGE_PAGE + 1),
+        Err(CapacityError::Exhausted)
+    ));
+    assert_eq!(first.used(), CHARGE_PAGE);
+    drop(second);
+    assert!(job.reservation(1).is_err());
+    drop(b);
+    a.resize(CHARGE_PAGE * 3).unwrap();
+    a.resize(1).unwrap();
+    assert_eq!(job.used(), CHARGE_PAGE);
+    drop(a);
+    assert_eq!(job.used(), 0);
 }
 
 /// Move-only RAII admission for an externally owned allocation. Share the storage

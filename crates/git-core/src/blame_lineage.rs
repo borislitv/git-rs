@@ -7,7 +7,7 @@ use crate::porcelain::{
     CompletePorcelain, IndexedGroups, RenderOrigin, commit_metadata, indexed_body, indexed_groups,
 };
 use crate::storage::Map;
-use gix_diff::blob::{Algorithm, control, try_diff_bytes};
+use gix_diff::blob::{Algorithm, Diff, byte_input::OwnedByteInput, control};
 
 /// A standalone cache record includes a 28-byte envelope and a 32-byte MAC.
 pub const BLOCK_LIMIT: usize = (8 << 20) - 32 - 28;
@@ -138,6 +138,177 @@ struct Version {
     lines: u32,
 }
 
+/// A block walks backwards. The parent of one comparison is the child of the
+/// next one, so keep its line sequence and dictionary while this lane is live.
+/// No token or allocator state crosses the physical block boundary.
+struct WindowDiff<'a> {
+    input: OwnedByteInput,
+    allocations: control::Allocations,
+    cause: Arc<Cause>,
+    control: &'a Control,
+    prepared: Option<Id>,
+}
+
+impl<'a> WindowDiff<'a> {
+    fn new(budget: &CapacityBudget, control: &'a Control) -> Result<Self, BlameError> {
+        let cause = Arc::new(Cause::default());
+        let allocator = Arc::new(BlameAllocator {
+            budget: budget.batched()?,
+            control: control.clone(),
+            cause: cause.clone(),
+        });
+        Ok(Self {
+            input: OwnedByteInput::default(),
+            allocations: control::Allocations::new(allocator)
+                .map_err(|_| cause.get().unwrap_or(INVALID))?,
+            cause,
+            control,
+            prepared: None,
+        })
+    }
+
+    fn prepare(
+        input: &mut OwnedByteInput,
+        version: &Version,
+        check: &mut control::Check<'_>,
+    ) -> Result<(), Cancelled> {
+        let bytes = version.data.as_slice();
+        let ranges = control::try_line_ranges(bytes, check)?;
+        let len = ranges.len();
+        let (before, _) = input.sequences_mut();
+        before.clear();
+        control::try_reserve(before, len, check)?;
+        for (i, range) in ranges.into_iter().enumerate() {
+            if i.is_multiple_of(32) {
+                check(control::Checkpoint {
+                    stage: Stage::Tokenize,
+                    processed: i,
+                })?;
+            }
+            let line = &bytes[range];
+            // Same position from either end is just a hint. Require exact
+            // bytes including the terminator. Long lines use controlled interning.
+            let same = |j| {
+                input
+                    .after
+                    .get(j)
+                    .copied()
+                    .filter(|&t| input.interner[t] == line)
+            };
+            let hit = if line.len() <= 4096 {
+                same(i).or_else(|| input.after.len().checked_sub(len - i).and_then(same))
+            } else {
+                None
+            };
+            let token = match hit {
+                Some(token) => token,
+                None => input.try_intern(line, check)?,
+            };
+            input.sequences_mut().0.push(token);
+        }
+        Ok(())
+    }
+
+    fn edits(
+        &mut self,
+        old: &Version,
+        new: &Version,
+        out: &mut CapacityBuffer,
+    ) -> Result<bool, BlameError> {
+        let cause = &self.cause;
+        let allocations = &mut self.allocations;
+        let failed = |_: Cancelled| cause.get().unwrap_or(INVALID);
+        let mut poll = blame_cpu_poll(self.control);
+        let mut check = |event: control::Checkpoint| {
+            let mut tick = |stage| {
+                poll(stage).map_err(|stop| {
+                    cause.record(stop.into());
+                    Cancelled
+                })
+            };
+            if let Stage::BackingFreed { address } = event.stage {
+                allocations.freed(address);
+            }
+            tick(event.stage)?;
+            match event.stage {
+                Stage::Allocate => allocations.admit(event.processed),
+                Stage::Backing { old, new } => allocations.allocated(old, new, event.processed),
+                Stage::BackingOwned { address } => allocations.own(address, &mut |e| tick(e.stage)),
+                _ => Ok(()),
+            }
+        };
+        let input = &mut self.input;
+        match self.prepared {
+            None => Self::prepare(input, new, &mut check).map_err(failed)?,
+            Some(id) if id == new.link.blob => (),
+            Some(_) => return Err(INVALID),
+        }
+        let (before, after) = input.sequences_mut();
+        std::mem::swap(before, after);
+        Self::prepare(input, old, &mut check).map_err(failed)?;
+        self.prepared = Some(old.link.blob);
+        let additions = {
+            // Always run full Myers and line sliders, including unchanged context.
+            let diff = Diff::try_compute_with(
+                Algorithm::Myers,
+                &input.before,
+                &input.after,
+                input.interner.num_tokens(),
+                &mut check,
+            )
+            .and_then(|diff| diff.try_postprocess_lines(input, &mut check))
+            .map_err(failed)?;
+            let mut additions = false;
+            for h in diff.try_hunks(&mut check).map_err(failed)? {
+                self.control.check()?;
+                if BLOCK_LIMIT - out.as_slice().len() < 20 {
+                    return Err(BlameError::OutputTooLarge);
+                }
+                additions |= !h.after.is_empty();
+                for value in [h.before.start, h.before.end, h.after.start, h.after.end] {
+                    out.extend_from_slice(&value.to_be_bytes())?;
+                }
+            }
+            additions
+        };
+        // All scratch vectors are gone. Only the controlled input is retained.
+        allocations.begin_retention().map_err(failed)?;
+        input
+            .retain_backings(&mut |event| {
+                if let Stage::Retain { address } = event.stage {
+                    allocations.retain(address);
+                }
+                Ok(())
+            })
+            .map_err(failed)?;
+        allocations
+            .end_retention(&mut |event| {
+                poll(event.stage).map_err(|stop| {
+                    cause.record(stop.into());
+                    Cancelled
+                })
+            })
+            .map_err(failed)?;
+        Ok(additions)
+    }
+}
+
+impl Drop for WindowDiff<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.input.clear_with_control(&mut |event| {
+                if let Stage::BackingFreed { address } = event.stage {
+                    self.allocations.freed(address);
+                }
+                self.control.check().map_err(|_| Cancelled)
+            });
+            drop(std::mem::take(&mut self.input));
+            self.allocations
+                .clear_with_control(&mut |_| self.control.check().map_err(|_| Cancelled));
+        }
+    }
+}
+
 impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     fn version(&self, commit: &oid, path: &[u8]) -> Result<Option<Version>, BlameError> {
         let object = self.blame_commit(commit, self.blame_commit_header(commit)?)?;
@@ -211,6 +382,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         out.extend_from_slice(&new.link.commit)?;
         out.extend_from_slice(&new.link.blob)?;
         out.extend_from_slice(&new.lines.to_be_bytes())?;
+        let mut diff = WindowDiff::new(&self.capacity, &self.control)?;
         for i in 1..=steps {
             self.control.check()?;
             let old = match new.parent {
@@ -235,8 +407,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             out.extend_from_slice(&[0; 4])?;
             let edits = out.as_slice().len();
             let changed = if let Some(old) = &old {
-                old.link.blob != new.link.blob
-                    && self.edits(old.data.as_slice(), new.data.as_slice(), &mut out)?
+                old.link.blob != new.link.blob && diff.edits(old, &new, &mut out)?
             } else {
                 if new.lines > 0 {
                     out.extend_from_slice(&[0; 12])?;
@@ -270,47 +441,6 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             new = old.ok_or(INVALID)?;
         }
         Err(INVALID)
-    }
-
-    fn edits(&self, old: &[u8], new: &[u8], out: &mut CapacityBuffer) -> Result<bool, BlameError> {
-        let cause = Arc::new(Cause::default());
-        let allocator = Arc::new(BlameAllocator {
-            budget: self.capacity.clone(),
-            control: self.control.clone(),
-            cause: cause.clone(),
-        });
-        let failed = |_: Cancelled| cause.get().unwrap_or(INVALID);
-        let mut allocations = control::Allocations::new(allocator).map_err(failed)?;
-        let mut poll = blame_cpu_poll(&self.control);
-        let mut check = |event: control::Checkpoint| {
-            poll(event.stage).map_err(|stop| {
-                cause.record(stop.into());
-                Cancelled
-            })?;
-            match event.stage {
-                Stage::Allocate => allocations.admit(event.processed),
-                Stage::Backing { old, new } => allocations.allocated(old, new, event.processed),
-                Stage::BackingFreed { address } => {
-                    allocations.freed(address);
-                    Ok(())
-                }
-                _ => Ok(()),
-            }
-        };
-        let (_input, diff) =
-            try_diff_bytes(Algorithm::Myers, old, new, &mut check).map_err(failed)?;
-        let mut additions = false;
-        for h in diff.try_hunks(&mut check).map_err(failed)? {
-            self.control.check()?;
-            if BLOCK_LIMIT - out.as_slice().len() < 20 {
-                return Err(BlameError::OutputTooLarge);
-            }
-            additions |= !h.after.is_empty();
-            for value in [h.before.start, h.before.end, h.after.start, h.after.end] {
-                out.extend_from_slice(&value.to_be_bytes())?;
-            }
-        }
-        Ok(additions)
     }
 }
 

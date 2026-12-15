@@ -10,6 +10,65 @@ use git_rs_core::{BlameOptions, BlameRequest, CapacityBudget, Control, Porcelain
 use gix_object::Kind;
 
 #[test]
+fn shared_window_handles_shifts_long_lines_and_memory_pressure() {
+    use git_rs_core::blame::lineage::{BLOCK_LIMIT, Replay};
+    let path = b"rows";
+    let mut repo = Fixture::new();
+    let mut tip = None;
+    let mut rows: Vec<_> = (0..4096)
+        .map(|id| format!("row {id}\r\n").into_bytes())
+        .collect();
+    rows.insert(11, [vec![b'x'; 8207], vec![b'\n']].concat());
+    for step in 1..=12 {
+        match step {
+            2 => rows.insert(9, b"row 12\r\n".to_vec()),
+            3 => rows[12][8206] = b'y',
+            4 => rows[42] = b"row 43\r\n".to_vec(),
+            5 => {
+                rows.remove(2);
+            }
+            6 => rows[100..155].reverse(),
+            8 => rows.last_mut().unwrap().truncate(5),
+            9 => rows.insert(0, b"prefix\n".to_vec()),
+            10 => rows[12][8206] = b'x',
+            11 => rows[18] = b"\n".to_vec(),
+            _ => (),
+        }
+        tip = Some(repo.commit(
+            &[(path, &rows.concat(), "100644")],
+            tip.as_slice(),
+            step,
+            b"edit\n",
+            None,
+        ));
+    }
+    let tip = tip.unwrap();
+    let req = BlameRequest { commit: &tip, path };
+    let tight = CapacityBudget::new(BLOCK_LIMIT + (256 << 10));
+    let session = repo.session(tight.clone(), control());
+    assert!(matches!(
+        session.lineage_block(req, 64),
+        Err(BlameError::Capacity(_))
+    ));
+    drop(session);
+    assert_eq!(tight.used(), 0);
+
+    let expected = repo.native(tip, path);
+    let budget = CapacityBudget::new(64 << 20);
+    let control = control();
+    {
+        let session = repo.session(budget.clone(), control.clone());
+        let block = session.lineage_block(req, 64).unwrap().unwrap();
+        assert_eq!(block.steps(), 12);
+        let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
+        assert_eq!(replay.authenticated(block.bytes()).unwrap(), None);
+        let actual = replay.render(&session, req).unwrap();
+        assert!(actual.chunks().flatten().copied().eq(expected));
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn compact_spans_match_git_at_historical_tips() {
     use git_rs_core::blame::lineage::{LocalSpan, Replay};
     let path = b"file with spaces";
