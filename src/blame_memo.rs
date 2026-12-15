@@ -143,6 +143,7 @@ impl Profile {
             include_bytes!("blame_reconcile.rs").as_slice(),
             include_bytes!("blame_initial_warm.rs").as_slice(),
             include_bytes!("blame_lineage.rs").as_slice(),
+            include_bytes!("blame_hot.rs").as_slice(),
             include_bytes!("blame_lineage_warm.rs").as_slice(),
             include_bytes!("metadata_warm.rs").as_slice(),
             include_bytes!("blame_lookup.rs").as_slice(),

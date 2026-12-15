@@ -161,6 +161,13 @@ class Adaptive(Repository):
                     observed = http(metrics, '/metrics')[1]
                     require(b'git_rs_fixture_body_hits_total 10\n' in observed and
                             b'git_rs_fixture_work_completions{kind="foreground"} 0\n' in observed, 'group fallback')
+                    require(b'git_rs_blame_group_reuses_total 2\n' in observed,
+                            'distinct ranges should share one verified projection')
+                    self.groups(port, tip, HOT[0], '1,1')
+                    self.groups(port, tip, HOT[0])
+                    self.groups(port, base, HOT[1], '2,2')
+                    require(b'git_rs_blame_group_reuses_total 5\n' in http(metrics, '/metrics')[1],
+                            'historical and current projections should coexist')
                     self.grant('alice', 'none')
                     require(http(port, f'{self.path_prefix}/blame/{tip}?path=hot')[0] != 200, 'revoked result served')
             self.drain()

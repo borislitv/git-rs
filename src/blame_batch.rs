@@ -31,6 +31,8 @@ const MAGIC: &[u8; 8] = b"BLMSET01";
 /// rotation safely makes old snapshots misses. Never expose it in Debug/logs.
 #[derive(Clone)]
 pub struct WriterProof {
+    // Sharing ends at signer/configuration rotation, even in the same process.
+    pub(super) groups: std::sync::Arc<super::hot::Cache>,
     namespace: [u8; 36],
     writer: [u8; 36],
     key: PKey<Private>,
@@ -44,6 +46,7 @@ impl WriterProof {
             ));
         }
         Ok(Self {
+            groups: Default::default(),
             namespace: config.namespace.as_bytes().try_into()?,
             writer: config.owner.as_bytes().try_into()?,
             key: PKey::hmac(key)?,

@@ -154,7 +154,7 @@ impl RenderOrigin<'_> {
         group: Option<u32>,
         bytes: &[u8],
     ) -> Result<(), BlameError> {
-        self.header(writer, source, target, group)?;
+        self.header(writer, source, target, group, writer.control)?;
         writer.write(b"\t")?;
         writer.write(bytes)?;
         if !bytes.ends_with(b"\n") {
@@ -165,10 +165,11 @@ impl RenderOrigin<'_> {
 
     fn header(
         &self,
-        writer: &mut ChunkWriter<'_>,
+        writer: &mut impl Sink,
         source: u32,
         target: u32,
         group: Option<u32>,
+        control: &Control,
     ) -> Result<(), BlameError> {
         write_oid(writer, self.commit)?;
         writer.write(b" ")?;
@@ -195,11 +196,11 @@ impl RenderOrigin<'_> {
             writer.write(b"previous ")?;
             write_oid(writer, parent)?;
             writer.write(b" ")?;
-            write_path(writer, path, writer.control)?;
+            write_path(writer, path, control)?;
             writer.write(b"\n")?;
         }
         writer.write(b"filename ")?;
-        write_path(writer, self.path, writer.control)?;
+        write_path(writer, self.path, control)?;
         writer.write(b"\n")
     }
 }
@@ -241,7 +242,7 @@ pub(crate) fn indexed_groups<'a>(
             break;
         }
         if target + count >= first {
-            origin.header(&mut writer, source, target, Some(count))?;
+            origin.header(&mut writer, source, target, Some(count), control)?;
         }
         target += count;
     }
@@ -251,6 +252,110 @@ pub(crate) fn indexed_groups<'a>(
         headers: writer.body,
         blob,
     })
+}
+
+/// A process-local projection of a resolved partition. No blob, source handle,
+/// job control or signing input survives here. Offsets are exclusive ends in
+/// lines and bytes; a requested interval includes both whole boundary groups.
+pub struct GroupTable {
+    ends: crate::storage::ChargedVec<(u32, u32)>,
+    headers: CapacityBuffer,
+}
+
+impl GroupTable {
+    pub(crate) fn build<'a>(
+        groups: impl ExactSizeIterator<Item = (RenderOrigin<'a>, u32, u32)> + Clone,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<Self, BlameError> {
+        // Measure with the same encoder so a large table never needs two
+        // simultaneous header buffers and quoting cannot defeat the bound.
+        struct Size(usize);
+        impl Sink for Size {
+            fn write(&mut self, bytes: &[u8]) -> Result<(), BlameError> {
+                if bytes.len() > MAX_BODY_BYTES - self.0 {
+                    return Err(BlameError::OutputTooLarge);
+                }
+                self.0 += bytes.len();
+                Ok(())
+            }
+        }
+        let mut ends = crate::storage::ChargedVec::new(budget.clone(), groups.len())
+            .map_err(|e| source_error(e.as_ref()))?;
+        let mut size = Size(0);
+        let mut target = 0u32;
+        for (origin, source, count) in groups.clone() {
+            control.check()?;
+            origin.header(&mut size, source, target, Some(count), control)?;
+            target += count;
+            ends.push((target, size.0 as u32), control)
+                .map_err(|e| source_error(e.as_ref()))?;
+        }
+        let mut writer = FlatWriter::new(size.0, budget, control)?;
+        target = 0;
+        for (origin, source, count) in groups {
+            control.check()?;
+            origin.header(&mut writer, source, target, Some(count), control)?;
+            target += count;
+        }
+        Ok(Self {
+            ends,
+            headers: writer.data,
+        })
+    }
+
+    pub fn select(&self, (first, last): (u32, u32)) -> &[u8] {
+        if first == 0 || last < first {
+            return &[];
+        }
+        let ends = self.ends.as_slice();
+        let start = ends.partition_point(|&(line, _)| line < first);
+        let after = (ends.partition_point(|&(line, _)| line < last) + 1).min(ends.len());
+        let offset = |i: usize| if i == 0 { 0 } else { ends[i - 1].1 as usize };
+        &self.headers.as_slice()[offset(start)..offset(after)]
+    }
+}
+
+#[test]
+fn table_boundaries_and_admission() {
+    use std::time::{Duration, Instant};
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let id = gix_hash::ObjectId::from([9; 20]);
+    let groups = || {
+        [(4, 3), (9, 2), (15, 1)].into_iter().map(|(start, count)| {
+            (
+                RenderOrigin {
+                    commit: &id,
+                    metadata: b"author a\n",
+                    path: b"quoted\tfile",
+                    previous: Some((&id, b"previous")),
+                    boundary: false,
+                },
+                start,
+                count,
+            )
+        })
+    };
+    let small = CapacityBudget::new(100);
+    assert!(GroupTable::build(groups(), &small, &control).is_err());
+    assert_eq!(small.used(), 0);
+    let budget = CapacityBudget::new(1024 * 1024);
+    let table = GroupTable::build(groups(), &budget, &control).unwrap();
+    assert_eq!(table.select((1, 1)), table.select((3, 3)));
+    assert_ne!(table.select((3, 3)), table.select((4, 4)));
+    assert_eq!(
+        table.select((3, 4)),
+        [table.select((1, 1)), table.select((5, 5))].concat()
+    );
+    assert!(table.select((7, u32::MAX)).is_empty());
+    assert_eq!(
+        table.select((1, u32::MAX)),
+        [table.select((1, 5)), table.select((6, 6))].concat()
+    );
+    drop(table);
+    assert_eq!(budget.used(), 0);
+    control.cancel();
+    assert!(GroupTable::build(groups(), &budget, &control).is_err());
 }
 
 /// Render a complete ordered partition with the ordinary NativeRootV1 encoder.
