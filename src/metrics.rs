@@ -393,7 +393,24 @@ pub(crate) fn blame_segment_work([edges, lanes, cpu_ns, cpu_samples, capacity]: 
     SEGMENT_CAPACITY_MAX.fetch_max(capacity, Ordering::Relaxed);
 }
 
+static GROUP_REUSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn blame_group_reuse() {
+    GROUP_REUSES.fetch_add(1, Ordering::Relaxed);
+}
+
 fn render_blame_segments(output: &mut String) {
+    header(
+        output,
+        "git_rs_blame_group_reuses_total",
+        "Reader-local group table selections after source preflight.",
+        "counter",
+    );
+    writeln!(
+        output,
+        "git_rs_blame_group_reuses_total {}",
+        GROUP_REUSES.load(Ordering::Relaxed)
+    )
+    .unwrap();
     let total = "git_rs_blame_segment_stage_total";
     let seconds = "git_rs_blame_segment_stage_seconds_sum";
     let active = "git_rs_blame_segment_stage_active";

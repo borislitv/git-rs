@@ -50,6 +50,15 @@ pub(super) fn send(
         "HTTP/1.1 200 OK\r\nContent-Type: {MEDIA}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     )?;
     let mut groups = Groups::new(stream, selection, &query.commit().hex(), query.path());
+    if let Some((headers, digest)) = body.resident_groups() {
+        for part in headers.chunks(32 * 1024) {
+            crate::process::check_operation()?;
+            groups.out.write_all(part)?;
+        }
+        body.check()?;
+        groups.complete(digest)?;
+        return body.check();
+    }
     if let Some(index) = body.groups() {
         for chunk in index.headers() {
             crate::process::check_operation()?;
@@ -130,12 +139,17 @@ impl<W: Write> Groups<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    fn finish(self) -> io::Result<()> {
         if !matches!(self.part, Part::Header) || !self.header.is_empty() {
             return Err(io::Error::other("incomplete sealed blame"));
         }
+        let digest = self.digest.clone().finish();
+        self.complete(digest)
+    }
+
+    fn complete(mut self, digest: [u8; 32]) -> io::Result<()> {
         self.out.write_all(b"end\n")?;
-        self.out.write_all(&self.digest.finish())?;
+        self.out.write_all(&digest)?;
         self.out.finish()?.flush()
     }
 }

@@ -581,7 +581,8 @@ fn serving_exposition_has_fixed_cardinality_and_fits_with_full_width_samples() {
             max_bytes += identity.len() + width + 2; // separating space and newline
         }
     }
-    assert_eq!(series.len(), 1048, "serving metric series changed");
+    assert!(series.contains("git_rs_blame_group_reuses_total"));
+    assert_eq!(series.len(), 1049, "serving metric series changed");
     assert!(
         max_bytes <= 96 * 1024,
         "maximum exposition size is {max_bytes} bytes"

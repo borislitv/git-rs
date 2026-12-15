@@ -69,6 +69,10 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.5** reuses verified group headers across ranges on the same reader.
+The first request still verifies the signed lineage and the full blob. Upgrade
+readers and warmers together and rewarm the new producer. No schema change.
+
 **0.1.4** fixes adaptive blame attribution around repeated lines before a shared
 tail. Versions 0.1.2 and 0.1.3 can assign those lines to a different commit than
 Git. Upgrade both readers and warmers and rewarm with the corrected producer.

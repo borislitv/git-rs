@@ -4,7 +4,8 @@
 //! bytes, never a new certificate. Unsupported topology stays with native blame.
 use super::*;
 use crate::porcelain::{
-    CompletePorcelain, IndexedGroups, RenderOrigin, commit_metadata, indexed_body, indexed_groups,
+    CompletePorcelain, GroupTable, IndexedGroups, RenderOrigin, commit_metadata, indexed_body,
+    indexed_groups,
 };
 use crate::storage::Map;
 use gix_diff::blob::{Algorithm, Diff, byte_input::OwnedByteInput, control};
@@ -920,13 +921,29 @@ impl<'a> Replay<'a> {
     }
 
     pub fn groups<P: VerifiedObjectProvider>(
-        mut self,
+        self,
         session: &SnapshotSession<P>,
         request: BlameRequest<'_>,
         selection: (u32, u32),
     ) -> Result<IndexedGroups, BlameError> {
+        Ok(self.groups_with_table(session, request, selection, None)?.0)
+    }
+
+    /// Resolve once. Optional reader-local acceleration gets separate admission
+    /// and must never prevent an otherwise valid small selection from fitting.
+    pub fn groups_with_table<P: VerifiedObjectProvider>(
+        mut self,
+        session: &SnapshotSession<P>,
+        request: BlameRequest<'_>,
+        selection: (u32, u32),
+        resident: Option<&CapacityBudget>,
+    ) -> Result<(IndexedGroups, Option<GroupTable>), BlameError> {
         let (data, full) = self.resolve(session, request)?;
-        let groups = full.0.as_slice().iter().map(|row| row.group(request.path));
-        indexed_groups(data, groups, selection, &self.control, &self.budget)
+        let groups = || full.0.as_slice().iter().map(|row| row.group(request.path));
+        let response = indexed_groups(data, groups(), selection, &self.control, &self.budget)?;
+        let table =
+            resident.and_then(|budget| GroupTable::build(groups(), budget, &self.control).ok());
+        self.control.check()?;
+        Ok((response, table))
     }
 }

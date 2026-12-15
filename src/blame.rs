@@ -25,6 +25,8 @@ mod completed;
 mod derive;
 #[path = "history_index.rs"]
 pub(crate) mod history_index;
+#[path = "blame_hot.rs"]
+mod hot;
 #[path = "blame_jobs.rs"]
 mod jobs;
 #[path = "blame_lineage.rs"]
@@ -348,11 +350,18 @@ enum Bytes {
     Local(CompletePorcelain),
     Cached(CompleteArtifact),
     Groups(git_rs_core::porcelain::IndexedGroups),
+    Resident(hot::Selection),
 }
 pub struct CompleteResponse {
     owner: Arc<Completed<Outcome>>,
 }
 impl CompleteResponse {
+    pub(crate) fn resident_groups(&self) -> Option<(&[u8], [u8; 32])> {
+        match &self.body().bytes {
+            Bytes::Resident(selection) => Some(selection.parts()),
+            _ => None,
+        }
+    }
     pub(crate) fn groups(&self) -> Option<&git_rs_core::porcelain::IndexedGroups> {
         match &self.body().bytes {
             Bytes::Groups(groups) => Some(groups),
@@ -375,6 +384,7 @@ impl CompleteResponse {
             Bytes::Local(body) => body.len(),
             Bytes::Cached(body) => body.len() as u64,
             Bytes::Groups(groups) => groups.header_bytes(),
+            Bytes::Resident(selection) => selection.parts().0.len() as u64,
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -415,7 +425,9 @@ impl CompleteResponse {
                 }
             }
             Bytes::Cached(body) => body.with_chunks(consume)?,
-            Bytes::Groups(_) => return Err(invalid("group selection requires group transport")),
+            Bytes::Groups(_) | Bytes::Resident(_) => {
+                return Err(invalid("group selection requires group transport"));
+            }
         }
         // Preserve the source/runtime/cache pre-tail and post-flush fences.
         self.check()?;

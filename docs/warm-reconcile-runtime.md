@@ -368,9 +368,16 @@ require restoring many transition records. Neither a census block nor an isolate
 transition proves that the complete result is ready. Merge, rename and missing
 path cases retain the ordinary segmented/native Rust attribution path.
 
-`git rblame -L` on a ready index renders only intersecting group headers. It
-still verifies the complete signed chain, validates the requested blob and hashes
-all of its bytes for the v1 protocol. Historical warmed tips retain independent
+`git rblame -L` sends only intersecting group headers. On the first request a
+reader verifies the complete signed chain and the physical blob. A signed,
+persistent reader may keep a local table of group boundaries, headers and the
+v1 digest computed from the entire verified blob. The table is private to the
+signer, full artifact key and source generation. Every hit still acquires a
+fresh source hold and checks authorization, reachability and producer validity.
+`git_rs_blame_group_reuses_total` counts these selections. The LRU retains at
+most 16 tables within a quarter of the derived memory budget. Construction and
+evicted response pins also consume that budget. If admission fails, the ordinary
+selection still works. Historical warmed tips retain independent
 keys. Arbitrary interior commits without their own completed index may require
 ordinary attribution. Producer changes and signing key rotation require rewarming.
 

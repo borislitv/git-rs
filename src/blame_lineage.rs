@@ -419,6 +419,17 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
 ) -> Result<Option<super::Bytes>> {
     let store = Store::new(env, source, principal, query.path())?;
     let id = query.commit.0;
+    let generation = source.snapshot.generation;
+    if let Some(lines) = query.groups
+        && let Some(selection) = store
+            .proof
+            .groups
+            .get(&store.key(&id, INDEX)?, generation, lines)
+    {
+        control.check()?;
+        crate::metrics::blame_group_reuse();
+        return Ok(Some(super::Bytes::Resident(selection)));
+    }
     let Some(wire) = super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
         store.bundle(&id, budget, control)
     })?
@@ -432,7 +443,38 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
             path: query.path(),
         };
         Ok(match query.groups {
-            Some(selection) => super::Bytes::Groups(replay.groups(session, request, selection)?),
+            Some(selection) => {
+                let admission = store.cache.group_workspace();
+                let capacity = admission
+                    .as_ref()
+                    .map(|(limit, _)| CapacityBudget::new(*limit));
+                let (groups, table) =
+                    replay.groups_with_table(session, request, selection, capacity.as_ref())?;
+                if let (Some(table), Some(capacity), Some(workspace)) = (table, capacity, admission)
+                {
+                    let mut digest = openssl::sha::Sha256::new();
+                    digest.update(query.commit().hex().as_bytes());
+                    digest.update(query.path());
+                    digest.update(&[0]);
+                    for part in groups.blob().chunks(32768) {
+                        control.check()?;
+                        digest.update(part);
+                    }
+                    if !groups.blob().is_empty() && !groups.blob().ends_with(b"\n") {
+                        digest.update(b"\n");
+                    }
+                    source.check()?;
+                    store.proof.groups.insert(
+                        store.key(&id, INDEX)?,
+                        generation,
+                        table,
+                        digest.finish(),
+                        capacity.used(),
+                        workspace,
+                    );
+                }
+                super::Bytes::Groups(groups)
+            }
             None => super::Bytes::Local(replay.render(session, request)?),
         })
     };

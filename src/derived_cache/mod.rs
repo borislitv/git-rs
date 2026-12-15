@@ -20,6 +20,7 @@ pub use coordinator::{Coordinator, Derivation};
 pub use key::{ArtifactKey, KeyParts};
 pub use maintenance::{CacheMaintenance, MaintenanceLease};
 pub use payload::Payload;
+pub(crate) use payload::Reservation;
 
 use crate::{Result, invalid, process};
 use payload::{Budget, Objects, OwnedBytes, ReadHold};
@@ -62,6 +63,16 @@ pub enum Lookup {
 }
 
 impl DerivedCache {
+    /// A signed persistent reader can keep an independent local copy of a
+    /// completed projection. Charge both assembly and retained capacity here.
+    pub(crate) fn group_workspace(&self) -> Option<(usize, Reservation)> {
+        let limit = self.inner.config.memory_bytes / 4;
+        if !self.persistent() || limit == 0 {
+            return None;
+        }
+        Some((limit, self.inner.budget.reserve(limit).ok()?))
+    }
+
     pub(crate) fn persistent(&self) -> bool {
         self.inner.config.persistent
     }
