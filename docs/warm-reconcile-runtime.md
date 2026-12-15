@@ -325,6 +325,65 @@ computed results are signed. `GIT_RS_DEBUG_TIMINGS=1` reports `initial_warm_plan
 entries up to half its configured capacity (entry limit clamped to 8–128 MiB), so larger
 indexes can be reused by new sessions. Total cache admission still applies.
 
+### Adaptive repository warming
+
+To opt in on `warm-repository` with `large-v1`, set both
+`GIT_RS_WARM_MEMORY_LIMIT_BYTES` and `GIT_RS_WARM_CPU_LIMIT_MILLI`. Do not set
+`GIT_RS_WARM_INITIAL_MIB`, `GIT_RS_WARM_INITIAL_RANGE_MIB` or `GIT_RS_WARM_INITIAL_LANES`.
+Use the container limits, not node capacity. Requires a 64-bit target and at least
+4 GiB. One half of memory is the job admission ceiling, one quarter is shared
+source data and 1/32 (at most 1 GiB) is the derived cache. The job includes a
+shared decoder quota of one quarter of job bytes for eligible catalogs. These
+are allocation limits, not an RSS guarantee. Allow headroom for retained census
+data, runtime, network, codecs and thread stacks. The initial lane count is the
+smaller of available parallelism, whole CPU units (minimum one), one lane per
+512 MiB of job memory and 128. Linear windows use at most 64 edges. Workers
+reduce concurrency and then window length under pressure and grow after fast batches.
+
+Upgrade the existing source schema with `git-rs migrate` and repeat `init-source`
+for the intended binding before switching the worker. The additive v2 migration
+uses the source schema lock. The old sweep is still the default. A worker polls
+the committed repository generation once per idle second and reconciles stable
+heads at `GIT_RS_WARM_INTERVAL_SECONDS`. One scheduling claim covers one repository
+for a login for up to 330 seconds, renewed before acquiring a new source hold.
+Push transactions already advance generation, so consecutive publications coalesce
+without an extra push-side call. The claim does not grant Git access. A stopped
+worker's lease and read holds must expire before another worker can resume.
+
+For regular files present under one literal path through a linear ancestry,
+`blame-transition-v1` records complete signed Myers edits. Each completed physical
+span reduces to a dictionary of surviving origins and ordered source ranges.
+`blame-span-v1` shortcuts can accelerate recovery. `blame-lineage-v1` is the ready
+tip index. Its independently authenticated records link the endpoint commit, blob
+and line count to the next record. In persistent mode a new tip can reference an
+older index; after eight layers publication copies existing certificates inline
+to bound manifest reads. No imported data is signed again. Interrupted work may
+require restoring many transition records. Neither a census block nor an isolated
+transition proves that the complete result is ready. Merge, rename and missing
+path cases retain the ordinary segmented/native Rust attribution path.
+
+`git rblame -L` on a ready index renders only intersecting group headers. It
+still verifies the complete signed chain, validates the requested blob and hashes
+all of its bytes for the v1 protocol. Historical warmed tips retain independent
+keys. Arbitrary interior commits without their own completed index may require
+ordinary attribution. Producer changes and signing key rotation require rewarming.
+
+Dense readers can admit a catalog of at most 128 packs totaling at most 3/4 of
+the source cache. Each complete pack is checked against its catalog digest.
+Other catalogs retain sparse reads. A shared physical decoder rechecks the ordered
+pack and index identities for every new lane. `GIT_RS_DEBUG_TIMINGS=1` enables
+`warm_dense_pack`, `lineage_decoder` and `lineage_quantum` diagnostics. The
+`lineage_ready` record reports logical index bytes for that publication only,
+excluding transition records, older layers, manifests and storage overhead.
+
+Run `tests/warm_lineage_runtime.py` with the same fresh, owned loopback fixture
+arguments as the repository test below, with `git-rblame` next to `git-rs`.
+It uses separate database roles, tests the additive migration on a populated
+schema, kills a worker and advances its expired scheduling lease, compares native
+full and range output, and exercises two consumers. Use a fresh fixture for each run.
+
+### Retention and compatibility
+
 One known producer limitation is a direct gitlink-to-regular-file transition. The worker
 can select the restored file but fail native attribution. It counts and retries the failure
 and continues with the remaining paths. A normal deletion and re-addition is tested separately.

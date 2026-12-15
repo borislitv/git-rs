@@ -199,6 +199,22 @@ def repository_ha_contracts(helm):
         assert [env["GIT_RS_WARM_" + suffix] for suffix in
                 ("MIN_COMMITS", "SEGMENT_EDGES", "INITIAL_SEGMENTS", "INITIAL_LANES", "INITIAL_RANGE_MIB")] == [
                     "1000", "64", "4096", "4", "128"]
+        autosized = discovery | {"adaptive": True, "replicas": 2,
+                                 "resources": {"limits": {"cpu": "32", "memory": "64Gi"}}}
+        scaled = render(helm, root_values | {"repositoryWarmer": autosized}, file=values, chart=package,
+                        release="git-rs")
+        deployment = resource(scaled, "Deployment", "git-rs-warmer")["spec"]
+        assert deployment["replicas"] == 2
+        worker, = deployment["template"]["spec"]["containers"]
+        assert worker["resources"]["limits"]["memory"] == "64Gi"
+        sizes = {e["name"]: e.get("valueFrom", {}).get("resourceFieldRef") for e in worker["env"]}
+        for name, res, unit in [("MEMORY_LIMIT_BYTES", "limits.memory", "1"), ("CPU_LIMIT_MILLI", "limits.cpu", "1m")]:
+            assert sizes["GIT_RS_WARM_" + name] == {"containerName": "warmer", "resource": res, "divisor": unit}
+        assert not {"GIT_RS_WARM_INITIAL_LANES", "GIT_RS_WARM_INITIAL_RANGE_MIB"} & sizes.keys()
+        assert resource(scaled, "Job") == job
+        assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
+        render(helm, root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
+               chart=package, release="git-rs", error="multiple repository warmers require adaptive mode")
         render(helm, {"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
                error="allReadable requires an empty repository")
         generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",

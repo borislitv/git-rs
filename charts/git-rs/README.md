@@ -60,7 +60,7 @@ GitOps protections in place; annotations do not replace storage retention or bac
 implicit `cnpg` cluster; the chart does not install an operator. The example runs
 three instances of `git-source` and three of `git-cache` (required host anti-affinity, synchronous
 `ANY 1` in each). The single application `ClusterIP` selects only the three `serving` pods.
-`git-rs-warmer` is a separate, one-replica `Recreate` Deployment. Each backend and the warmer
+`git-rs-warmer` is a separate `Recreate` Deployment with one replica by default. Each backend and the warmer
 request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance requests
 2 CPU/4 GiB and has limits of 8 CPU/16 GiB.
 
@@ -114,6 +114,29 @@ bounded namespace remove `namespaceBytes`, `namespaceRows` and `ttlSeconds`, the
 run `git-rs cache-migrate` as cache owner with `GIT_RS_CACHE_PERSISTENT=1` before
 bootstrap. Monitor free PostgreSQL storage; this setting does not resize volumes.
 `maintenance.enabled` is an independent source-storage maintenance controller, not a blame worker.
+
+#### Adaptive warming
+
+For existing installations run `git-rs migrate` as source owner before the updated
+bootstrap. Run `init-source` again for the selected binding to install the worker
+grants. An example overlay on the repository HA profile:
+
+```yaml
+repositoryWarmer:
+  adaptive: true
+  replicas: 2
+  segmentEdges: 64
+  initialSegments: 4096
+  resources:
+    requests: {cpu: "2", memory: 4Gi}
+    limits: {cpu: "8", memory: 16Gi}
+```
+
+Limits are **per replica**. Adaptive mode reads CPU and memory limits from the
+Downward API instead of `initialLanes` and `rangeMiB`. Set both limits and at
+least 4 GiB memory. PostgreSQL distributes distinct repositories across 1–32
+workers sharing one binding. More replicas do not parallelize a single repository;
+its worker runs adjacent history windows in parallel. See [sizing and recovery](../../docs/warm-reconcile-runtime.md#adaptive-repository-warming).
 
 #### Discover all readable repositories
 

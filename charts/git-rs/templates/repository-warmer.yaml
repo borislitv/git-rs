@@ -1,5 +1,11 @@
 {{- if .Values.repositoryWarmer.enabled }}
 {{- $w := .Values.repositoryWarmer }}
+{{- if and (not $w.adaptive) (gt (int $w.replicas) 1) }}
+{{- fail "multiple repository warmers require adaptive mode" }}
+{{- end }}
+{{- if and $w.adaptive (or (not (dig "limits" "memory" "" $w.resources)) (not (dig "limits" "cpu" "" $w.resources))) }}
+{{- fail "adaptive warming requires CPU and memory limits" }}
+{{- end }}
 {{- $worker := . }}
 {{- if not $w.useAppCredentials }}
 {{- $v := deepCopy .Values }}
@@ -13,7 +19,7 @@ kind: Deployment
 metadata:
   name: {{ include "git-rs.fullname" . }}-warmer
 spec:
-  replicas: 1
+  replicas: {{ $w.replicas }}
   strategy: {type: Recreate}
   selector:
     matchLabels: &warmerLabels
@@ -47,8 +53,15 @@ spec:
             - {name: GIT_RS_WARM_INTERVAL_SECONDS, value: {{ $w.intervalSeconds | quote }}}
             - {name: GIT_RS_WARM_SEGMENT_EDGES, value: {{ $w.segmentEdges | quote }}}
             - {name: GIT_RS_WARM_INITIAL_SEGMENTS, value: {{ $w.initialSegments | quote }}}
+            {{- if $w.adaptive }}
+            - name: GIT_RS_WARM_MEMORY_LIMIT_BYTES
+              valueFrom: {resourceFieldRef: {containerName: warmer, resource: limits.memory, divisor: "1"}}
+            - name: GIT_RS_WARM_CPU_LIMIT_MILLI
+              valueFrom: {resourceFieldRef: {containerName: warmer, resource: limits.cpu, divisor: "1m"}}
+            {{- else }}
             - {name: GIT_RS_WARM_INITIAL_LANES, value: {{ $w.initialLanes | quote }}}
             - {name: GIT_RS_WARM_INITIAL_RANGE_MIB, value: {{ $w.rangeMiB | quote }}}
+            {{- end }}
             - {name: GIT_RS_WARM_INITIAL_SECONDS, value: "7200"}
             - {name: GIT_RS_WARM_JOB_SECONDS, value: "300"}
           volumeMounts:
