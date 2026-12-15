@@ -149,6 +149,24 @@ struct WindowDiff<'a> {
     prepared: Option<Id>,
 }
 
+/// Git's zero-context comparison excludes the shared tail in whole KiB
+/// units, keeping the first line through its LF. This changes slider choices
+/// even for edits that are far from EOF. Count only complete omitted lines;
+/// the first matched block may begin in the middle of a line.
+fn omitted_lines(old: &[u8], new: &[u8], control: &Control) -> Result<usize, BlameError> {
+    let mut breaks = 0;
+    for (a, b) in old.rchunks_exact(1024).zip(new.rchunks_exact(1024)) {
+        control.check()?;
+        if a != b {
+            break;
+        }
+        breaks += a.iter().filter(|&&byte| byte == b'\n').count();
+    }
+    // With no final LF the unterminated line also belongs to the omitted
+    // suffix. With no matched LF at all, the entire file remains visible.
+    Ok(breaks.saturating_sub(usize::from(old.ends_with(b"\n"))))
+}
+
 impl<'a> WindowDiff<'a> {
     fn new(budget: &CapacityBudget, control: &'a Control) -> Result<Self, BlameError> {
         let cause = Arc::new(Cause::default());
@@ -248,15 +266,21 @@ impl<'a> WindowDiff<'a> {
         Self::prepare(input, old, &mut check).map_err(failed)?;
         self.prepared = Some(old.link.blob);
         let additions = {
-            // Always run full Myers and line sliders, including unchanged context.
+            // Trim only the comparison view. Line counts, replay coordinates
+            // and the prepared side for the next edge still cover the full blob.
+            let omitted = omitted_lines(old.data.as_slice(), new.data.as_slice(), self.control)?;
+            let before = &input.before[..input.before.len().checked_sub(omitted).ok_or(INVALID)?];
+            let after = &input.after[..input.after.len().checked_sub(omitted).ok_or(INVALID)?];
             let diff = Diff::try_compute_with(
                 Algorithm::Myers,
-                &input.before,
-                &input.after,
+                before,
+                after,
                 input.interner.num_tokens(),
                 &mut check,
             )
-            .and_then(|diff| diff.try_postprocess_lines(input, &mut check))
+            .and_then(|diff| {
+                diff.try_postprocess_lines_with(before, after, &input.interner, &mut check)
+            })
             .map_err(failed)?;
             let mut additions = false;
             for h in diff.try_hunks(&mut check).map_err(failed)? {
