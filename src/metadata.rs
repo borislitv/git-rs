@@ -123,6 +123,15 @@ impl Barrier {
         }
     }
 
+    /// Only for a combined lease + source authority query. Scoped warm holds
+    /// must always go through their role-bound metadata functions instead.
+    pub(crate) fn ordinary_id(&self, repo: &str) -> Result<&str> {
+        if self.scoped_warm || repo != self.repo {
+            return Err(invalid("repository lease scope mismatch"));
+        }
+        Ok(&self.id)
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.scoped_warm {
             return Err(invalid("warm hold requires scoped source check"));

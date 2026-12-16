@@ -6,10 +6,10 @@ use crate::{
     metrics::{self, CacheResult},
     process,
 };
-use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation};
+use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation, pack::ranges::SharedIndex};
 use std::{
     ops::Deref,
-    sync::{Arc, Condvar, Mutex, Weak},
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -17,7 +17,8 @@ const SLOTS: usize = 256;
 const MAX_KEY: usize = 2048;
 
 pub struct CachedBytes {
-    bytes: CapacityBuffer,
+    bytes: Arc<CapacityBuffer>,
+    parsed: OnceLock<Arc<SharedIndex>>,
     _metadata: CapacityReservation,
 }
 
@@ -122,6 +123,14 @@ impl Cache {
 
     pub fn allocated(&self) -> usize {
         self.budget.used() + self.flight_budget.used()
+    }
+
+    pub(crate) fn index(&self, bytes: &CachedBytes) -> Option<Arc<SharedIndex>> {
+        if let Some(parsed) = bytes.parsed.get() {
+            return Some(parsed.clone());
+        }
+        let input = SharedIndex::new(bytes.bytes.clone(), &self.budget)?;
+        Some(bytes.parsed.get_or_init(|| input).clone())
     }
 
     /// Forget a rejected immutable source's lookup entries. Existing readers
@@ -307,12 +316,11 @@ impl Cache {
         drop(busy);
         let _loading = Loading(flight);
         let mut metadata = None;
+        let overhead =
+            std::mem::size_of::<CachedBytes>() + std::mem::size_of::<CapacityBuffer>() + 80;
         for _ in 0..=SLOTS {
             check()?;
-            if let Ok(reservation) = self
-                .budget
-                .reservation(std::mem::size_of::<CachedBytes>() + key.len() + 64)
-            {
+            if let Ok(reservation) = self.budget.reservation(overhead + key.len()) {
                 metadata = Some(reservation);
                 break;
             }
@@ -341,7 +349,7 @@ impl Cache {
         };
         let mut name = String::new();
         name.try_reserve_exact(key.len())?;
-        metadata.resize(std::mem::size_of::<CachedBytes>() + name.capacity() + 64)?;
+        metadata.resize(overhead + name.capacity())?;
         name.push_str(key);
         for end in (0..size).step_by(32 * 1024) {
             check()?;
@@ -353,7 +361,8 @@ impl Cache {
         })?;
         check()?;
         let bytes = Arc::new(CachedBytes {
-            bytes,
+            bytes: Arc::new(bytes),
+            parsed: OnceLock::new(),
             _metadata: metadata,
         });
         let removed = {

@@ -69,6 +69,10 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.6** reuses parsed pack indexes on repeated reads and checks ordinary
+source leases and permissions in one SQL snapshot. Upgrade both readers and
+warmers and rewarm the new producer. No schema change from 0.1.5.
+
 **0.1.5** reuses verified group headers across ranges on the same reader.
 The first request still verifies the signed lineage and the full blob. Upgrade
 readers and warmers together and rewarm the new producer. No schema change.

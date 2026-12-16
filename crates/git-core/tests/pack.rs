@@ -540,6 +540,115 @@ impl<F: Fn(u64, &mut [u8], &Control)> git_rs_core::pack::ranges::PackSource for 
 }
 
 #[test]
+fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()> {
+    use git_rs_core::pack::ranges::{PackSource, RangePackSet, SharedIndex};
+    use git_rs_core::{CapacityBuffer, SnapshotIdentity, VerifiedObjectProvider};
+
+    struct Input<'a> {
+        pack: &'a [u8],
+        index: Arc<SharedIndex>,
+        hash: gix_hash::ObjectId,
+    }
+    impl PackSource for Input<'_> {
+        fn pack_count(&self) -> usize {
+            1
+        }
+        fn pack_size(&self, _: usize) -> CoreResult<u64> {
+            Ok(self.pack.len() as u64)
+        }
+        fn pack_hash(&self, _: usize) -> CoreResult<gix_hash::ObjectId> {
+            Ok(self.hash)
+        }
+        fn pack_digest(&self, _: usize) -> CoreResult<[u8; 32]> {
+            use sha2::{Digest, Sha256};
+            Ok(Sha256::digest(self.pack).into())
+        }
+        fn shared_index(&self, _: usize, _: &Control) -> CoreResult<Option<Arc<SharedIndex>>> {
+            Ok(Some(self.index.clone()))
+        }
+        fn index(&self, _: usize, _: &Control, _: &CapacityBudget) -> CoreResult<CapacityBuffer> {
+            panic!("expected a pinned index")
+        }
+        fn read_exact(
+            &self,
+            _: usize,
+            offset: u64,
+            output: &mut [u8],
+            control: &Control,
+            _: &CapacityBudget,
+        ) -> CoreResult<()> {
+            control.check()?;
+            let pos = offset as usize;
+            output.copy_from_slice(&self.pack[pos..pos + output.len()]);
+            Ok(())
+        }
+    }
+    let dir = Directory::new();
+    let target = blob(b"hello");
+    let idx = dir.write("memo", &[(target, full_hello())]);
+    let pack = std::fs::read(idx.with_extension("pack"))?;
+    let hash = checksum(&pack[..pack.len() - 20]);
+    let bytes = std::fs::read(idx)?;
+    let cache = CapacityBudget::new(1 << 20);
+    let mut buffer = cache.buffer(bytes.len())?;
+    buffer.extend_from_slice(&bytes)?;
+    let index = SharedIndex::new(Arc::new(buffer), &cache).unwrap();
+    let initial = cache.used();
+    let job = CapacityBudget::new(8 << 20);
+    let read = |pack: &[u8], hash| -> CoreResult<()> {
+        let control = Control::new(Instant::now() + Duration::from_secs(5));
+        let limits = ReadLimits::default();
+        let packs = RangePackSet::new(
+            Input {
+                pack,
+                index: index.clone(),
+                hash,
+            },
+            SnapshotIdentity {
+                source: b"synthetic".to_vec(),
+                generation: vec![1],
+                object_hash: gix_hash::Kind::Sha1,
+            },
+            job.clone(),
+            limits,
+            acceleration(),
+            &control,
+        )?;
+        let object = packs
+            .verified_object(&target, &control, &job, limits)?
+            .unwrap();
+        assert_eq!(object.as_slice(), b"hello");
+        Ok(())
+    };
+    let mut wrong = pack.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(read(&wrong, hash).is_err());
+    assert_eq!(cache.used(), initial, "failed validation must not fill");
+    let pressure = cache.reservation((1 << 20) - initial)?;
+    read(&pack, hash)?; // No room to retain offsets: a private parse still works.
+    drop(pressure);
+    assert_eq!(cache.used(), initial);
+    read(&pack, hash)?;
+    let retained = cache.used();
+    assert!(retained > initial);
+    assert_eq!(job.used(), 0);
+    assert!(read(&wrong, hash).is_err());
+    assert!(read(&pack, target).is_err());
+    assert!(read(&pack[..pack.len() - 1], hash).is_err());
+    let mut damaged = pack.clone();
+    damaged[11] ^= 1;
+    assert!(read(&damaged, hash).is_err());
+    let mut damaged = pack.clone();
+    damaged[16] ^= 1;
+    assert!(read(&damaged, hash).is_err());
+    read(&pack, hash)?;
+    assert_eq!(cache.used(), retained);
+    drop(index);
+    assert_eq!((cache.used(), job.used()), (0, 0));
+    Ok(())
+}
+
+#[test]
 fn range_cache_transfers_adjacent_deltas_and_preserves_copy_contract() {
     use git_rs_core::pack::ranges::RangePackSet;
     use git_rs_core::{SnapshotIdentity, VerifiedObjectProvider};
