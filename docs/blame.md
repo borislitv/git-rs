@@ -68,6 +68,14 @@ preflight uses the normal bounded Rust reachability walk; a tag ref or an
 ancestry relationship alone does not qualify for the shortcut. Literal path and
 blob checks still precede annotation.
 
+An immutable source-cache entry can also retain its parsed index and sorted
+offsets. They share the source byte budget and have no source lease or decoder
+state. Each new provider checks the catalog pack checksum and size, physical
+header and trailer, and verifies the requested objects as usual. If the cache
+cannot retain offsets the caller can still build a private index. Ordinary
+source checks evaluate lease expiry, storage epoch, applicable generation and
+permission together in PostgreSQL at every existing check point.
+
 By default one shared CPU worker admits work per serving process, with no queued
 capacity. Receive, upload, history and blame use that same pool; occupied shared
 capacity can therefore reject another blame request with 503.

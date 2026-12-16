@@ -5,7 +5,7 @@
 use std::{
     cell::{Cell, RefCell},
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -41,6 +41,11 @@ pub trait PackSource {
         control: &Control,
         budget: &CapacityBudget,
     ) -> Result<CapacityBuffer>;
+    /// Optional, authenticated by the same catalog digest as `index`. The
+    /// adapter must count a hit against the same source index byte limit.
+    fn shared_index(&self, _pack: usize, _control: &Control) -> Result<Option<Arc<SharedIndex>>> {
+        Ok(None)
+    }
     fn read_exact(
         &self,
         pack: usize,
@@ -118,17 +123,45 @@ pub struct PackedObject {
     pub(crate) bytes: CapacityBuffer,
 }
 
-struct IndexBytes(CapacityBuffer);
+/// A parsed index belongs to the exact immutable input, not a pack ordinal or
+/// a request. The parsed file pins only the bytes, never this memo or a lease.
+pub struct SharedIndex {
+    bytes: Arc<CapacityBuffer>,
+    parsed: OnceLock<Arc<Index>>,
+    budget: CapacityBudget,
+    _capacity: CapacityReservation,
+}
+
+impl SharedIndex {
+    pub fn new(bytes: Arc<CapacityBuffer>, budget: &CapacityBudget) -> Option<Arc<Self>> {
+        let charge = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
+        Some(Arc::new(Self {
+            bytes,
+            parsed: OnceLock::new(),
+            budget: budget.clone(),
+            _capacity: budget.reservation(charge).ok()?,
+        }))
+    }
+}
+
+enum IndexBytes {
+    Private(CapacityBuffer),
+    Shared(Arc<CapacityBuffer>),
+}
 impl Deref for IndexBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.0.as_slice()
+        match self {
+            Self::Private(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_slice(),
+        }
     }
 }
 
 struct Index {
     file: gix_pack::index::File<IndexBytes>,
     offsets: Vec<(u64, u32)>,
+    pack_size: u64,
     _capacity: CapacityReservation,
 }
 
@@ -511,56 +544,64 @@ impl<S: PackSource> RangePackSet<S> {
         if self.indexes.borrow()[pack].is_some() {
             return Ok(());
         }
-        let bytes = self.source.index(pack, control, &self.budget)?;
-        let len = bytes.as_slice().len();
+        let shared = self.source.shared_index(pack, control)?;
+        let size = self.source.pack_size(pack)?;
+        if let Some(index) = shared.as_ref().and_then(|input| input.parsed.get()) {
+            if size != index.pack_size {
+                return Err(invalid("pack size changed for cached index"));
+            }
+            self.check_pack(pack, size, &index.file, control)?;
+            self.indexes.borrow_mut()[pack] = Some(index.clone());
+            return Ok(());
+        }
+        let bytes = match &shared {
+            Some(input) => IndexBytes::Shared(input.bytes.clone()),
+            None => IndexBytes::Private(self.source.index(pack, control, &self.budget)?),
+        };
+        let len = bytes.len();
         let hash_len = self.identity.object_hash.len_in_bytes();
         if len < hash_len * 2 {
             return Err(invalid("range-backed index is truncated"));
         }
         let mut hash = gix_hash::hasher(self.identity.object_hash);
-        for chunk in bytes.as_slice()[..len - hash_len].chunks(32 * 1024) {
+        for chunk in bytes[..len - hash_len].chunks(32 * 1024) {
             control.check()?;
             hash.update(chunk);
         }
-        if hash.try_finalize()?.as_slice() != &bytes.as_slice()[len - hash_len..] {
+        if hash.try_finalize()?.as_slice() != &bytes[len - hash_len..] {
             return Err(invalid("range-backed index checksum mismatch"));
         }
         let file = gix_pack::index::File::from_data_controlled(
-            IndexBytes(bytes),
+            bytes,
             Default::default(),
             self.identity.object_hash,
             &|| check(control),
         )?;
-        if file.pack_checksum() != self.source.pack_hash(pack)? {
-            return Err(invalid("index does not belong to the catalog pack"));
-        }
         let count = file.num_objects() as usize;
         if count > 4_000_000 {
             return Err(invalid("range-backed index object count exceeded"));
         }
-        let size = self.source.pack_size(pack)?;
         let end = size
             .checked_sub(hash_len as u64)
             .filter(|end| *end >= 12)
             .ok_or_else(|| invalid("range-backed pack is truncated"))?;
-        let mut header = [0u8; 12];
-        self.source
-            .read_exact(pack, 0, &mut header, control, &self.budget)?;
-        let (_, physical_count) = gix_pack::data::header::decode(&header)?;
-        if physical_count != file.num_objects() {
-            return Err(invalid("pack header and index object counts disagree"));
-        }
-        let mut trailer = gix_hash::Kind::buf();
-        self.source
-            .read_exact(pack, end, &mut trailer[..hash_len], control, &self.budget)?;
-        if &trailer[..hash_len] != file.pack_checksum().as_slice() {
-            return Err(invalid("pack trailer and catalog identity disagree"));
-        }
+        self.check_pack(pack, size, &file, control)?;
         let metadata_bytes = count
             .checked_mul(std::mem::size_of::<(u64, u32)>())
             .ok_or_else(|| invalid("range-backed index metadata overflow"))?;
-        let owner = std::mem::size_of::<Index>() + 2 * std::mem::size_of::<usize>();
-        let mut capacity = self.budget.reservation(metadata_bytes + owner)?;
+        let mut owner = std::mem::size_of::<Index>() + 2 * std::mem::size_of::<usize>();
+        if shared.is_some() {
+            // A reader may outlive eviction of the enclosing source cache slot.
+            owner += std::mem::size_of::<CapacityBuffer>() + 2 * std::mem::size_of::<usize>();
+        }
+        let charge = metadata_bytes + owner;
+        let retained = shared
+            .as_ref()
+            .and_then(|input| input.budget.reservation(charge).ok());
+        let (mut capacity, keep) = match retained {
+            Some(capacity) => (capacity, true),
+            None => (self.budget.reservation(charge)?, false),
+        };
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(count)?;
         capacity.resize(offsets.capacity() * std::mem::size_of::<(u64, u32)>() + owner)?;
@@ -599,12 +640,48 @@ impl<S: PackSource> RangePackSet<S> {
             }
         }
         control.check()?;
-        self.indexes.borrow_mut()[pack] = Some(Arc::new(Index {
+        let index = Arc::new(Index {
             file,
             offsets,
+            pack_size: size,
             _capacity: capacity,
-        }));
+        });
+        if keep && let Some(input) = shared {
+            let _ = input.parsed.set(index.clone());
+        }
+        self.indexes.borrow_mut()[pack] = Some(index);
         Ok(())
+    }
+
+    fn check_pack(
+        &self,
+        pack: usize,
+        size: u64,
+        file: &gix_pack::index::File<IndexBytes>,
+        control: &Control,
+    ) -> Result<()> {
+        let checksum = file.pack_checksum();
+        if checksum.kind() != self.identity.object_hash
+            || checksum != self.source.pack_hash(pack)?
+        {
+            return Err(invalid("index does not belong to the catalog pack"));
+        }
+        let mut header = [0u8; 12];
+        self.source
+            .read_exact(pack, 0, &mut header, control, &self.budget)?;
+        let (_, physical_count) = gix_pack::data::header::decode(&header)?;
+        if physical_count != file.num_objects() {
+            return Err(invalid("pack header and index object counts disagree"));
+        }
+        let mut trailer = gix_hash::Kind::buf();
+        let hash_len = checksum.as_slice().len();
+        let end = size - hash_len as u64;
+        self.source
+            .read_exact(pack, end, &mut trailer[..hash_len], control, &self.budget)?;
+        if &trailer[..hash_len] != checksum.as_slice() {
+            return Err(invalid("pack trailer and catalog identity disagree"));
+        }
+        Ok(control.check()?)
     }
 
     fn authenticate_pack(&self, pack: usize, control: &Control) -> Result<()> {

@@ -7,7 +7,9 @@ use git_rs_core::{
     CapacityBudget, CapacityBuffer, CapacityReservation, Control, ReadLimits, SnapshotIdentity,
     pack::{
         DecoderOptions,
-        ranges::{IndexedSource, PackSource, RangePackSet, SharedCatalog, SharedRange},
+        ranges::{
+            IndexedSource, PackSource, RangePackSet, SharedCatalog, SharedIndex, SharedRange,
+        },
     },
 };
 use std::{cell::Cell, sync::Arc};
@@ -191,9 +193,9 @@ impl Source {
                 self.operation.check()?;
                 return process::check_operation();
             }
-            self.lease.check()?;
             if let Some(job) = &self.job { job.check()?; }
             let s = &self.snapshot;
+            let lease = self.lease.ordinary_id(&s.id)?;
             let generation = if self.strict_generation {
                 format!("AND r.generation={}", s.generation)
             } else { String::new() };
@@ -201,8 +203,10 @@ impl Source {
                 " AND EXISTS(SELECT 1 FROM permissions p WHERE p.repo_id=r.id AND p.principal={})", metadata::text(&self.principal))
             } else { String::new() };
             let found = metadata::sql(&format!(
-                "SELECT 1 FROM repositories r WHERE r.id={}::uuid {generation} AND r.storage_epoch={}{permission};",
-                metadata::text(&s.id), s.storage_epoch,
+                "SELECT 1 FROM repositories r JOIN repository_leases l ON l.repo_id=r.id \
+                 WHERE r.id={}::uuid {generation} AND r.storage_epoch={}{permission} \
+                 AND l.id={}::uuid AND l.expires_at > clock_timestamp();",
+                metadata::text(&s.id), s.storage_epoch, metadata::text(lease),
             ))?;
             if found.trim() != "1" { return Err(invalid("source authority changed")); }
             self.operation.check()?;
@@ -345,6 +349,27 @@ impl RangeStore {
             })
     }
 
+    fn index_info(
+        &self,
+        ordinal: usize,
+        control: &Control,
+    ) -> Result<(&metadata::Pack, u64, String)> {
+        control.check()?;
+        self.source.operation.check()?;
+        let pack = self.pack(ordinal)?;
+        let next = self
+            .index_bytes
+            .get()
+            .checked_add(pack.idx_size)
+            .filter(|total| *total <= MAX_INDEX_BYTES)
+            .ok_or_else(|| invalid("source index working-set byte limit exceeded"))?;
+        let key = format!(
+            "{}:{}:{}:{}",
+            self.source.snapshot.id, pack.idx_key, pack.idx_digest, pack.idx_size
+        );
+        Ok((pack, next, key))
+    }
+
     fn pack(&self, pack: usize) -> Result<&metadata::Pack> {
         self.source
             .snapshot
@@ -450,50 +475,38 @@ impl PackSource for RangeStore {
         )?;
         Ok(SharedRange::new(Arc::new(bytes)))
     }
+    fn shared_index(&self, ordinal: usize, control: &Control) -> Result<Option<Arc<SharedIndex>>> {
+        let (pack, next, key) = self.index_info(ordinal, control)?;
+        let input = self.cache.get_or_load_controlled(
+            &key,
+            usize::try_from(pack.idx_size)?,
+            control,
+            |output| {
+                self.store
+                    .source_into(&pack.idx_key, &pack.idx_digest, output, control)
+            },
+        )?;
+        let parsed = input.and_then(|bytes| self.cache.index(&bytes));
+        if parsed.is_some() {
+            self.index_bytes.set(next);
+        }
+        Ok(parsed)
+    }
+
     fn index(
         &self,
         ordinal: usize,
         control: &Control,
         budget: &CapacityBudget,
     ) -> Result<CapacityBuffer> {
-        control.check()?;
-        self.source.operation.check()?;
-        let pack = self.pack(ordinal)?;
-        let next = self
-            .index_bytes
-            .get()
-            .checked_add(pack.idx_size)
-            .filter(|total| *total <= MAX_INDEX_BYTES)
-            .ok_or_else(|| invalid("source index working-set byte limit exceeded"))?;
-        let size = usize::try_from(pack.idx_size)?;
-        let key = format!(
-            "{}:{}:{}:{}",
-            self.source.snapshot.id, pack.idx_key, pack.idx_digest, pack.idx_size
-        );
-        let cached = self
-            .cache
-            .get_or_load_controlled(&key, size, control, |output| {
-                self.store
-                    .source_into(&pack.idx_key, &pack.idx_digest, output, control)
-            })?;
-        let bytes = if let Some(cached) = cached {
-            let mut bytes = budget.buffer(size)?;
-            for chunk in cached.chunks(32 * 1024) {
-                control.check()?;
-                let start = bytes.as_slice().len();
-                bytes.resize(start + chunk.len(), 0)?;
-                bytes.as_mut_slice()[start..].copy_from_slice(chunk);
-            }
-            bytes
-        } else {
-            self.store.source_bytes(
-                &pack.idx_key,
-                pack.idx_size,
-                &pack.idx_digest,
-                control,
-                budget,
-            )?
-        };
+        let (pack, next, _) = self.index_info(ordinal, control)?;
+        let bytes = self.store.source_bytes(
+            &pack.idx_key,
+            pack.idx_size,
+            &pack.idx_digest,
+            control,
+            budget,
+        )?;
         self.index_bytes.set(next);
         control.check()?;
         Ok(bytes)
