@@ -5,7 +5,7 @@ server. Linux amd64 builds target Ubuntu 24.04 with OpenSSL 3. Native Git must
 be on `PATH`. Download `SHA256SUMS` and the matching archive to a clean directory:
 
 ```sh
-version=0.1.6
+version=0.1.7
 archive=git-rblame-$version-linux-amd64.tar.gz
 gh release download "v$version" -R borislitv/git-rs -p "$archive" -p SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
@@ -56,5 +56,6 @@ and a binary SHA-256 over the requested lowercase 40-byte commit hex, raw path,
 NUL and blob bytes (one LF added to a nonempty unterminated final line).
 The client checks framing, digest, coverage and size before displaying any output.
 TLS authenticates the server; the digest checks agreement with the local blob.
-Range selection reduces the response, not the cold server computation. The
+Range selection reduces the response, not the cold server computation. Even
+for one line the client reads and hashes the entire local committed blob. The
 normal full-response endpoint and existing cache keys remain available.

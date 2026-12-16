@@ -69,6 +69,10 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.7** lets a reader answer blame after a push using a signed ancestor
+index and local edits, before the worker publishes the new tip. Upgrade
+readers and warmers together and rewarm the new producer. No schema change.
+
 **0.1.6** reuses parsed pack indexes on repeated reads and checks ordinary
 source leases and permissions in one SQL snapshot. Upgrade both readers and
 warmers and rewarm the new producer. No schema change from 0.1.5.
