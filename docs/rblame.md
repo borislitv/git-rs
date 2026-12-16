@@ -5,7 +5,7 @@ server. Linux amd64 builds target Ubuntu 24.04 with OpenSSL 3. Native Git must
 be on `PATH`. Download `SHA256SUMS` and the matching archive to a clean directory:
 
 ```sh
-version=0.1.7
+version=0.1.8
 archive=git-rblame-$version-linux-amd64.tar.gz
 gh release download "v$version" -R borislitv/git-rs -p "$archive" -p SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
