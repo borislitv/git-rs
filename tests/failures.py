@@ -512,6 +512,24 @@ def truncation_lease_test(f, source, url):
     f.results["truncation_late_lease_expiry_preserves_publication_and_backup"] = "passed"
 
 
+def backup_range_test(f, gateway, slug, principal):
+    print("backup reuses immutable ranges within one export", flush=True)
+    reads = []
+    digests = []
+    for capacity in (0, 1 << 20):
+        destination = f.server / f"ranges-{capacity}.bundle"
+        before = gateway.pack_gets
+        f.cli("backup", slug, principal, "--output", destination,
+              env=dict(f.env, GIT_RS_CACHE_BYTES=str(capacity)))
+        reads.append(gateway.pack_gets - before)
+        digests.append(hashlib.sha256(destination.read_bytes()).digest())
+    assert digests[0] == digests[1], "range reuse changed the exported bundle"
+    # This fixture has a single pack smaller than one range. The CLI starts
+    # cold, so it must fetch that range, but need not fetch it for every probe.
+    assert reads[0] > reads[1] == 1, reads
+    f.results["backup_pack_gets"] = {"uncached": reads[0], "cached": reads[1]}
+
+
 def backup_snapshot_test(f, gateway, source, normal_url):
     print("backup retains its held snapshot across an ordinary concurrent push", flush=True)
     before = f.git(source, "ls-remote", normal_url).stdout
@@ -798,6 +816,7 @@ def exercise(f):
             "paths": ["admitted private ranges", "RAM cache fills"],
             "faults": ["digest mismatch", "excess content length", "short body"],
         }
+        backup_range_test(f, gateway, "team/project", "alice")
         backup_snapshot_test(f, gateway, source, url)
         backup_authority_test(f, gateway)
         supported_ref_catalog_test(f, source, url)

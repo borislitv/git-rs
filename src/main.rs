@@ -27,6 +27,12 @@ fn option(args: &[String], key: &str) -> Result<String> {
         .ok_or_else(|| invalid(&format!("missing {key}")))
 }
 
+fn source_cache_bytes() -> Result<usize> {
+    Ok(std::env::var("GIT_RS_CACHE_BYTES")
+        .unwrap_or_else(|_| "67108864".into())
+        .parse()?)
+}
+
 fn operation_seconds() -> Result<u64> {
     let seconds = std::env::var("GIT_RS_OPERATION_SECONDS")
         .unwrap_or_else(|_| git_rs::process::DEADLINE.to_string())
@@ -335,9 +341,7 @@ fn serve(args: &[String]) -> Result<()> {
         return Err(invalid("bootstrap receive requires a Smart HTTP listener"));
     }
     let socket = PathBuf::from(option(args, "--socket")?);
-    let cache_bytes = std::env::var("GIT_RS_CACHE_BYTES")
-        .unwrap_or_else(|_| "67108864".into())
-        .parse()?;
+    let cache_bytes = source_cache_bytes()?;
     if receive.is_bootstrap() && cache_bytes > 64 * 1024 * 1024 {
         return Err(invalid(
             "bootstrap receive requires GIT_RS_CACHE_BYTES <= 67108864",
@@ -606,7 +610,11 @@ fn run() -> Result<()> {
             let engine = Engine {
                 blame: git_rs::blame::Blame::new(1, 0)?,
                 store: Store::from_env()?,
-                cache: Arc::new(Cache::new(0, 0)),
+                cache: Arc::new(if action == "backup" {
+                    Cache::source(source_cache_bytes()?, false)
+                } else {
+                    Cache::new(0, 0)
+                }),
                 operation_seconds: operation_seconds()?,
             };
             git_rs::process::Operation::new(engine.operation_seconds).enter(|| match action {
