@@ -294,6 +294,13 @@ impl VerificationJournal {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlanUse {
+    Decode,
+    TransferHeader,
+    AuthenticatedCopy,
+}
+
 // The complete entry is still read and compared against `entry` by `inflate`.
 struct PreparedEntry {
     frame: Frame,
@@ -878,7 +885,7 @@ impl<S: PackSource> RangePackSet<S> {
             self.limits,
             &mut [None; 65],
             0,
-            true,
+            PlanUse::AuthenticatedCopy,
             &mut [],
         )?;
         let frame = self.frame(location, control)?;
@@ -1060,18 +1067,10 @@ impl<S: PackSource> RangePackSet<S> {
         limits: ReadLimits,
         active: &mut [Option<PackLocation>; 65],
         depth: usize,
-        authenticate: bool,
+        usage: PlanUse,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
-        let result = self.prepare_source(
-            location,
-            control,
-            limits,
-            active,
-            depth,
-            authenticate,
-            prepared,
-        );
+        let result = self.prepare_source(location, control, limits, active, depth, usage, prepared);
         self.source_result(location.pack, control, result)
     }
 
@@ -1083,7 +1082,7 @@ impl<S: PackSource> RangePackSet<S> {
         limits: ReadLimits,
         active: &mut [Option<PackLocation>; 65],
         depth: usize,
-        authenticate: bool,
+        usage: PlanUse,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
         control.check()?;
@@ -1091,7 +1090,7 @@ impl<S: PackSource> RangePackSet<S> {
             return Err(invalid("range-backed delta depth or cycle limit exceeded"));
         }
         active[depth] = Some(location);
-        if authenticate {
+        if matches!(usage, PlanUse::AuthenticatedCopy) {
             self.authenticate_pack(location.pack, control)?;
         }
         let frame = self.frame(location, control)?;
@@ -1128,15 +1127,7 @@ impl<S: PackSource> RangePackSet<S> {
                 }));
             }
             let base = self.base(location, &entry, control)?;
-            let base = self.prepare(
-                base,
-                control,
-                limits,
-                active,
-                depth + 1,
-                authenticate,
-                prepared,
-            )?;
+            let base = self.prepare(base, control, limits, active, depth + 1, usage, prepared)?;
             if base.header.size != base_size {
                 return Err(invalid("range-backed delta base size mismatch"));
             }
@@ -1165,7 +1156,12 @@ impl<S: PackSource> RangePackSet<S> {
             }
         };
         active[depth] = None;
-        plan.validate(limits)?;
+        match usage {
+            PlanUse::Decode => plan.validate(limits)?,
+            PlanUse::TransferHeader | PlanUse::AuthenticatedCopy => {
+                plan.validate_transfer(limits)?
+            }
+        }
         control.check()?;
         if let Some(slot) = prepared.get_mut(depth) {
             *slot = Some(PreparedEntry { frame, entry, plan });
@@ -1622,6 +1618,23 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
     fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }
+    fn transfer_header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
+        // Never install a transfer-only plan as a pending decode or memo.
+        drop(self.pending_read.take());
+        let Some(location) = self.locate(id, control)? else {
+            return Ok(None);
+        };
+        let plan = self.prepare(
+            location,
+            control,
+            self.limits,
+            &mut [None; 65],
+            0,
+            PlanUse::TransferHeader,
+            &mut [],
+        )?;
+        Ok(Some(plan.header))
+    }
     fn header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
         let pending = self.pending_read.take();
         let Some(location) = self.locate(id, control)? else {
@@ -1653,7 +1666,7 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
                     self.limits,
                     &mut [None; 65],
                     0,
-                    false,
+                    PlanUse::Decode,
                     &mut [],
                 )
                 .map(|plan| Some(plan.header));
@@ -1665,7 +1678,7 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
             self.limits,
             &mut [None; 65],
             0,
-            false,
+            PlanUse::Decode,
             &mut prepared,
         )?;
         self.retain_prepared(prepared.into_iter(), plan.depth + 1, control)?;
@@ -1759,7 +1772,7 @@ impl<S: PackSource> RangePackSet<S> {
                 limits,
                 &mut [None; 65],
                 0,
-                false,
+                PlanUse::Decode,
                 &mut prepared,
             )?;
         }

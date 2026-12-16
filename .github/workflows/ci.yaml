@@ -47,6 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
           cargo test --locked --test http_auth --test history_core
+          cargo test --locked -p git-rs-core --test pack --test upload
           cargo test --locked --lib -- blob::tests blame::reconcile::repository blame::history_index derived_cache::codec::tests http::groups
       - name: Prepare chart validation dependencies
         run: |

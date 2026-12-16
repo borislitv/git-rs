@@ -540,6 +540,149 @@ impl<F: Fn(u64, &mut [u8], &Control)> git_rs_core::pack::ranges::PackSource for 
 }
 
 #[test]
+fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResult<()> {
+    use git_rs_core::pack::ranges::RangePackSet;
+    use git_rs_core::{SnapshotIdentity, SnapshotSession};
+
+    let dir = Directory::new();
+    let [base, middle, tip] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
+    let first = ref_delta(base);
+    let last = ofs_delta(first.len(), 6, 7);
+    let idx = dir.write(
+        "transfer",
+        &[
+            (base, full_hello()),
+            (middle, first.clone()),
+            (tip, last.clone()),
+        ],
+    );
+    let pack = std::fs::read(idx.with_extension("pack"))?;
+    let index = std::fs::read(idx)?;
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let identity = SnapshotIdentity {
+        source: b"transfer".to_vec(),
+        generation: b"one".to_vec(),
+        object_hash: gix_hash::Kind::Sha1,
+    };
+    let pack_size = pack.len();
+    let open = |limits, corrupt| {
+        let provider = RangePackSet::new(
+            SlicePack {
+                pack: &pack,
+                index: &index,
+                after_read: move |offset, bytes: &mut [u8], _: &Control| {
+                    if corrupt && offset == 0 && bytes.len() == pack_size {
+                        bytes[15] ^= 1;
+                    }
+                },
+            },
+            identity.clone(),
+            budget.clone(),
+            limits,
+            acceleration(),
+            &control,
+        )?;
+        SnapshotSession::open(
+            provider.with_prepared_reads(),
+            &identity,
+            control.clone(),
+            budget.clone(),
+            limits,
+        )
+    };
+    // Expanded = 5 + 6 + 6 + 6 + 7 = 30. Workspace = 2 * 7 + 12 = 26.
+    let limits = ReadLimits {
+        max_decode_bytes: 29,
+        ..ReadLimits::default()
+    };
+    let session = open(limits, false)?;
+    let all = [base, middle, tip];
+    let selected = session.select_objects(all, None, &[])?;
+    let mut output = Vec::new();
+    session.write_pack(&selected, &mut output, Default::default())?;
+    let mut expected = pack[..12].to_vec();
+    expected.push(0x76); // OFS -> REF; the base appears later in the output.
+    expected.extend_from_slice(middle.as_slice());
+    expected.extend_from_slice(&last[2..]);
+    expected.extend(first);
+    expected.extend(full_hello());
+    expected.extend_from_slice(checksum(&expected).as_slice());
+    assert_eq!(output, expected);
+
+    let mut bundle = Vec::new();
+    let refs = [
+        (b"refs/tags/a".as_slice(), base),
+        (b"refs/tags/b".as_slice(), middle),
+        (b"refs/tags/c".as_slice(), tip),
+    ];
+    let manifest = session.export_bundle(refs, b"refs/heads/main", &mut bundle)?;
+    manifest.verify(&mut bundle.as_slice())?;
+    assert!(bundle.ends_with(&expected));
+
+    // Include a have so negotiation also walks the visible refs. A tag on a
+    // blob must not turn it into a common commit or require decoding it.
+    use git_rs_core::upload::{UploadSession, Version};
+    let mut upload =
+        UploadSession::new(open(limits, false)?, refs, b"refs/heads/main", Version::V0)?;
+    let mut request = String::new();
+    for id in all {
+        request.push_str(&format!("0032want {id}\n"));
+    }
+    request.push_str(&format!("00000032have {tip}\n0009done\n"));
+    let mut response = Vec::new();
+    upload.run(&mut request.as_bytes(), &mut response, true)?;
+    assert_eq!(
+        response.strip_prefix(b"0008NAK\n"),
+        Some(expected.as_slice())
+    );
+
+    // A common base cannot be referenced by a standalone pack. Materialize
+    // the middle if it fits, but never silently emit a thin pack for the tip.
+    let common = session.select_objects([base], None, &[])?;
+    let subset = session.select_objects(all, Some(&common), &[])?;
+    let mut partial = Vec::new();
+    session.write_pack(&subset, &mut partial, Default::default())?;
+    assert_eq!(&partial[8..12], &2u32.to_be_bytes());
+    assert_eq!(partial[12 + 21 + last.len() - 2], 0x36);
+    let common = session.select_objects([middle, base], None, &[])?;
+    let subset = session.select_objects(all, Some(&common), &[])?;
+    let error = "delta decoded-byte budget exceeded";
+    let result = session.write_pack(&subset, &mut Vec::new(), Default::default());
+    assert!(matches!(result, Err(e) if e.to_string() == error));
+    assert!(matches!(session.header(&tip), Err(e) if e.to_string() == error));
+    assert!(matches!(session.object(&tip), Err(e) if e.to_string() == error));
+
+    let broken = open(limits, true)?;
+    let catalog = broken.catalog_objects()?;
+    let result = broken.write_pack(&catalog, &mut Vec::new(), Default::default());
+    assert!(matches!(result, Err(e) if e.to_string().contains("pack digest mismatch")));
+    for strict in [
+        ReadLimits {
+            max_decode_bytes: 25,
+            ..limits
+        },
+        ReadLimits {
+            max_delta_depth: 1,
+            ..limits
+        },
+        ReadLimits {
+            max_object_bytes: 6,
+            ..limits
+        },
+    ] {
+        let bounded = open(strict, false)?;
+        assert!(bounded.select_objects(all, None, &[]).is_err());
+        assert!(
+            bounded
+                .write_pack(&catalog, &mut Vec::new(), Default::default())
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()> {
     use git_rs_core::pack::ranges::{PackSource, RangePackSet, SharedIndex};
     use git_rs_core::{CapacityBuffer, SnapshotIdentity, VerifiedObjectProvider};

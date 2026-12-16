@@ -53,13 +53,23 @@ pub(crate) struct DecodePlan {
 
 impl DecodePlan {
     pub(crate) fn validate(self, limits: ReadLimits) -> Result<()> {
+        self.check(limits, true)
+    }
+
+    // Transfer inspects size prefixes, but never materializes the intermediate
+    // results. Preserve the same physical chain limits as packed ingestion.
+    fn validate_transfer(self, limits: ReadLimits) -> Result<()> {
+        self.check(limits, false)
+    }
+
+    fn check(self, limits: ReadLimits, reconstruct: bool) -> Result<()> {
         if self.max_object > limits.max_object_bytes {
             return Err(Box::new(ObjectSizeLimit {
                 size: self.max_object as u64,
                 limit: limits.max_object_bytes,
             }));
         }
-        if self.expanded > limits.max_decode_bytes {
+        if reconstruct && self.expanded > limits.max_decode_bytes {
             return Err(invalid("delta decoded-byte budget exceeded"));
         }
         if self.depth > limits.max_delta_depth {

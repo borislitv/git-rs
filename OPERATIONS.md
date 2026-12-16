@@ -94,7 +94,7 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP=1` | Opt into source S3 HTTP only at `<service>.<namespace>.svc.cluster.local`; off by default |
 | `GIT_RS_S3_ACCESS_KEY`, `GIT_RS_S3_SECRET_KEY` | service S3 credentials |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | custom S3 TLS trust roots for the in-process transport |
-| `GIT_RS_CACHE_BYTES` | reusable RAM cache capacity, default 67108864 bytes; `0` disables |
+| `GIT_RS_CACHE_BYTES` | reusable RAM cache capacity for `serve` and `backup`, default 67108864 bytes; `0` disables. Each `backup` starts cold and releases its cache on exit. |
 | `GIT_RS_METADATA_BYTES` | per-snapshot allocation-accounting budget, default/max 134217728 bytes; minimum 4096 |
 | `GIT_RS_OPERATION_SECONDS` | operation deadline, integer `1..3600`, default 120 |
 | `GIT_RS_BLAME_CONCURRENCY`, `GIT_RS_BLAME_WAITERS` | shared receive/upload/blame/history CPU runtime: 1 / 0; concurrency 1–4, waiters 0–3, total at most 4 |

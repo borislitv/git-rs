@@ -42,6 +42,16 @@ Header probes establish physical type/size without inflating a full large blob.
 Strict ingestion still validates all physical incoming objects before publication;
 a header probe, CRC, index lookup or connectivity check alone is not equivalent.
 
+Pack selection and authenticated compressed copies enforce the physical object,
+delta depth, instruction and workspace limits without charging the cumulative
+size of intermediate results they never reconstruct. Transfer probes do not
+populate the decoder cache. Reuse requires an authenticated source encoding and,
+for a delta, its exact base in the outgoing pack. If the base is absent (for
+example, excluded by a common commit), the writer must reconstruct the object
+within the ordinary cumulative decode limit or fail. It never silently emits a
+thin pack. Tree, commit and tag bodies used to select the closure also remain
+subject to the full decode checks.
+
 ## Shared core foundation
 
 `crates/git-core` provides the versioned `git-rs-core` library. Its

@@ -462,6 +462,12 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for RewrittenProvider<P> 
         }
         self.base.header(id, control)
     }
+    fn transfer_header(&self, id: &oid, control: &Control) -> Result<Option<Header>> {
+        if self.lookup.get(&id.to_owned()).is_some() {
+            return self.header(id, control);
+        }
+        self.base.transfer_header(id, control)
+    }
     fn object(
         &self,
         id: &oid,
