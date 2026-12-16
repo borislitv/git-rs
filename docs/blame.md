@@ -169,6 +169,20 @@ after proving that the target's sole immediate parent has the same literal path,
 entry mode and verified blob. It is never published or re-signed under the child
 key.
 
+After a push, a signed persistent reader can also use an older
+`blame-lineage-v1` index before the worker publishes the new tip. After the
+exact lookups and unchanged-parent proof, discovery probes each sole parent
+before advancing past it. It checks up to one history block (256 edges) for
+lineage and the first 100 for replacement seeds and completed maps. It uses
+the existing graph and discovery time bounds. The directory is a hint only.
+The reader authenticates the ancestor chain and computes physical Myers edits
+for the intervening versions of the same regular file. The join must agree on
+commit, blob and line count. The result can serve full porcelain or groups
+without claiming a build, signing imported work or publishing an index.
+Unsupported topology, missing or rejected evidence, or insufficient workspace
+falls back to ordinary attribution under the original job deadline. A non-tip
+request may still need a separate reachability walk.
+
 The `blame-replacement-seed-v1` optimization covers a narrow changed-file case
 in signing mode. The full pinned blame engine produces the base attribution;
 the seed certifies a linear history with one regular file at the literal path and

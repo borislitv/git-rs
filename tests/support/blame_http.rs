@@ -178,6 +178,10 @@ fn run() -> Result<()> {
     let work = Arc::new(work_observer::WorkObserver::new(
         gate_observer,
         args.iter().any(|arg| arg == "--attribution-progress"),
+        option(&args, "--watch-source")
+            .ok()
+            .map(|hex| git_rs::protocol::Oid::parse(hex.as_bytes()))
+            .transpose()?,
     ));
     blame = blame.with_observer(work.clone());
     let _serving = ServingSocket::bind(&PathBuf::from(option(&args, "--socket")?))?;

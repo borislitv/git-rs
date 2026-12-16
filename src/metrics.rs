@@ -394,11 +394,32 @@ pub(crate) fn blame_segment_work([edges, lanes, cpu_ns, cpu_samples, capacity]: 
 }
 
 static GROUP_REUSES: AtomicU64 = AtomicU64::new(0);
+static LINEAGE_FRESH: AtomicU64 = AtomicU64::new(0);
+static LINEAGE_REUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn blame_lineage_extension(fresh: usize, reused: usize) {
+    LINEAGE_FRESH.fetch_add(fresh as u64, Ordering::Relaxed);
+    LINEAGE_REUSED.fetch_add(reused as u64, Ordering::Relaxed);
+}
 pub(crate) fn blame_group_reuse() {
     GROUP_REUSES.fetch_add(1, Ordering::Relaxed);
 }
 
 fn render_blame_segments(output: &mut String) {
+    let steps = "git_rs_blame_lineage_extension_steps_total";
+    header(
+        output,
+        steps,
+        "Physical and reused steps in successful on-demand lineage extensions.",
+        "counter",
+    );
+    for (kind, counter) in [("fresh", &LINEAGE_FRESH), ("reused", &LINEAGE_REUSED)] {
+        writeln!(
+            output,
+            "{steps}{{kind=\"{kind}\"}} {}",
+            counter.load(Ordering::Relaxed)
+        )
+        .unwrap();
+    }
     header(
         output,
         "git_rs_blame_group_reuses_total",

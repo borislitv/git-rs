@@ -4,10 +4,11 @@ import os
 import re
 import signal
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from warm_repository_runtime import BORDER, HOT, Repository
-from warm_reconcile_runtime import BRANCH, eventually, fixture_parser, http, require, run
+from warm_reconcile_runtime import BODY_KIND, BRANCH, MAP_KIND, SEED_KIND, eventually, fixture_parser, http, require, run
 
 EDGE = 'blame-transition-v1'
 INDEX = 'blame-lineage-v1'
@@ -65,6 +66,139 @@ class Adaptive(Repository):
         # Simulate the passage of the scheduling TTL after a worker exits.
         self.admin(f"UPDATE git_rs.warm_progress SET lease_until='-infinity' "
                    f"WHERE worker='{self.login}' AND repo_id='{self.repo}'")
+
+    def extensions(self, remote, base):
+        # A two-layer signed base, no worker, three real pushes. Change the
+        # middle of one file while keeping the nested file byte-identical.
+        roots = self.artifacts(base, INDEX)
+        require(set(roots) == set(HOT), 'both base indexes required')
+        below = self.native('rev-parse', f'{base}^').decode().strip()
+        clone = self.directory / 'readback'
+        run([self.git, 'clone', '-q', '--single-branch', '-b', 'main', remote, clone], self.base, 'native clone')
+        stream = bytearray()
+        for n in range(1, 102):
+            body = f'stable\nedit {n}\nnew line\nnon-terminated'.encode()
+            stream += (f'commit refs/heads/changes\ncommitter Fixture <a@example.invalid> {946686000+n} +0000\n'
+                       f'data 4\nedit\n').encode()
+            if n == 1:
+                stream += f'from {base}\n'.encode()
+            stream += f'M 100644 inline hot\ndata {len(body)}\n'.encode() + body + b'\n\n'
+        run([self.git, '-C', self.checkout, 'fast-import', '--quiet'], self.base, 'linear suffix', stream)
+        for depth in (1, 100, 101):
+            tip = self.native('rev-parse', f'changes~{101-depth}').decode().strip()
+            expected = self.oracle(tip, HOT[0])
+            args = [*self.observer_args(seconds=90), '--watch-source', below]
+            with self.service(f'extend-{depth}', args, self.foreground) as (metrics, port):
+                start = monotonic()
+                # The receive process owns a 120 s operation. Let it return
+                # its status even for a bulk fast-forward in a debug build.
+                run([self.git, '-C', self.checkout, 'push', '--quiet', remote, f'{tip}:{BRANCH}'],
+                    self.base, f'native push to +{depth}', seconds=125)
+                ack = monotonic()
+                # No readiness poll, PG query, or oracle between ACK and GET.
+                self.exact(port, tip, HOT[0], expected)
+                eof = monotonic()
+                self.exact(port, tip, HOT[0], expected)
+                self.parity(port, tip, [HOT[1]])
+                self.groups(port, tip, HOT[0], '2,3')
+                self.groups(port, tip, HOT[0])
+                self.groups(port, tip, HOT[1])
+                self.groups(port, tip, HOT[1], '1,1')
+                observed = http(metrics, '/metrics')[1].splitlines()
+                for sample in (
+                    f'git_rs_blame_lineage_extension_steps_total{{kind="fresh"}} {5 * depth}',
+                    f'git_rs_blame_lineage_extension_steps_total{{kind="reused"}} {5 * 1002}',
+                    f'git_rs_fixture_work_last_lineage_fresh{{kind="foreground"}} {depth}',
+                    'git_rs_fixture_work_last_lineage_reused{kind="foreground"} 1002',
+                    'git_rs_fixture_work_completions{kind="foreground"} 5',
+                    'git_rs_fixture_watched_source_reads_total 0',
+                    'git_rs_fixture_body_build_claims_total{outcome="owned"} 0',
+                    'git_rs_blame_group_reuses_total 2',
+                ):
+                    require(sample.encode() in observed, f'+{depth} extension: expected {sample}')
+                require(not any(self.artifacts(tip, k) for k in (INDEX, EDGE, BODY_KIND, MAP_KIND, SEED_KIND)),
+                        'composed answer published')
+                require(self.artifacts(base, INDEX) == roots, 'changed base during foreground reuse')
+                # Non-tip reachability is allowed to walk older commits. This
+                # also proves the provider watch was live on this reader.
+                self.parity(port, base, HOT)
+                self.parity(port, below, [HOT[0]])
+                require(re.search(rb'(?m)^git_rs_fixture_watched_source_reads_total [1-9]', http(metrics, '/metrics')[1]),
+                        'provider watch did not see its positive control')
+                print(f'Synthetic +{depth}: push_ms={(ack-start)*1000:.1f} first_get_eof_ms={(eof-ack)*1000:.1f}',
+                      flush=True)
+            self.drain()
+        self.native_index(clone, tip)
+        run([self.git, '-C', clone, 'fsck', '--strict'], self.base, 'native readback fsck')
+        # A hot directory hint with the wrong signer must not supply attribution.
+        with self.service('rotated', [*args, '--checkpoint-fixture-key'], self.foreground) as (metrics, port):
+            self.exact(port, tip, HOT[0], expected)
+            observed = http(metrics, '/metrics')[1]
+            require(b'git_rs_blame_lineage_extension_steps_total{kind="reused"} 0\n' in observed
+                    and re.search(rb'(?m)^git_rs_fixture_watched_source_reads_total [1-9]', observed),
+                    'unauthenticated ancestor did not fall back to physical history')
+            require(self.artifacts(base, INDEX) == {HOT[1]: roots[HOT[1]]}, 'wrong invalidation scope')
+        self.drain()
+
+    def topology(self, remote):
+        # Build a separate synthetic DAG. The merge takes lines from both
+        # parents; a first-parent approximation cannot match this oracle.
+        path, renamed = b'generated', b'renamed'
+        rows = [f'generated row {i}\n'.encode() for i in range(20)]
+        blob = b''.join(rows)
+        left, right = b'left\n' + b''.join(rows[1:]), b''.join(rows[:-1]) + b'right\n'
+        merged = b'left\n' + b''.join(rows[1:-1]) + b'right\n'
+        stream = bytearray()
+
+        def revision(mark, parents, name, data, mode='100644'):
+            stream.extend(f'commit refs/heads/synth-{mark}\nmark :{mark}\n'
+                          f'committer Fixture <a@example.invalid> {946690000+mark} +0000\ndata 3\ndag\n'.encode())
+            for i, parent in enumerate(parents):
+                stream.extend(f'{"merge" if i else "from"} :{parent}\n'.encode())
+            stream.extend(b'deleteall\n')
+            if mode == '160000':
+                stream.extend(b'M 160000 :1 ' + name + b'\n')
+            elif data is not None:
+                stream.extend(f'M {mode} inline '.encode() + name + f'\ndata {len(data)}\n'.encode() + data + b'\n')
+            stream.extend(b'\n')
+
+        revision(1, [], path, blob)
+        revision(2, [1], path, left)
+        revision(3, [1], path, right)
+        revision(4, [2, 3], path, merged)
+        revision(5, [4], renamed, merged)
+        revision(6, [5], renamed, merged + b'last', '100755')
+        revision(7, [6], renamed, None)
+        revision(8, [7], renamed, b'target')
+        revision(9, [8], renamed, b'target', '120000')
+        revision(10, [9], renamed, b'target')
+        revision(11, [10], renamed, None, '160000')
+        revision(12, [11], renamed, blob)
+        run([self.git, '-C', self.checkout, 'fast-import', '--quiet'], self.base, 'generated DAG', stream)
+        self.native('push', '--quiet', remote, 'synth-12:refs/heads/topology')
+        sha = lambda n: self.native('rev-parse', f'synth-{n}').decode().strip()
+        with self.service('topology', self.observer_args(seconds=90), self.foreground) as (metrics, port):
+            for n in (4, 5, 6, 8, 9, 10):
+                name = path if n == 4 else renamed
+                expected = self.oracle(sha(n), name)
+                if n == 4:
+                    require(all(sha(p).encode() in expected for p in (2, 3)), 'not a mixed merge')
+                self.exact(port, sha(n), name, expected)
+            for n in (7, 11):
+                require(http(port, f'{self.path_prefix}/blame/{sha(n)}?path=renamed') == (404, b''),
+                        'absent path or gitlink served')
+            # Known pinned-producer limitation. Native Git succeeds; require an
+            # explicit failure, never invented provenance or a signed answer.
+            direct = sha(12)
+            require(self.oracle(direct, renamed), 'missing native type-change oracle')
+            require(http(port, f'{self.path_prefix}/blame/{direct}?path=renamed') == (500, b''),
+                    'requalify gitlink-to-file transition against native Git')
+            require(not any(self.artifacts(direct, k) for k in (INDEX, BODY_KIND, MAP_KIND, SEED_KIND)),
+                    'published unsupported type change')
+            require(b'git_rs_blame_lineage_extension_steps_total{kind="fresh"} 0\n' in http(metrics, '/metrics')[1],
+                    'unexpected linear attribution on generated DAG')
+        self.drain()
+        print('Generated merge, rename, mode, delete/re-add and symlink parity; gitlink-to-file failure isolated')
 
     def consumers(self, push, base):
         # Two replicas use the same explicitly bound application login. The
@@ -171,6 +305,10 @@ class Adaptive(Repository):
                     self.grant('alice', 'none')
                     require(http(port, f'{self.path_prefix}/blame/{tip}?path=hot')[0] != 200, 'revoked result served')
             self.drain()
+            self.grant('alice', 'reader')
+            self.extensions(remote, tip)
+            self.topology(remote)
+            self.grant('alice', 'none')
             self.consumers(push, base)
         print('Passed adaptive restart, threshold, push, old/new native parity and ACL')
 

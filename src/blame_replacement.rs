@@ -2,8 +2,8 @@
 //! or producer authority. A composed result is not a new certified seed.
 use super::batch::WriterProof;
 use super::{
-    Request, SourceAccess, codec_runtime_failure, completed, derive::Environment, memo::Profile,
-    optional_cache_for,
+    Request, SourceAccess, codec_runtime_failure, completed, derive::Environment, history_index,
+    lineage, memo::Profile, optional_cache_for,
 };
 use crate::derived_cache::{
     ArtifactKey, BlameArtifacts, BlameBuilds, BuildLimits, BuildLookup, KeyParts,
@@ -16,12 +16,15 @@ use git_rs_core::{
 };
 use std::{sync::Arc, time::Duration};
 
-const MAX_SUFFIX: usize = 100;
+// Keep the existing seed and completed-map discovery window. On a persistent
+// reader look for a ready lineage within one census block, not the whole graph.
+const LEGACY_SUFFIX: usize = 100;
 
 pub(super) enum Discovery {
     Miss,
     Legacy(ReplacementBlame),
     Completed(completed::Imported),
+    Lineage(lineage::Candidate),
 }
 
 fn key(
@@ -59,12 +62,14 @@ pub(super) fn enabled(env: &Environment) -> bool {
 /// would read commits below a usable base. Only exact raw-path candidates are
 /// discovered; there is no independent rename heuristic. Normal blame handles
 /// renames, merges and other discovery misses.
+#[allow(clippy::too_many_arguments)] // Discovery shares the exact preflight and signer scope.
 pub(super) fn discover(
     env: &Environment,
     source: &Arc<Source>,
     session: &SnapshotSession<LazySnapshot>,
     principal: &str,
     request: BlameRequest<'_>,
+    lineage: Option<&lineage::Store<'_>>,
     control: &Control,
     budget: &CapacityBudget,
 ) -> Result<Discovery> {
@@ -80,21 +85,28 @@ pub(super) fn discover(
         return Err(invalid("blame discovery source mismatch"));
     }
     let profile = Profile::verified(&env.options, env.resources)?;
-    let limits = env.resources.read_limits(&env.options);
-    let ceiling = MAX_SUFFIX
-        .min(limits.max_graph_edges)
-        .min(limits.max_graph_objects.saturating_sub(1));
+    let indexed = lineage.filter(|_| general && cache.persistent());
+    let window = if indexed.is_some() {
+        history_index::ROWS.max(LEGACY_SUFFIX)
+    } else {
+        LEGACY_SUFFIX
+    };
     let allowance =
         (control.remaining().min(process::remaining()?) / 4).min(Duration::from_secs(10));
     let result = optional_cache_for(control, allowance, || {
-        // At most two canonical keys, hash query parameters and a scoped read
+        // At most three canonical keys, hash query parameters and a scoped read
         // exist at any depth. Never retain a full suffix of candidate keys.
         let _keys = budget.reservation(8 * 8192)?;
         let artifacts = BlameArtifacts::new(cache);
-        let mut cursor = request.commit.to_owned();
-        for depth in 0..=ceiling {
+        // The session applies its graph limits. Directory probes do not load
+        // attribution; each actual cache read rechecks the producer and source.
+        let mut parents = session.completed_candidates(request)?;
+        for depth in 1..=window {
             control.check()?;
             process::check_operation()?;
+            let Some(cursor) = parents.next().transpose()? else {
+                break;
+            };
             let candidate = BlameRequest {
                 commit: &cursor,
                 path: request.path,
@@ -102,21 +114,25 @@ pub(super) fn discover(
             // At the same base preserve the legacy specialized response when
             // its original physical suffix proof succeeds. It cannot suppress
             // general lookup on a miss or at a nearer base.
-            let legacy_key = (legacy && depth != 0)
+            let legacy_key = (legacy && depth <= LEGACY_SUFFIX)
                 .then(|| key(env, source, principal, candidate, &profile))
                 .transpose()?;
-            // The caller has already probed depth zero, before parent-body lookup.
-            let completed_key = (general && depth != 0)
+            let completed_key = (general && depth <= LEGACY_SUFFIX)
                 .then(|| completed::key(env, source, principal, candidate, &profile))
                 .transpose()?;
-            // Query both at one depth together. A failed legacy hit gets one
-            // exact general read, not a duplicate hint query.
-            let hint = match (legacy_key.as_ref(), completed_key.as_ref()) {
-                (Some(legacy), Some(map)) => cache.first_ready_hint(&[legacy, map])?,
-                (Some(key), None) | (None, Some(key)) => cache.first_ready_hint(&[key])?,
-                (None, None) => None,
-            };
-            if let Some(index) = hint {
+            let id = cursor.as_slice().try_into()?;
+            let index_key = indexed.map(|store| store.index_key(&id)).transpose()?;
+            // Probe all applicable formats together. Skip depth lookahead even
+            // for a long suffix: a hit must not read the base's own parent.
+            let keys: Vec<_> = legacy_key
+                .iter()
+                .chain(&completed_key)
+                .chain(&index_key)
+                .collect();
+            if let Some(index) = cache.first_ready_hint(&keys)? {
+                if index_key.is_some() && index == keys.len() - 1 {
+                    return Ok(Discovery::Lineage(lineage::Candidate { id, depth }));
+                }
                 if index == 0
                     && let Some(key) = legacy_key.as_ref()
                 {
@@ -138,14 +154,14 @@ pub(super) fn discover(
                 {
                     return Ok(Discovery::Completed(map));
                 }
+                // A stale or ineligible seed/map must not hide an index at
+                // this same commit. Only pay for a second probe in this case.
+                if let Some(key) = &index_key
+                    && cache.first_ready_hint(&[key])?.is_some()
+                {
+                    return Ok(Discovery::Lineage(lineage::Candidate { id, depth }));
+                }
             }
-            if depth == ceiling {
-                break;
-            }
-            let Some(parent) = session.completed_candidate_parent(candidate)? else {
-                break;
-            };
-            cursor = parent;
         }
         Ok(Discovery::Miss)
     })?;

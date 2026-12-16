@@ -726,8 +726,9 @@ impl<'a> Replay<'a> {
             blob: None,
         }
     }
-    /// Caller verifies the entire block's writer MAC and expected key before
-    /// parsing. Every edge must consume both coordinate spaces exactly.
+    /// Accept only a local physical block or a block whose entire writer MAC
+    /// and expected key the caller verified before parsing. Every edge must
+    /// consume both coordinate spaces exactly.
     pub fn authenticated(&mut self, bytes: &'a [u8]) -> Result<Option<Link>, BlameError> {
         let mut r = Reader(bytes);
         let compact = match r.take(4)? {

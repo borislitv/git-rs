@@ -202,6 +202,81 @@ fn compact_spans_match_git_at_historical_tips() {
 }
 
 #[test]
+fn physical_suffix_joins_only_the_matching_compact_base_within_the_job_limits() {
+    use git_rs_core::SnapshotSession;
+    use git_rs_core::blame::lineage::{LocalSpan, Replay};
+    let mut repo = Fixture::new();
+    let path = b"rows";
+    let root = repo.commit(&[(path, b"a\nb\n", "100644")], &[], 1, b"root\n", None);
+    let base = repo.commit(&[(path, b"a\nc\n", "100644")], &[root], 2, b"edit\n", None);
+    let tip = repo.commit(
+        &[(path, b"line\na\nc\n", "100755")],
+        &[base],
+        3,
+        b"add\n",
+        None,
+    );
+    let budget = CapacityBudget::new(64 << 20);
+    let control = control();
+    {
+        let session = repo.session(budget.clone(), control.clone());
+        let mut span = LocalSpan::new(base.as_slice().try_into().unwrap(), &budget).unwrap();
+        let old = session
+            .lineage_block(
+                BlameRequest {
+                    commit: &base,
+                    path,
+                },
+                2,
+            )
+            .unwrap()
+            .unwrap();
+        span.push(&old, &control).unwrap();
+        let certificate = span.compact(&control).unwrap();
+        let request = BlameRequest { commit: &tip, path };
+        let suffix = session.lineage_block(request, 1).unwrap().unwrap();
+        let prefix = || {
+            let mut r = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
+            let link = r.authenticated(suffix.bytes()).unwrap().unwrap();
+            assert_eq!(link.commit.as_slice(), base.as_slice());
+            r
+        };
+        // Joining commit, blob and line count.
+        for offset in [4, 24, 47] {
+            let mut bad = certificate.bytes().to_vec();
+            bad[offset] ^= 1;
+            assert!(prefix().authenticated(&bad).is_err());
+        }
+        let compose = || {
+            let mut r = prefix();
+            assert!(r.authenticated(certificate.bytes()).unwrap().is_none());
+            assert_eq!(r.steps(), 3);
+            r
+        };
+        let mut limits = BlameOptions::default().read_limits();
+        limits.max_graph_edges = 1;
+        let tight = SnapshotSession::open(
+            repo.provider(),
+            session.identity(),
+            control.clone(),
+            budget.clone(),
+            limits,
+        )
+        .unwrap();
+        assert!(compose().render(&tight, request).is_err());
+        let body = compose().render(&session, request).unwrap();
+        assert!(body.chunks().flatten().copied().eq(repo.native(tip, path)));
+        let pending = compose();
+        control.cancel();
+        assert!(matches!(
+            pending.render(&session, request),
+            Err(BlameError::Stopped(StopReason::Cancelled))
+        ));
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn independent_segments_match_flat_and_native_porcelain() {
     let mut repo = Fixture::new();
     let path = b"raw-\xff";
