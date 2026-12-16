@@ -32,6 +32,12 @@ const EDGE: &str = "blame-transition-v1";
 const INDEX: &str = "blame-lineage-v1";
 const SPAN: &str = "blame-span-v1";
 
+/// A directory hint, never a proof of ancestry or of the stored bytes.
+pub(super) struct Candidate {
+    pub id: Id,
+    pub depth: usize,
+}
+
 pub(super) struct Bundle {
     pub bytes: CapacityBuffer,
     pub steps: usize,
@@ -83,6 +89,9 @@ impl<'a> Store<'a> {
             representation: "linear-myers-v1",
             producer: &self.profile.id,
         })
+    }
+    pub fn index_key(&self, commit: &Id) -> Result<ArtifactKey> {
+        self.key(commit, INDEX)
     }
     fn access(&self, commit: &Id, kind: &str) -> Result<Arc<SourceAccess>> {
         Ok(Arc::new(SourceAccess {
@@ -320,12 +329,24 @@ impl<'a> Store<'a> {
     fn replay<'b>(
         &self,
         id: Id,
+        suffix: Option<&'b LocalBlock>,
         wire: &'b [u8],
         budget: &CapacityBudget,
         control: &Control,
     ) -> Result<Replay<'b>> {
         let mut replay = Replay::new(id, control, budget);
+        // Only the typed physical producer or a verified frame may feed replay.
+        // Replay checks the joining commit, blob and line count, not just depth.
         let mut expected = id;
+        if let Some(block) = suffix {
+            let link = replay
+                .authenticated(block.bytes())?
+                .ok_or_else(|| invalid(BAD))?;
+            if replay.steps() != block.steps() || Some(link) != block.next() {
+                return Err(invalid(BAD));
+            }
+            expected = link.commit;
+        }
         let mut bytes = wire;
         while !bytes.is_empty() {
             let (frame, rest) = bytes
@@ -353,7 +374,7 @@ impl<'a> Store<'a> {
         budget: &CapacityBudget,
         control: &Control,
     ) -> Result<CompletePorcelain> {
-        let result = self.replay(id, wire, budget, control)?.render(
+        let result = self.replay(id, None, wire, budget, control)?.render(
             session,
             BlameRequest {
                 commit: &gix::ObjectId::from(id),
@@ -409,39 +430,56 @@ fn frame_len(bytes: &[u8]) -> Result<usize> {
 }
 
 pub(super) fn lookup<P: VerifiedObjectProvider>(
-    env: &Environment,
-    source: &Arc<Source>,
-    principal: &str,
+    store: &Store<'_>,
     query: &super::Request,
+    ancestor: Option<Candidate>,
     session: &SnapshotSession<P>,
     budget: &CapacityBudget,
     control: &Control,
-) -> Result<Option<super::Bytes>> {
-    let store = Store::new(env, source, principal, query.path())?;
+) -> Result<Option<(super::Bytes, usize)>> {
+    let source = store.source;
     let id = query.commit.0;
     let generation = source.snapshot.generation;
-    if let Some(lines) = query.groups
+    if ancestor.is_none()
+        && let Some(lines) = query.groups
         && let Some(selection) = store
             .proof
             .groups
-            .get(&store.key(&id, INDEX)?, generation, lines)
+            .get(&store.index_key(&id)?, generation, lines)
     {
         control.check()?;
         crate::metrics::blame_group_reuse();
-        return Ok(Some(super::Bytes::Resident(selection)));
+        return Ok(Some((super::Bytes::Resident(selection), 0)));
     }
+    let base = ancestor.as_ref().map_or(id, |a| a.id);
     let Some(wire) = super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
-        store.bundle(&id, budget, control)
+        store.bundle(&base, budget, control)
     })?
     .flatten() else {
+        source.check()?;
         return Ok(None);
     };
     let render = || -> Result<super::Bytes> {
-        let replay = store.replay(id, wire.bytes.as_slice(), budget, control)?;
         let request = BlameRequest {
             commit: &gix::ObjectId::from(id),
             path: query.path(),
         };
+        // Only perform physical attribution after authenticating the base. The
+        // result is private to this read; publication belongs to the warmer.
+        let suffix = if let Some(candidate) = ancestor {
+            let block = session
+                .lineage_block(request, candidate.depth)?
+                .ok_or_else(|| invalid("unsupported lineage suffix"))?;
+            if block.steps() != candidate.depth
+                || block.next().map(|link| link.commit) != Some(base)
+            {
+                return Err(invalid(BAD));
+            }
+            Some(block)
+        } else {
+            None
+        };
+        let replay = store.replay(id, suffix.as_ref(), wire.bytes.as_slice(), budget, control)?;
         Ok(match query.groups {
             Some(selection) => {
                 let admission = store.cache.group_workspace();
@@ -465,7 +503,7 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
                     }
                     source.check()?;
                     store.proof.groups.insert(
-                        store.key(&id, INDEX)?,
+                        store.index_key(&id)?,
                         generation,
                         table,
                         digest.finish(),
@@ -479,7 +517,7 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
         })
     };
     match render() {
-        Ok(body) => Ok(Some(body)),
+        Ok(body) => Ok(Some((body, wire.steps))),
         Err(e) if super::codec_runtime_failure(e.as_ref()) => Err(e),
         Err(_) => {
             control.check()?;

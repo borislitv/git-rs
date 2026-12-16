@@ -2,6 +2,7 @@
 use git_rs::{
     Result,
     blame::{Observer, Phase, WorkStatistics},
+    protocol::Oid,
 };
 use git_rs_core::Control;
 use git_rs_core::blame::BlameProgressSnapshot;
@@ -22,6 +23,8 @@ pub struct WorkObserver {
     records: Mutex<[Record; 2]>,
     body_hits: AtomicU64,
     body_claims: [AtomicU64; 3],
+    watch_source: Option<Oid>,
+    watched_reads: AtomicU64,
     progress_enabled: bool,
     progress: Mutex<ProgressState>,
     range: Mutex<(u64, VerificationStats)>,
@@ -29,12 +32,18 @@ pub struct WorkObserver {
 
 type ProgressState = (u64, Option<(BlameProgressSnapshot, Duration, bool)>);
 impl WorkObserver {
-    pub fn new(gate: Option<Arc<dyn Observer>>, progress_enabled: bool) -> Self {
+    pub fn new(
+        gate: Option<Arc<dyn Observer>>,
+        progress_enabled: bool,
+        watch_source: Option<Oid>,
+    ) -> Self {
         Self {
             gate,
             records: Mutex::new([Record::default(); 2]),
             body_hits: AtomicU64::new(0),
             body_claims: std::array::from_fn(|_| AtomicU64::new(0)),
+            watch_source,
+            watched_reads: AtomicU64::new(0),
             progress_enabled,
             progress: Mutex::new((0, None)),
             range: Mutex::new((0, VerificationStats::default())),
@@ -49,6 +58,12 @@ impl WorkObserver {
             "git_rs_fixture_body_hits_total {}\n",
             self.body_hits.load(Ordering::Relaxed)
         );
+        if self.watch_source.is_some() {
+            out.push_str(&format!(
+                "git_rs_fixture_watched_source_reads_total {}\n",
+                self.watched_reads.load(Ordering::Relaxed)
+            ));
+        }
         for (outcome, count) in ["owned", "pending", "unavailable"]
             .into_iter()
             .zip(&self.body_claims)
@@ -71,6 +86,8 @@ impl WorkObserver {
                     ("mapping_computations", stats.fresh_mapping_computations),
                     ("mapping_rejected", stats.rejected_mappings),
                     ("mapping_completed", stats.completed_mappings),
+                    ("lineage_fresh", stats.lineage_fresh as u64),
+                    ("lineage_reused", stats.lineage_reused as u64),
                     ("completed_map_lines", u64::from(stats.completed_map_lines)),
                     ("completed_map_miss", u64::from(stats.completed_map_miss)),
                     ("objects_reused", stats.objects_reused),
@@ -153,6 +170,15 @@ impl WorkObserver {
     }
 }
 impl Observer for WorkObserver {
+    fn source_read(&self, id: &gix::hash::oid, _: bool, _: &Control) {
+        if self
+            .watch_source
+            .is_some_and(|watch| id.as_bytes() == watch.0)
+        {
+            self.watched_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn range_verification_closed(&self, stats: VerificationStats) {
         let mut state = self.range.lock().unwrap_or_else(|e| e.into_inner());
         state.0 = state.0.saturating_add(1);

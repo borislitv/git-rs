@@ -368,6 +368,12 @@ require restoring many transition records. Neither a census block nor an isolate
 transition proves that the complete result is ready. Merge, rename and missing
 path cases retain the ordinary segmented/native Rust attribution path.
 
+Reader readiness does not wait for warming. A new process reads the shared
+index from the configured cache (including all-PostgreSQL deployments) on
+demand. A [foreground extension](blame.md) can join an unpublished tip's
+physical suffix to an indexed ancestor. Only the worker publishes the new
+lineage. A cold first read may take longer than subsequent range selections.
+
 `git rblame -L` sends only intersecting group headers. On the first request a
 reader verifies the complete signed chain and the physical blob. A signed,
 persistent reader may keep a local table of group boundaries, headers and the
@@ -393,13 +399,18 @@ Run `tests/warm_lineage_runtime.py` with the same fresh, owned loopback fixture
 arguments as the repository test below, with `git-rblame` next to `git-rs`.
 It uses separate database roles, tests the additive migration on a populated
 schema, kills a worker and advances its expired scheduling lease, compares native
-full and range output, and exercises two consumers. Use a fresh fixture for each run.
+full and range output, and exercises two consumers. With the worker stopped it
+checks fresh readers at +1, +100 and +101 from a layered index, watches for
+provider requests for the base's parent commit, and exercises wrong-signer
+fallback, native clone/fetch and a separate generated merge and type-change
+history. Use a fresh fixture for each run.
 
 ### Retention and compatibility
 
-One known producer limitation is a direct gitlink-to-regular-file transition. The worker
-can select the restored file but fail native attribution. It counts and retries the failure
-and continues with the remaining paths. A normal deletion and re-addition is tested separately.
+A gitlink is not a blob. When a regular file replaces it, the old submodule
+commit cannot supply lines. The generated history tests foreground attribution
+and warmed reads against native Git. The worker test also refuses publication
+of one body, checks progress on the other path and verifies recovery on retry.
 
 With `GIT_RS_CACHE_PERSISTENT=1`, completed results are retained across branch changes,
 including deletion of the file. Historical commits remain queryable. There is no

@@ -326,6 +326,54 @@ fn completed_candidate_checks_raw_path_without_reading_parent() {
 }
 
 #[test]
+fn candidate_walk_is_lazy_bounded_and_stops_on_cancellation() {
+    use git_rs_core::{StopReason, blame::BlameError};
+    let mut fixture = Fixture::new();
+    let root = fixture.commit(&[(PATH, b"a\n", "100644")], &[], 1, b"root\n", None);
+    let base = fixture.commit(&[(PATH, b"b\n", "100644")], &[root], 2, b"base\n", None);
+    let tip = fixture.commit(&[(PATH, b"c\n", "100644")], &[base], 3, b"tip\n", None);
+    let provider = fixture.provider();
+    let forbidden = BTreeSet::from([base, root]);
+    let reads = ForbiddenReads::default();
+    let budget = CapacityBudget::new(64 << 20);
+    let stop = control();
+    let session = |objects, edges| {
+        let mut limits = BlameOptions::default().read_limits();
+        limits.max_graph_objects = objects;
+        limits.max_graph_edges = edges;
+        SnapshotSession::open(
+            SuffixOnly {
+                inner: &provider,
+                old_commits: &forbidden,
+                reads: &reads,
+            },
+            provider.identity(),
+            stop.clone(),
+            budget.clone(),
+            limits,
+        )
+        .unwrap()
+    };
+    for (objects, edges) in [(2, 3), (3, 1)] {
+        let bounded = session(objects, edges);
+        let mut parents = bounded.completed_candidates(request(&tip)).unwrap();
+        assert_eq!(parents.next().unwrap().unwrap(), base);
+        assert!(parents.next().is_none());
+    }
+    let live = session(3, 2);
+    let mut parents = live.completed_candidates(request(&tip)).unwrap();
+    assert_eq!(parents.next().unwrap().unwrap(), base);
+    stop.cancel();
+    assert!(matches!(
+        parents.next(),
+        Some(Err(BlameError::Stopped(StopReason::Cancelled)))
+    ));
+    assert!(parents.next().is_none());
+    assert_eq!(reads.total(), 0, "walk advanced beyond the requested edge");
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn replacement_declines_uncertifiable_base_or_suffix() {
     let mut fixture = Fixture::new();
     let mut commit = |path: &[u8], lines: &[u8], parents: &[ObjectId], time| {

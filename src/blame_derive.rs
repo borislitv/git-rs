@@ -2,7 +2,7 @@
 use super::{
     Body, Bytes, Observer, Outcome, Phase, Request, SourceAccess, artifact_key,
     batch::{BatchSnapshot, WriterProof},
-    codec_runtime_failure, completed, lookup,
+    codec_runtime_failure, completed, lineage, lookup,
     memo::{Checkpoints, Profile, WorkSet},
     observe, optional_cache, optional_cache_for, publish_body, replacement,
 };
@@ -64,6 +64,9 @@ pub struct WorkStatistics {
     /// Edges checked by complete-seed composition, separate from traversal.
     pub replacement_suffix_edges: usize,
     pub replacement_edges: usize,
+    /// Physical suffix and authenticated ancestor steps, excluding directory hints.
+    pub lineage_fresh: usize,
+    pub lineage_reused: usize,
     /// Final target lines actually attributed by an authenticated complete map.
     pub completed_map_lines: u32,
     /// A general-map lookup was attempted but did not supply attribution.
@@ -80,7 +83,7 @@ pub struct WorkStatistics {
     pub imported_objects_reused: u64,
     /// Imported complete wire copies returned; core separately validates/counts hits.
     pub imported_mapping_loads: u64,
-    /// Measured attribution/checkpoint wall time, excluding porcelain encoding.
+    /// Attribution/checkpoint wall time. Composed answers include rendering.
     pub elapsed: std::time::Duration,
 }
 
@@ -224,11 +227,13 @@ pub(super) fn derive_source(
     let attempt_map = !reconcile && env.reuse && completed::enabled(&env);
     let mut imported = None;
     let mut phase = Phase::CacheHit;
+    let index = (attempt_map && cached.is_none())
+        .then(|| lineage::Store::new(&env, &source, &principal, query.path()))
+        .transpose()?;
     if !reconcile && cached.is_none() {
-        if attempt_map
-            && let Some(result) = super::lineage::lookup(
-                &env, &source, &principal, &query, &preflight, budget, control,
-            )?
+        if let Some(store) = &index
+            && let Some((result, _)) =
+                lineage::lookup(store, &query, None, &preflight, budget, control)?
         {
             drop(preflight);
             observe(&env.observer, Phase::CacheHit, control)?;
@@ -266,7 +271,14 @@ pub(super) fn derive_source(
     // certifiable result. It must not re-sign a composed answer.
     let discovery = if !reconcile && imported.is_none() {
         replacement::discover(
-            &env, &source, &preflight, &principal, request, control, budget,
+            &env,
+            &source,
+            &preflight,
+            &principal,
+            request,
+            index.as_ref().filter(|_| lane == Lane::Foreground),
+            control,
+            budget,
         )?
     } else {
         replacement::Discovery::Miss
@@ -274,6 +286,32 @@ pub(super) fn derive_source(
     match discovery {
         replacement::Discovery::Miss => {}
         replacement::Discovery::Completed(found) => imported = Some(found),
+        replacement::Discovery::Lineage(candidate) => {
+            let fresh = candidate.depth;
+            if let Some(store) = &index
+                && let Some((bytes, reused)) =
+                    lineage::lookup(store, &query, Some(candidate), &preflight, budget, control)?
+            {
+                drop(preflight);
+                let statistics = WorkStatistics {
+                    lineage_fresh: fresh,
+                    lineage_reused: reused,
+                    elapsed: started.elapsed(),
+                    ..WorkStatistics::default()
+                };
+                if let Some(observer) = &env.observer {
+                    observer.work_completed(false, statistics, control);
+                }
+                observe(&env.observer, Phase::Complete, control)?;
+                source.check()?;
+                metrics::blame_lineage_extension(fresh, reused);
+                return Ok(Outcome::Complete(Body {
+                    bytes,
+                    source,
+                    work: Some(statistics),
+                }));
+            }
+        }
         replacement::Discovery::Legacy(result) => {
             drop(preflight);
             let statistics = WorkStatistics {

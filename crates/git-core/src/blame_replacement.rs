@@ -43,21 +43,43 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         &self,
         request: BlameRequest<'_>,
     ) -> Result<Option<ObjectId>, BlameError> {
+        self.completed_candidates(request)?.next().transpose()
+    }
+
+    /// Walk sole parents lazily, nearest first. Validate the fixed path and
+    /// producer once for this physical walk. Each next call reads only the
+    /// current commit and its path, never the proposed parent's objects.
+    /// A candidate is not a cache authority or an attribution proof.
+    pub fn completed_candidates<'a>(
+        &'a self,
+        request: BlameRequest<'a>,
+    ) -> Result<impl Iterator<Item = Result<ObjectId, BlameError>> + 'a, BlameError> {
         self.validate_blame_request(request)?;
-        if self.limits.max_graph_objects < 2 || self.limits.max_graph_edges == 0 {
-            return Ok(None);
-        }
+        let limit = self
+            .limits
+            .max_graph_edges
+            .min(self.limits.max_graph_objects.saturating_sub(1));
+        let mut cursor = Some(request.commit.to_owned());
+        let parents = std::iter::from_fn(move || {
+            let current = cursor.take()?;
+            let parent = self.candidate_parent(&current, request.path).transpose()?;
+            cursor = parent.as_ref().ok().copied();
+            Some(parent)
+        });
+        Ok(parents.take(limit))
+    }
+
+    fn candidate_parent(&self, commit: &oid, path: &[u8]) -> Result<Option<ObjectId>, BlameError> {
+        self.control.check()?;
         let prefix = {
-            let header = self.blame_commit_header(request.commit)?;
-            let object = self.blame_commit(request.commit, header)?;
-            self.blame_commit_prefix(request.commit, &object)?
+            let header = self.blame_commit_header(commit)?;
+            let object = self.blame_commit(commit, header)?;
+            self.blame_commit_prefix(commit, &object)?
         };
         let Some((tree, Some(parent))) = prefix else {
             return Ok(None);
         };
-        Ok(self
-            .blame_path_entry(tree, request.path, true)?
-            .map(|_| parent))
+        Ok(self.blame_path_entry(tree, path, true)?.map(|_| parent))
     }
 
     /// Run ordinary blame once and certify its eligible stable origins. The

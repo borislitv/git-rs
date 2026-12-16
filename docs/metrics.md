@@ -13,7 +13,7 @@ never become labels. Counters and histogram accumulators start at zero and reset
 on process restart; gauges report current state or static metadata. Scrapes do
 not perform SQL or S3 requests.
 
-The serving exposition has 1,049 fixed series, including the bootstrap receive
+The serving exposition has 1,051 fixed series, including the bootstrap receive
 and segmented blame telemetry. Its 96 KiB byte budget includes full-width counter
 and duration values and retains all legacy buckets and labels.
 
@@ -40,6 +40,8 @@ and duration values and retains all legacy buckets and labels.
 | `git_rs_cache_lookups_total` | Counter | `result=hit,miss,bypass`; miss means this caller attempted a fill |
 | `git_rs_cache_wait_duration_seconds` | Histogram | Time waiting for another caller's single-flight fill; `_count` counts waits |
 | `git_rs_cache_waiters` | Gauge | Callers currently in a single-flight wait scope |
+| `git_rs_blame_lineage_extension_steps_total` | Counter | Successful foreground extensions: `kind=fresh` counts physical suffix edges (including unchanged files); `kind=reused` counts authenticated ancestor steps including the root. Excludes exact hits, hints, failed attempts and response delivery. |
+| `git_rs_blame_group_reuses_total` | Counter | Reader-local group table selections after authorized preflight, including previously extended targets |
 | `git_rs_admission_rejections_total` | Counter | `listener=ssh,http,health`; connections closed at the admission limit |
 | `git_rs_s3_transferred_bytes_total` | Counter | `direction=download,upload`; length-checked downloaded payload / acknowledged uploaded payload, including multipart parts; not proof of object validation or publication |
 | `git_rs_maintenance_active_jobs` | Gauge | Currently running maintenance jobs; maintenance reports zero Git transport active requests |
