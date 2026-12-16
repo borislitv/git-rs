@@ -187,18 +187,18 @@ class Adaptive(Repository):
             for n in (7, 11):
                 require(http(port, f'{self.path_prefix}/blame/{sha(n)}?path=renamed') == (404, b''),
                         'absent path or gitlink served')
-            # Known pinned-producer limitation. Native Git succeeds; require an
-            # explicit failure, never invented provenance or a signed answer.
+            # The gitlink is not a blob origin, even though its commit is local.
             direct = sha(12)
-            require(self.oracle(direct, renamed), 'missing native type-change oracle')
-            require(http(port, f'{self.path_prefix}/blame/{direct}?path=renamed') == (500, b''),
-                    'requalify gitlink-to-file transition against native Git')
-            require(not any(self.artifacts(direct, k) for k in (INDEX, BODY_KIND, MAP_KIND, SEED_KIND)),
-                    'published unsupported type change')
+            expected = self.oracle(direct, renamed)
+            require(expected.startswith(direct.encode()) and b'\nprevious ' not in expected,
+                    'expected new file origins at the type change')
+            self.exact(port, direct, renamed, expected)
+            self.groups(port, direct, renamed, '2,5')
+            require(not self.artifacts(direct, INDEX), 'linear index across a type change')
             require(b'git_rs_blame_lineage_extension_steps_total{kind="fresh"} 0\n' in http(metrics, '/metrics')[1],
                     'unexpected linear attribution on generated DAG')
         self.drain()
-        print('Generated merge, rename, mode, delete/re-add and symlink parity; gitlink-to-file failure isolated')
+        print('Generated merge, rename, mode, delete/re-add, symlink and gitlink-to-file parity')
 
     def consumers(self, push, base):
         # Two replicas use the same explicitly bound application login. The

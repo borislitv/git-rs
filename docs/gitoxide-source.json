@@ -16,12 +16,12 @@
     "gix-imara-diff/LICENSE",
     "FORK_PROVENANCE.md"
   ],
-  "pull_request": "https://github.com/borislitv/gitoxide/pull/2",
+  "pull_request": "https://github.com/borislitv/gitoxide/pull/3",
   "source_scope": "Controlled mapping/blame, admitted linear blame segments and authenticated completed-attribution reuse, bounded lazy preparation and weighted pruning, admitted raw backing reuse and verified-owner input, capacity-admitted token registries, single-pack ingestion, borrowed tree and submodule validation, caller-owned range delta/index primitives, original-budget ownership transfer and admitted physical topological traversal; this source record is not a runtime, native-oracle, resource or performance qualification verdict",
   "resolved_package_count": 49,
   "resolved_packages_sha256": "5de07bc366f57b97c05b0de77092abfc1a6ee3d449de733e2cfdcfbe86ce319d",
   "controlled_source_sha256": {
-    "gix-blame/src/file/function.rs": "cea7bae22e023c8036716a804fb3c65a6676dbad26e75dc447c5e926c32f3e60",
+    "gix-blame/src/file/function.rs": "3c2a3e702586d614085e9e4ac06c6876afcf5f93ef91c5e93066627d0569673c",
     "gix-blame/src/file/prepared.rs": "4083f40c337ae09c03ec298013add9e119286cf8ac62bf2fd02fb2671ce4ad10",
     "gix-blame/src/file/segments.rs": "1029742a3eaa9d3c24c6c000a48862320d7ee14ab81df70e986c8bcfbf06e199",
     "gix-blame/src/lib.rs": "a88c03a59acf08b7c0f8bcc38799d282da6428ccd5b7b18bc2ef8809fdac31ba",
@@ -59,7 +59,7 @@
   },
   "source": {
     "git": "https://github.com/borislitv/gitoxide",
-    "rev": "82ac9b97e4e91d3920f70527e6e40991f2ec579e"
+    "rev": "cbac24a0fcad041acb73973e58212dcc71be9a1f"
   },
   "upstream": {
     "base": "dd39fb66e3b1551c9fe849043e39b357a9799ca1",

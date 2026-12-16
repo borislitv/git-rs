@@ -407,10 +407,10 @@ history. Use a fresh fixture for each run.
 
 ### Retention and compatibility
 
-One known producer limitation is a direct gitlink-to-regular-file transition. The worker
-can select the restored file but fail native attribution. It counts and retries the failure
-and continues with the remaining paths. The generated foreground case returns
-HTTP 500 where Git succeeds. A normal deletion and re-addition is tested separately.
+A gitlink is not a blob. When a regular file replaces it, the old submodule
+commit cannot supply lines. The generated history tests foreground attribution
+and warmed reads against native Git. The worker test also refuses publication
+of one body, checks progress on the other path and verifies recovery on retry.
 
 With `GIT_RS_CACHE_PERSISTENT=1`, completed results are retained across branch changes,
 including deletion of the file. Historical commits remain queryable. There is no

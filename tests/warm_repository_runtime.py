@@ -307,15 +307,29 @@ class Repository(Fixture):
                 tree = self.native("rev-parse", f"{base}^{{tree}}").decode().strip()
                 direct = self.native("commit-tree", tree, "-p", removed, "-m", "replace gitlink").decode().strip()
                 self.native("read-tree", "HEAD")
-                # The current producer cannot attribute a direct gitlink ->
-                # regular transition. This must not suppress the other path,
-                # sign a bad result, or be reported as a successful retry.
-                require(self.oracle(direct, HOT[0]), "expected native gitlink transition result")
-                publish(second, f"{direct}:{changes}")
-                eventually(lambda: logged("commits=1003 heads=1 selected=2 failures=1 census_new=0"),
-                           "failed target not retried and accounted for", seconds=90)
-                require(set(self.artifacts(direct, BODY_KIND, b)) == {HOT[1]}, "wrong fallback publication")
-                checked(port, second, direct, [HOT[1]])
+                # Exercise retry independently of type-change support. Refuse
+                # just this commit/path's body in the disposable cache.
+                suffix = direct + len(HOT[0]).to_bytes(4, 'big').hex() + HOT[0].hex()
+                self.cache_sql("CREATE FUNCTION git_rs_cache.refuse_one() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                               f"BEGIN IF NEW.namespace='{self.namespace}' AND EXISTS (SELECT FROM git_rs_cache.jobs j "
+                               "WHERE j.namespace=NEW.namespace AND j.key_hash=NEW.key_hash "
+                               f"AND position(convert_to('{BODY_KIND}','UTF8') in j.canonical)>0 "
+                               f"AND right(encode(j.canonical,'hex'),{len(suffix)})='{suffix}') "
+                               "THEN RAISE EXCEPTION 'fixture refuses one body'; END IF; RETURN NEW; END $$; "
+                               "CREATE TRIGGER refuse_one BEFORE INSERT OR UPDATE ON git_rs_cache.directory "
+                               "FOR EACH ROW EXECUTE FUNCTION git_rs_cache.refuse_one();")
+                try:
+                    publish(second, f"{direct}:{changes}")
+                    eventually(lambda: logged("commits=1003 heads=1 selected=2 failures=1 census_new=0"),
+                               "failed target not retried and accounted for", seconds=90)
+                    require(set(self.artifacts(direct, BODY_KIND, b)) == {HOT[1]}, "wrong fallback publication")
+                    checked(port, second, direct, [HOT[1]])
+                finally:
+                    self.cache_sql("DROP TRIGGER refuse_one ON git_rs_cache.directory; "
+                                   "DROP FUNCTION git_rs_cache.refuse_one();")
+                eventually(lambda: ready(b, direct, HOT) and logged("commits=1003 heads=1 selected=2 failures=0"),
+                           "gitlink replacement was not warmed on retry", seconds=180)
+                checked(port, second, direct, HOT)
                 gone = self.native("commit-tree", empty, "-p", direct, "-m", "delete both files").decode().strip()
                 restored = self.native("commit-tree", tree, "-p", gone, "-m", "restore files").decode().strip()
                 publish(second, f"{restored}:{changes}")

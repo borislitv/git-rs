@@ -616,6 +616,44 @@ fn rename_edit_raw_paths_and_previous_fields_match_native_bytes() {
 }
 
 #[test]
+fn gitlink_to_file_is_a_type_change_even_with_a_local_target() {
+    let mut fixture = Fixture::new();
+    let path = b"item";
+    let data = b"first\nsecond\n";
+    let root = fixture.commit(&[(path, data, "100644")], &[], 1, b"root\n", None);
+    let absent = gix_hash::ObjectId::from([0x42; 20]);
+    for target in [root, absent] {
+        let tree = fixture.tree(&[(path, "160000", target)]);
+        let linked = fixture.commit_tree(tree, &[root], 2, b"submodule\n", None);
+        let file = fixture.commit(&[(path, data, "100755")], &[linked], 3, b"file\n", None);
+        let next = fixture.commit(
+            &[(path, b"first\nedit\n", "100644")],
+            &[file],
+            4,
+            b"edit\n",
+            None,
+        );
+        let merge = fixture.commit(
+            &[(path, b"first\nmerge\n", "100644")],
+            &[linked, next],
+            5,
+            b"merge\n",
+            None,
+        );
+        for id in [file, next, merge] {
+            let expected = fixture.native(id, path);
+            assert!(expected.starts_with(file.to_string().as_bytes()));
+            for options in [
+                BlameOptions::default(),
+                BlameOptions::native_root(Default::default()),
+            ] {
+                assert_eq!(render(&fixture, id, path, &options), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn symlink_type_change_same_blob_and_nested_literal_path_match_native() {
     let mut fixture = Fixture::new();
     let root = fixture.commit(
