@@ -517,11 +517,12 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
 
     fn is_common(&mut self, id: &ObjectId) -> Result<bool> {
         if self.visible_commits.is_none() {
-            let reachable = self.snapshot.reachable_from_refs(
+            let reachable = self.snapshot.reachable_with(
                 self.refs
                     .as_slice()
                     .iter()
                     .map(|reference| (reference.name, reference.id)),
+                SnapshotSession::transfer_header,
             )?;
             let mut visible = Set::new(
                 self.snapshot.capacity.clone(),
@@ -910,7 +911,7 @@ fn peel<P: VerifiedObjectProvider>(
             return Err(invalid("upload tag cycle"));
         }
         let header = snapshot
-            .header(&id)?
+            .transfer_header(&id)?
             .ok_or_else(|| invalid("missing upload ref target"))?;
         if header.kind != Kind::Tag {
             return Ok((id != original).then_some(id));
@@ -924,7 +925,7 @@ fn peel<P: VerifiedObjectProvider>(
         let tag = gix_object::TagRef::from_bytes(&tag.data.as_slice()[..end], id.kind())?;
         let target = tag.target();
         if snapshot
-            .header(&target)?
+            .transfer_header(&target)?
             .is_none_or(|header| header.kind != tag.target_kind)
         {
             return Err(invalid("upload tag target kind mismatch"));

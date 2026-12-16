@@ -120,7 +120,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 Frame::Enter { id, expected } => (id, expected),
             };
             let header = self
-                .header(&id)?
+                .transfer_header(&id)?
                 .ok_or_else(|| invalid("missing selected physical object"))?;
             if expected.is_some_and(|expected| header.kind != expected) {
                 return Err(invalid("selected graph edge type mismatch"));

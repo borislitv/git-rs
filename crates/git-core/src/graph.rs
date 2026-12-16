@@ -199,6 +199,14 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         &self,
         refs: impl IntoIterator<Item = (&'a [u8], ObjectId)>,
     ) -> Result<Reachable> {
+        self.reachable_with(refs, Self::header)
+    }
+
+    pub(crate) fn reachable_with<'a>(
+        &self,
+        refs: impl IntoIterator<Item = (&'a [u8], ObjectId)>,
+        probe: fn(&Self, &oid) -> Result<Option<gix_object::Header>>,
+    ) -> Result<Reachable> {
         let mut tips = IdList::new(self, self.limits.max_graph_objects)?;
         let mut refs_seen = 0usize;
         for (_, mut id) in refs {
@@ -212,9 +220,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             let mut tags = Seen::new(self)?;
             loop {
                 self.control.check()?;
-                let header = self
-                    .header(&id)?
-                    .ok_or_else(|| invalid("missing ref target"))?;
+                let header = probe(self, &id)?.ok_or_else(|| invalid("missing ref target"))?;
                 if header.kind == Kind::Commit {
                     tips.push(&id, self)?;
                     break;
@@ -242,9 +248,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     id.kind(),
                 )?;
                 let target = tag.target();
-                let header = self
-                    .header(&target)?
-                    .ok_or_else(|| invalid("missing tag target"))?;
+                let header = probe(self, &target)?.ok_or_else(|| invalid("missing tag target"))?;
                 if header.kind != tag.target_kind {
                     return Err(invalid("tag target type mismatch"));
                 }

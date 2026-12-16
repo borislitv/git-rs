@@ -91,7 +91,7 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     for id in request.wants.as_slice() {
         let id = peel(snapshot, *id)?.unwrap_or(*id);
         if snapshot
-            .header(&id)?
+            .transfer_header(&id)?
             .is_some_and(|header| header.kind == Kind::Commit)
         {
             roots.push(id, &snapshot.control)?;

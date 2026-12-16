@@ -361,6 +361,13 @@ impl VerifiedObject {
 pub trait VerifiedObjectProvider {
     fn identity(&self) -> &SnapshotIdentity;
     fn header(&self, id: &oid, control: &Control) -> Result<Option<Header>>;
+
+    /// Physical type and size for pack selection. This is neither a promise
+    /// that reconstruction fits nor a witness for copying the encoded entry.
+    fn transfer_header(&self, id: &oid, control: &Control) -> Result<Option<Header>> {
+        self.header(id, control)
+    }
+
     fn object(
         &self,
         id: &oid,
@@ -489,6 +496,14 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         self.control.check()?;
         self.check_hash_kind(id)?;
         let header = self.provider.header(id, &self.control)?;
+        self.control.check()?;
+        Ok(header)
+    }
+
+    pub(crate) fn transfer_header(&self, id: &oid) -> Result<Option<Header>> {
+        self.control.check()?;
+        self.check_hash_kind(id)?;
+        let header = self.provider.transfer_header(id, &self.control)?;
         self.control.check()?;
         Ok(header)
     }
