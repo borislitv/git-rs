@@ -71,6 +71,56 @@ fn seal(mut pack: Vec<u8>) -> Vec<u8> {
     pack
 }
 
+struct Ranges<'a>(&'a [u8]);
+
+impl git_rs_core::receive::packed::PackRanges for Ranges<'_> {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact(&self, offset: u64, out: &mut [u8], control: &Control) -> Result<()> {
+        control.check()?;
+        assert!(out.len() <= 32 * 1024);
+        let data = self
+            .0
+            .get(usize::try_from(offset)?..)
+            .and_then(|b| b.get(..out.len()))
+            .ok_or_else(|| invalid("short range"))?;
+        out.copy_from_slice(data);
+        Ok(())
+    }
+}
+
+#[test]
+fn staged_inventory_rejects_bad_stream_lengths_even_with_a_valid_pack_checksum() -> Result<()> {
+    use git_rs_core::receive::packed::Packed;
+    let budget = CapacityBudget::new(16 << 20);
+    let vendor = budget::Budget::new(budget.clone())?;
+    let initial = budget.used();
+    let mut entry = vendor::data::header::encode(vendor::data::Version::V2, 1).to_vec();
+    append(&mut entry, vendor::data::entry::Header::Blob, b"abc");
+    for declared in [0, 2, 3, 4] {
+        entry[12] = (3 << 4) | declared;
+        let bytes = seal(entry.clone());
+        let source = Ranges(&bytes);
+        let id = identity();
+        let result = Packed::open_ranges(
+            &source,
+            &id,
+            &control(),
+            &budget,
+            &vendor,
+            limits(),
+            ReceiveLimits::default(),
+            |_| {},
+        );
+        assert_eq!(result.is_ok(), declared == 3);
+        drop(result);
+        assert_eq!(budget.used(), initial);
+    }
+    Ok(())
+}
+
 #[test]
 fn packed_bootstrap_bounds_workspace_not_sum_of_intermediate_results() -> Result<()> {
     use git_rs_core::receive::packed::{Packed, Progress};
@@ -143,6 +193,62 @@ fn packed_bootstrap_bounds_workspace_not_sum_of_intermediate_results() -> Result
         max_decode_bytes: 40 * 1024,
         ..read
     };
+    let ranges = Ranges(&bytes);
+    let used = capacity.used();
+    let staged = Packed::open_ranges(
+        &ranges,
+        &identity,
+        &control,
+        &capacity,
+        &decoder_budget,
+        read,
+        ReceiveLimits::default(),
+        |_| {},
+    )?;
+    for reduced in [
+        tighter,
+        ReadLimits {
+            max_delta_depth: COUNT - 2,
+            ..read
+        },
+        ReadLimits {
+            max_object_bytes: SIZE - 1,
+            ..read
+        },
+    ] {
+        assert!(
+            (&staged)
+                .object(&tip, &control, &capacity, reduced)
+                .is_err()
+        );
+    }
+    assert_eq!(
+        (&staged)
+            .object(&tip, &control, &capacity, read)?
+            .unwrap()
+            .data
+            .as_slice(),
+        last
+    );
+    drop(staged);
+    assert_eq!(capacity.used(), used);
+    let cancelled = Control::new(Instant::now() + Duration::from_secs(10));
+    let stopped = Packed::open_ranges(
+        &ranges,
+        &identity,
+        &cancelled,
+        &capacity,
+        &decoder_budget,
+        read,
+        ReceiveLimits::default(),
+        |event| {
+            if matches!(event, Progress::Entries) {
+                cancelled.cancel();
+            }
+        },
+    );
+    assert!(stopped.is_err());
+    assert_eq!(capacity.used(), used);
     assert!(
         Packed::open(
             &bytes,
@@ -431,6 +537,25 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     old.write_index(&mut serial, &control)?;
     assert_eq!(idx, serial);
     drop((old, new));
+    let source = Ranges(&bytes);
+    let staged = Packed::open_ranges(
+        &source,
+        &identity,
+        &control,
+        &budget,
+        &vendor,
+        read,
+        receive,
+        |_| {},
+    )?;
+    let mut index = Vec::new();
+    staged.write_index(&mut index, &control)?;
+    assert_eq!(index, serial);
+    for id in ids {
+        let object = (&staged).object(&id, &control, &budget, read)?.unwrap();
+        assert_eq!(object_id(object.kind, object.data.as_slice()), id);
+    }
+    drop(staged);
     let cap = ReadLimits {
         max_decode_bytes: 2 * SIZE,
         ..read

@@ -160,6 +160,7 @@ pub struct CpuJobs {
     // its independent operation, admission and result ownership through cleanup.
     pub(crate) executor: CpuExecutor,
     pub(crate) admission: Arc<process::Admission>,
+    receive_reserve: Option<Arc<process::Admission>>,
     blame_job_bytes: usize,
     receive_profile: crate::receive::ResourceProfile,
 }
@@ -174,14 +175,55 @@ impl CpuJobs {
         queued: usize,
         bytes: usize,
     ) -> Result<Self> {
-        Self::with_receive_profile(workers, queued, bytes, Default::default())
+        Self::build(workers, queued, bytes, Default::default(), false)
     }
 
-    pub(crate) fn with_receive_profile(
+    pub(crate) fn with_profiles(
+        workers: usize,
+        queued: usize,
+        blame: crate::blame::ResourceProfile,
+        receive: crate::receive::ResourceProfile,
+        jobs_budget: Option<usize>,
+    ) -> Result<Self> {
+        blame.validate_capacity(workers, queued)?;
+        // Never add a second owner to unsized installations. The extra worker
+        // is private to ordinary receive; reads cannot borrow it or vice versa.
+        let reserve = if let Some(available) = jobs_budget
+            && blame == crate::blame::ResourceProfile::LargeV1
+            && !receive.is_bootstrap()
+        {
+            if blame
+                .job_bytes()
+                .checked_add(JOB_BYTES)
+                .is_none_or(|need| need > available)
+            {
+                return Err(invalid(
+                    "serving memory cannot fit the large reader, push reserve and caches",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        Self::build(workers, queued, blame.job_bytes(), receive, reserve)
+    }
+
+    pub(crate) fn resized(&self, workers: usize, queued: usize) -> Result<Self> {
+        Self::build(
+            workers,
+            queued,
+            self.blame_job_bytes,
+            self.receive_profile,
+            self.receive_reserve.is_some(),
+        )
+    }
+
+    fn build(
         workers: usize,
         queued: usize,
         bytes: usize,
         receive_profile: crate::receive::ResourceProfile,
+        reserve: bool,
     ) -> Result<Self> {
         receive_profile.validate_capacity(workers, queued)?;
         if !(1..=4).contains(&workers) || queued > 3 || workers + queued > 4 {
@@ -194,10 +236,11 @@ impl CpuJobs {
             // Initial submissions must fit even before workers pop the queue.
             // Work/result admission enforces the configured running+queued cap.
             executor: CpuExecutor::new(ExecutorConfig {
-                workers,
-                queue_capacity: total,
+                workers: workers + usize::from(reserve),
+                queue_capacity: total + usize::from(reserve),
             })?,
             admission: process::Admission::new(total),
+            receive_reserve: reserve.then(|| process::Admission::new(1)),
             blame_job_bytes: bytes,
             receive_profile,
         })
@@ -214,6 +257,10 @@ impl CpuJobs {
     /// All admitted preparation, CPU work and retained outputs across callers.
     pub fn admitted(&self) -> usize {
         self.admission.active()
+            + self
+                .receive_reserve
+                .as_ref()
+                .map_or(0, |lane| lane.active())
     }
 
     /// Fail fast with `None` if full; otherwise synchronously await completion.
@@ -245,23 +292,34 @@ impl CpuJobs {
         &self,
         operation: Arc<process::Operation>,
     ) -> Result<Option<CpuAdmission<'_>>> {
-        self.try_admit_bytes(operation, JOB_BYTES)
+        self.try_admit_bytes(operation, JOB_BYTES, &self.admission)
     }
 
-    pub(crate) fn try_admit_receive_http(
+    pub(crate) fn try_admit_receive(
         &self,
         operation: Arc<process::Operation>,
+        bootstrap: bool,
     ) -> Result<Option<CpuAdmission<'_>>> {
-        self.try_admit_bytes(operation, self.receive_profile.job_bytes())
+        let bytes = if bootstrap {
+            self.receive_profile.job_bytes()
+        } else {
+            JOB_BYTES
+        };
+        self.try_admit_bytes(
+            operation,
+            bytes,
+            self.receive_reserve.as_ref().unwrap_or(&self.admission),
+        )
     }
 
     fn try_admit_bytes(
         &self,
         operation: Arc<process::Operation>,
         bytes: usize,
+        admission: &Arc<process::Admission>,
     ) -> Result<Option<CpuAdmission<'_>>> {
         let io = IoControl::new(operation)?;
-        let Some(permit) = self.admission.try_admit() else {
+        let Some(permit) = admission.try_admit() else {
             return Ok(None);
         };
         Ok(Some(CpuAdmission {

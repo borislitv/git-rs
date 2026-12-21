@@ -223,14 +223,26 @@ impl Blame {
         resources: ResourceProfile,
         receive: crate::receive::ResourceProfile,
     ) -> Result<Self> {
-        resources.validate_capacity(concurrency, waiters)?;
+        Self::new_with_serving_budget(concurrency, waiters, resources, receive, None)
+    }
+
+    /// Only a sized large reader may add an ordinary receive slot. The budget
+    /// is shared job capacity after subtracting cache and runtime headroom.
+    pub fn new_with_serving_budget(
+        concurrency: usize,
+        waiters: usize,
+        resources: ResourceProfile,
+        receive: crate::receive::ResourceProfile,
+        jobs_budget: Option<usize>,
+    ) -> Result<Self> {
         ProducerVersion::verified()?;
         Ok(Self {
-            jobs: Jobs::with_cpu(Arc::new(crate::cpu_jobs::CpuJobs::with_receive_profile(
+            jobs: Jobs::with_cpu(Arc::new(crate::cpu_jobs::CpuJobs::with_profiles(
                 concurrency,
                 waiters,
-                resources.job_bytes(),
+                resources,
                 receive,
+                jobs_budget,
             )?)),
             cache: None,
             observer: None,
@@ -246,12 +258,7 @@ impl Blame {
         self.resources.validate_capacity(concurrency, waiters)?;
         ProducerVersion::verified()?;
         Ok(Self {
-            jobs: Jobs::with_cpu(Arc::new(crate::cpu_jobs::CpuJobs::with_receive_profile(
-                concurrency,
-                waiters,
-                self.resources.job_bytes(),
-                self.jobs.cpu().receive_profile(),
-            )?)),
+            jobs: Jobs::with_cpu(Arc::new(self.jobs.cpu().resized(concurrency, waiters)?)),
             cache: self.cache,
             observer: self.observer,
             writer: self.writer,

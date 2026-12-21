@@ -48,6 +48,9 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
   push can advance refs without interrupting that read. Each Smart HTTP request takes its
   own authorized snapshot; discovery does not grant access to objects in a later request.
 - Concurrent operations share one bounded CPU runtime and a RAM LRU/singleflight range cache.
+  With an explicit serving memory limit, `large-v1` reserves one ordinary HTTP/SSH
+  push slot alongside one reader. For an empty repository, [multipart bootstrap](docs/large-receive.md)
+  streams a private pack to S3 and validates authenticated ranges before publication.
   Evicted reader pins retain their actual capacity charge. No request bare repository,
   pack-file materialization or filesystem cache is required; cold replicas read SQL/S3.
 - Rust-generated native-compatible bundles, ordered history and owner-only history truncation

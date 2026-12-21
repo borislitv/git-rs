@@ -15,7 +15,7 @@ const STACK_BYTES: usize = 1024 * 1024;
 const FRONTIER: usize = CACHE_BYTES / LANES;
 const NONE: usize = usize::MAX;
 
-struct Node {
+pub(super) struct Node {
     offset: usize,
     start: usize,
     end: usize,
@@ -86,7 +86,7 @@ fn buffer(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inventory(
     packed: &mut Packed<'_>,
-    bytes: &[u8],
+    input: Input<'_>,
     end: usize,
     count: usize,
     control: &Control,
@@ -94,7 +94,7 @@ pub(super) fn inventory(
     limits: ReadLimits,
     receive: super::super::ReceiveLimits,
     progress: &mut impl FnMut(Progress),
-) -> Result<()> {
+) -> Result<ChargedVec<Node>> {
     let totals = Totals::default();
     let mut nodes = ChargedVec::<Node>::new(budget.clone(), count)?;
     let mut roots = ChargedVec::new(budget.clone(), count)?;
@@ -108,7 +108,10 @@ pub(super) fn inventory(
             if offset >= end {
                 return Err(invalid("truncated physical packed receive inventory"));
             }
-            let entry = packed.file.entry(offset as u64)?;
+            let mut header = [0; 64];
+            let length = (end - offset).min(header.len());
+            input.read_exact(offset, &mut header[..length], control)?;
+            let entry = pack::data::Entry::from_bytes(&header[..length], offset as u64, HASH)?;
             let start = usize::try_from(entry.data_offset)?;
             if start >= end {
                 return Err(invalid("packed receive entry header overlaps checksum"));
@@ -154,12 +157,12 @@ pub(super) fn inventory(
                 nodes.as_slice()[parent].plan.child(0, inflated, limits)?;
             }
             buffer(&mut framing, inflated, budget, control)?;
-            let (_, consumed, _) = codec(
-                inflate.inflate.once_controlled(
-                    &bytes[start..end],
-                    framing.as_mut_slice(),
-                    &|| tick(control, &totals),
-                ),
+            let consumed = inflate_entry(
+                input,
+                start..end,
+                framing.as_mut_slice(),
+                &mut inflate.inflate,
+                control,
                 &totals,
             )?;
             let (size, plan, sibling) = if let Some(plan) = full_plan {
@@ -186,10 +189,7 @@ pub(super) fn inventory(
                 .filter(|n| consumed != 0 && *n <= end)
                 .ok_or_else(|| invalid("packed receive entry overlaps checksum"))?;
             let mut crc = crc32fast::Hasher::new();
-            for chunk in bytes[offset..next].chunks(QUANTUM) {
-                control.check()?;
-                crc.update(chunk);
-            }
+            input.visit(offset..next, control, |chunk| crc.update(chunk))?;
             nodes.push(
                 Node {
                     offset,
@@ -275,11 +275,11 @@ pub(super) fn inventory(
                                 .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
                             let mut lane = Lane {
                                 nodes: nodes.as_slice(),
-                                bytes,
+                                input,
                                 control,
                                 budget,
                                 totals: &totals,
-                                inflate: gix_zlib::Inflate::default(),
+                                inflate: &mut input::Inflater::new(input),
                                 instructions: budget.buffer(0)?,
                             };
                             while let Some(&(root, _)) =
@@ -351,23 +351,98 @@ pub(super) fn inventory(
             .index
             .push((id, node.crc, node.offset as u64), control)?;
     }
-    Ok(())
+    Ok(nodes)
+}
+
+fn inflate_entry(
+    input: Input<'_>,
+    range: std::ops::Range<usize>,
+    out: &mut [u8],
+    inflate: &mut input::Inflater,
+    control: &Control,
+    totals: &Totals,
+) -> Result<usize> {
+    match (input, inflate) {
+        (Input::Memory(bytes), input::Inflater::Memory(inflate)) => {
+            let (_, consumed, produced) = codec(
+                inflate.once_controlled(&bytes[range], out, &|| tick(control, totals)),
+                totals,
+            )?;
+            if produced != out.len() {
+                return Err(invalid("pack entry length mismatch"));
+            }
+            Ok(consumed)
+        }
+        (Input::Staged(_), input::Inflater::Ranges(decoder)) => {
+            input.inflate(decoder, range, out, control, || {
+                codec(tick(control, totals), totals)
+            })
+        }
+        _ => Err(invalid("receive codec does not match pack backing")),
+    }
+}
+
+/// Replay the already checked chain for the typed graph walk, without retaining
+/// expanded bodies or trusting a second index supplied by the caller.
+pub(super) fn object(
+    packed: &Packed<'_>,
+    source: &dyn PackRanges,
+    nodes: &[Node],
+    offset: u64,
+    control: &Control,
+    budget: &CapacityBudget,
+    limits: ReadLimits,
+) -> Result<Object> {
+    let ordinal = nodes
+        .binary_search_by_key(&usize::try_from(offset)?, |node| node.offset)
+        .map_err(|_| invalid("missing staged object offset"))?;
+    let node = &nodes[ordinal];
+    let plan = node.plan;
+    let work = plan
+        .max_object
+        .checked_mul(if plan.depth == 0 { 1 } else { 2 })
+        .and_then(|n| n.checked_add(plan.instructions));
+    if plan.depth > limits.max_delta_depth
+        || plan.max_object > limits.max_object_bytes
+        || work.is_none_or(|n| n > limits.max_decode_bytes)
+    {
+        return Err(invalid("staged chain exceeds read limits"));
+    }
+    let totals = Totals::default();
+    totals
+        .work
+        .store(DECODER_POLLS - packed.polls.get(), Relaxed);
+    let mut decoder = packed.decoder.borrow_mut();
+    let mut lane = Lane {
+        nodes,
+        input: Input::Staged(source),
+        control,
+        budget,
+        totals: &totals,
+        inflate: &mut decoder.inflate,
+        instructions: budget.buffer(0)?,
+    };
+    let data = lane.materialize(ordinal);
+    packed.polls.set(DECODER_POLLS - totals.work.load(Relaxed));
+    Ok(Object {
+        kind: node.kind,
+        data: data?,
+    })
 }
 
 struct Lane<'a> {
     nodes: &'a [Node],
-    bytes: &'a [u8],
+    input: Input<'a>,
     control: &'a Control,
     budget: &'a CapacityBudget,
     totals: &'a Totals,
-    inflate: gix_zlib::Inflate,
+    inflate: &'a mut input::Inflater,
     instructions: CapacityBuffer,
 }
 
 impl Lane<'_> {
     fn decode(&mut self, ordinal: usize, base: Option<&[u8]>) -> Result<CapacityBuffer> {
         let node = &self.nodes[ordinal];
-        let input = &self.bytes[node.start..node.end];
         let mut result = self.budget.buffer(node.size)?;
         for start in (0..node.size).step_by(QUANTUM) {
             codec(tick(self.control, self.totals), self.totals)?;
@@ -384,12 +459,15 @@ impl Lane<'_> {
         } else {
             result.as_mut_slice()
         };
-        let (_, consumed, _) = codec(
-            self.inflate
-                .once_controlled(input, destination, &|| tick(self.control, self.totals)),
+        let consumed = inflate_entry(
+            self.input,
+            node.start..node.end,
+            destination,
+            self.inflate,
+            self.control,
             self.totals,
         )?;
-        if consumed != input.len() {
+        if consumed != node.end - node.start {
             return Err(invalid("packed receive framed entry changed"));
         }
         if let Some(base) = base {

@@ -67,7 +67,7 @@ pub struct ReceiveSession<'cpu> {
 }
 
 impl<'cpu> ReceiveSession<'cpu> {
-    /// Engine must obtain `self.blame.cpu().try_admit(original_operation)` first.
+    /// Engine must obtain the receive admission for this transport first.
     /// This factory performs real authorized acquisition only under that token;
     /// callers cannot inject pre-acquired scratch or an unrelated request budget.
     pub fn acquire(
@@ -121,7 +121,7 @@ impl<'cpu> ReceiveSession<'cpu> {
     /// Short Content-Length/chunk syntax errors cannot create a CPU job. No
     /// caller-supplied boolean or arbitrary Read EOF is accepted as that witness.
     /// The caller must retain its absolute socket interrupt while this runs.
-    /// Preparation is admitted already, including finite disk spooling. Decoding
+    /// Preparation is admitted already, including private multipart staging. Decoding
     /// and semantic work subsequently use the SAME admission and capacity budget.
     pub fn run_http(
         self,
@@ -296,25 +296,17 @@ struct ValidatedPack {
     _capacity: CapacityReservation,
 }
 
-struct PackBytes {
-    hash: String,
-    pack: PackBacking,
-    index: PackBacking,
-    multipart: bool,
-}
-
-enum PackBacking {
-    Normalized(gix::odb::pack::memory::OwnedBuffer<u8>),
-    Packed(CapacityBuffer),
-}
-
-impl PackBacking {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Normalized(bytes) => bytes,
-            Self::Packed(bytes) => bytes.as_slice(),
-        }
-    }
+enum PackBytes {
+    Normalized {
+        hash: String,
+        pack: gix::odb::pack::memory::OwnedBuffer<u8>,
+        index: gix::odb::pack::memory::OwnedBuffer<u8>,
+    },
+    Bootstrap {
+        hash: String,
+        pack: bootstrap::Body,
+        index: CapacityBuffer,
+    },
 }
 
 impl CpuJob for HttpJob {
@@ -602,11 +594,10 @@ fn validate(
     } else {
         let outcome =
             outcome.ok_or_else(|| invalid("validated incoming objects have no structural pack"))?;
-        Some(PackBytes {
+        Some(PackBytes::Normalized {
             hash: outcome.outcome.data_hash.to_string(),
-            pack: PackBacking::Normalized(outcome.pack.into_owned(budget.clone())?),
-            index: PackBacking::Normalized(outcome.index.into_owned(budget.clone())?),
-            multipart: false,
+            pack: outcome.pack.into_owned(budget.clone())?,
+            index: outcome.index.into_owned(budget.clone())?,
         })
     };
     control.check()?;
@@ -637,7 +628,7 @@ pub enum Publication {
     Published { generation: u64 },
 }
 
-/// The only PUT/SQL path. Consuming the shared runtime's output keeps its actual
+/// The only publication path. Consuming the shared runtime's output keeps its actual
 /// admission, scratch, source pins and lease until the receipt is consumed/dropped.
 /// Store owns staged-before-PUT and metadata owns exact lost-COMMIT confirmation.
 pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
@@ -656,33 +647,50 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
         session.operation.check()?;
         session.lease().check()?;
         let mut packs = Vec::new();
-        let bootstrap = files
-            .pack
-            .as_ref()
-            .is_some_and(|pack| matches!(&pack.pack, PackBacking::Packed(_)));
+        let bootstrap = matches!(files.pack, Some(PackBytes::Bootstrap { .. }));
         if let Some(pack) = &files.pack {
             let stage = metrics::BootstrapStage::Upload.start(bootstrap);
-            packs.push(metrics::measure(Metric::Phase(Phase::Upload), || {
-                if !bootstrap {
-                    return store.upload_bytes(
+            packs.push(metrics::measure(
+                Metric::Phase(Phase::Upload),
+                || match pack {
+                    PackBytes::Normalized { hash, pack, index } => store.upload_bytes(
                         &session.snapshot.id,
                         &session.operation_id,
-                        &pack.hash,
-                        pack.pack.bytes(),
-                        pack.index.bytes(),
-                    );
-                }
-                store.upload_bootstrap_bytes(
-                    &session.snapshot.id,
-                    &session.operation_id,
-                    &pack.hash,
-                    pack.pack.bytes(),
-                    pack.index.bytes(),
-                    &prepared.control,
-                    &prepared.capacity,
-                    pack.multipart,
-                )
-            })?);
+                        hash,
+                        pack,
+                        index,
+                    ),
+                    PackBytes::Bootstrap {
+                        hash,
+                        pack: bootstrap::Body::Memory(bytes),
+                        index,
+                    } => store.upload_bootstrap_bytes(
+                        &session.snapshot.id,
+                        &session.operation_id,
+                        hash,
+                        bytes.as_slice(),
+                        index.as_slice(),
+                        &prepared.control,
+                        &prepared.capacity,
+                    ),
+                    PackBytes::Bootstrap {
+                        hash,
+                        pack: bootstrap::Body::Staged(staged),
+                        index,
+                    } => {
+                        bootstrap::check_staging(
+                            session,
+                            prepared
+                                .commands
+                                .updates()
+                                .iter()
+                                .map(|cmd| cmd.name.as_slice()),
+                            &prepared.control,
+                        )?;
+                        staged.complete(hash, index.as_slice(), &prepared.control)
+                    }
+                },
+            )?);
             stage.complete();
         }
         let stage = metrics::BootstrapStage::Publish.start(bootstrap);

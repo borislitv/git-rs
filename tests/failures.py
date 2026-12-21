@@ -234,6 +234,9 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
             raise EOFError
         with self.server.lock:
             mode = self.server.mode
+            if mode == "pause-first-get" and self.command == "GET" and self.path.endswith(".pack"):
+                self.server.mode = None
+                mode = "pause-get"
             if mode == "pause-first-put" and self.command == "PUT":
                 self.server.mode = None
                 mode = "pause-put"
@@ -291,6 +294,19 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
             self.reply(503, b"injected lost successful multipart completion response\n")
         elif mode == "unknown-idx-put" and self.command == "PUT" and self.path.endswith(".idx") and status < 300:
             self.reply(503, b"injected lost successful PUT response\n")
+        elif mode == "observe-abort" and self.command == "DELETE" and "uploadId" in query and status < 300:
+            self.server.reached.set()
+            self.reply(status, data, headers)
+        elif mode == "corrupt-idx-get" and self.command == "GET" and target.path.endswith(".idx") and status == 206:
+            self.server.reached.set()
+            self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
+        elif (mode == "changed-reload" and pack_get and status == 206 and self.server.pack_gets > 1
+              and self.headers.get("Range", "").startswith("bytes=0-")):
+            self.server.reached.set()
+            # Change a byte well past the current header, then serve clean data
+            # for later reads. A checksum on just the first pass cannot catch it.
+            self.server.reset()
+            self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
         elif mode == "corrupt-get" and pack_get and status in (200, 206):
             self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
         elif mode == "oversize-get" and pack_get and status in (200, 206):
@@ -554,10 +570,10 @@ def paused_request(request, reached, release):
 
 
 @contextmanager
-def concurrent_replica(f, name, principal="alice", **settings):
+def concurrent_replica(f, name, principal="alice", *, workers=2, **settings):
     original = f.env
     try:
-        f.env = dict(original, GIT_RS_BLAME_CONCURRENCY="2", **settings)
+        f.env = dict(original, GIT_RS_BLAME_CONCURRENCY=str(workers), **settings)
         _, port = f.start(name, principal=principal)
     finally:
         f.env = original
@@ -565,6 +581,81 @@ def concurrent_replica(f, name, principal="alice", **settings):
         yield port
     finally:
         f.stop(name)
+
+
+def reserved_receive(f, gateway):
+    print("one large reader and a reserved push on the same replica", flush=True)
+    undersized = dict(f.env, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1",
+                      GIT_RS_SERVING_MEMORY_LIMIT_BYTES=str(6 << 30))
+    rejected = f.cli("serve", env=undersized, ok=False)
+    assert rejected.returncode and b"serving memory cannot fit" in rejected.stderr
+    slug = "team/reserved"
+    f.cli("create", slug, "alice")
+    source = f.base / "reserved"
+    f.git(f.base, "init", "-b", "main", source)
+    with concurrent_replica(f, "reserved", workers=1, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1",
+                            GIT_RS_SERVING_MEMORY_LIMIT_BYTES=str(8 << 30)) as port:
+        url = f"http://127.0.0.1:{port}/{slug}.git"
+        (source / "file").write_text("initial\n")
+        f.git(source, "add", ".")
+        f.git(source, "commit", "-m", "seed")
+        f.git(source, "push", url, "main")
+        bridge = f.base / "reserved-bridge"
+        f.write_bridge(bridge, f.socket("reserved"))
+        ssh_env = dict(f.env, GIT_SSH_COMMAND=str(bridge), GIT_SSH_VARIANT="simple",
+                       SSH_ORIGINAL_COMMAND=f"git-receive-pack '{slug}.git'")
+        for transport, remote, env in [("http", url, f.env), ("ssh", f"ssh://fixture/{slug}.git", ssh_env)]:
+            old = f.git(source, "rev-parse", "HEAD").stdout.strip()
+            (source / "file").write_text(transport + "\n")
+            f.git(source, "commit", "-am", transport)
+            gateway.arm("pause-first-get")
+            with paused_request(lambda: f.git(source, "-c", "protocol.version=0", "ls-remote", url),
+                                gateway.reached, gateway.reset) as read:
+                assert f.git(source, "ls-remote", url, ok=False).returncode, "read occupied the push reserve"
+                f.git(source, "push", remote, "main", env=env)
+            assert old + b"\trefs/heads/main\n" in read.result().stdout
+            assert f.git(source, "rev-parse", "HEAD").stdout.strip() in f.git(source, "ls-remote", url).stdout
+        (source / "file").write_text("writer in flight\n")
+        f.git(source, "commit", "-am", "writer")
+        gateway.arm("pause-first-put")
+        with paused_request(lambda: f.git(source, "push", url, "main"), gateway.reached, gateway.reset):
+            assert f.git(source, "push", url, "HEAD:refs/heads/extra", ok=False).returncode
+            assert b"refs/heads/main" in f.git(source, "ls-remote", url).stdout
+        assert b"refs/heads/extra" not in f.git(source, "ls-remote", url).stdout
+    # Only a sized large reader may add an owner. An unsized large installation
+    # and a baseline one both retain the configured single shared slot.
+    for profile in ("large-v1", "baseline-v1"):
+        with concurrent_replica(f, "shared-" + profile, workers=1, GIT_RS_BLAME_RESOURCE_PROFILE=profile) as port:
+            url = f"http://127.0.0.1:{port}/{slug}.git"
+            gateway.arm("pause-first-get")
+            with paused_request(lambda: f.git(source, "ls-remote", url), gateway.reached, gateway.reset):
+                assert f.git(source, "push", url, "HEAD:refs/heads/extra", ok=False).returncode
+    f.results["reserved_receive"] = "passed"
+
+
+def reclaim_unpublished_bootstrap(f, gateway, source):
+    slug = "team/reclaim-bootstrap"
+    f.cli("create", slug, "alice")
+    repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/reclaim-bootstrap')"
+    with concurrent_replica(f, "reclaim-bootstrap", workers=1,
+                            GIT_RS_RECEIVE_RESOURCE_PROFILE="multipart-bootstrap-v1") as port:
+        url = f"http://127.0.0.1:{port}/{slug}.git"
+        gateway.arm("unknown-idx-complete")
+        try:
+            assert f.git(source, "push", url, "main", ok=False).returncode
+            assert gateway.reached.is_set()
+        finally:
+            gateway.reset()
+        keys = f.sql(f"SELECT object_key FROM git_rs.staged_objects WHERE repo_id={repo} AND state='planned'").splitlines()
+        assert len(keys) == 2 and all(f.s3("HEAD", key).stdout == b"200" for key in keys)
+        assert not f.git(source, "ls-remote", "--refs", url).stdout
+        f.cleanup(slug)
+        assert all(f.s3("HEAD", key, ok=False).stdout == b"404" for key in keys)
+        assert f.sql(f"SELECT count(*) FROM git_rs.retired_objects WHERE repo_id={repo}") == "2"
+        f.git(source, "push", url, "main")
+        published = f.sql(f"SELECT pack_key,idx_key FROM git_rs.packs WHERE repo_id={repo}").split("|")
+        assert len(published) == 2 and set(published).isdisjoint(keys)
+    f.results["reclaimed_multipart_bootstrap_keys"] = len(keys)
 
 
 def concurrent_reads(f, gateway, commits, writer_port):
@@ -1108,6 +1199,8 @@ def exercise(f):
             f.cleanup("team/project")
             concurrent_reads(f, gateway, commits, port)
             concurrent_writers(f, gateway, port)
+            reserved_receive(f, gateway)
+            reclaim_unpublished_bootstrap(f, gateway, source)
         finally:
             commits.close()
         f.results["unknown_commit_confirmation_and_rollback"] = "passed"

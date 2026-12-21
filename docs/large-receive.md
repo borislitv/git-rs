@@ -1,9 +1,10 @@
 # Opt-in native HTTP bootstrap receive
 
 `baseline-v1` (the default) keeps normal Smart HTTP and SSH receive limits and
-normalization. `large-bootstrap-v1` selects a separate path for the initial
-Smart HTTP push into an authorized snapshot with **no refs and no packs**. To
-enable it on `git-rs serve`, set `GIT_RS_RECEIVE_RESOURCE_PROFILE=large-bootstrap-v1`.
+normalization. For the initial Smart HTTP push into an authorized snapshot with
+**no refs and no packs**, set `GIT_RS_RECEIVE_RESOURCE_PROFILE` on a dedicated
+`git-rs serve` process to `large-bootstrap-v1` (RAM) or `multipart-bootstrap-v1`
+(private S3 staging).
 `serve` requires a Smart HTTP listener and rejects a source cache over 64 MiB
 with this setting. Set `GIT_RS_BLAME_CONCURRENCY=1` and
 `GIT_RS_BLAME_WAITERS=0`; the constructor rejects other values for the large
@@ -22,29 +23,44 @@ identity bodies framed by either Content-Length or chunked transfer. The gateway
 must admit the body size and timeouts without buffering the whole upload. Select
 an appropriate finite `GIT_RS_OPERATION_SECONDS` (at most 3600); framing, indexing,
 graph validation, S3, SQL and status share the original absolute deadline. The
-large receive PUT may use the remainder of that deadline rather than the baseline
-110-second per-request cap. Use an S3 endpoint that accepts a signed single PUT
-at this profile's limit. Return the listener to baseline after bootstrap for
+RAM profile's single PUT may use the remainder of that deadline rather than the
+baseline 110-second per-request cap. Use an S3 endpoint that accepts a signed
+single PUT at that profile's limit. Return the listener to baseline after bootstrap for
 normal updates. Packed bootstrap does not support gzip, `REF_DELTA`, thin packs,
 duplicate object IDs, or extending existing history; it supports native full
 objects and backward `OFS_DELTA` entries only. Normal updates use the same
 baseline admission and incoming-pack validation, including SSH.
 
-Set `GIT_RS_RECEIVE_RESOURCE_PROFILE=multipart-bootstrap-v1` on a separate
-listener to remove the fixed HTTP receive body limit. Admission still charges
-the compressed pack backing, old/new allocation overlap during growth, and
-validation workspace against a **13 GiB** per-job memory budget. The body
-framing, object validation and deadline rules still apply. Budget separately
-for allocator retention, transport and shared caches; measure the cgroup peak
-before relying on a pod memory limit.
+## Private S3 staging
 
-In this profile the validated pack is sent as 8 MiB S3 multipart uploads;
-the index uses the usual PUT. The receiver verifies the completed pack via
-bounded ranges and its SHA-256 before marking it uploaded. The gateway must
-support signed multipart initiation, part PUTs, completion, and range readback.
-The maintenance cleanup also needs to list and abort pending multipart uploads.
-The intent is durable before upload starts, including when a successful
-initiation or completion response is lost. Failed readback does not publish refs.
+`multipart-bootstrap-v1` streams the compressed pack during HTTP intake. There
+is no fixed HTTP length ceiling, but the pack itself is limited to **12 GiB**
+(1,536 parts of 8 MiB, with a possibly shorter last part). The **13 GiB** job
+budget covers live backing, including validation, the index and range buffers.
+The other inventory and graph bounds in the table below apply to both profiles.
+
+1. Before initiating multipart upload, the receiver checks the command batch,
+   creations against the empty snapshot, the live write prefix and the pack
+   header. It commits two `planned` intents under unique operation keys. No
+   database transaction stays open while waiting for the client or S3.
+2. The receiver records SHA-256 digests for each part and the whole stream.
+   Only terminal HTTP framing allows completion of the private pack. Readers
+   cannot discover it through the catalog. Inventory and the typed walk use a
+   four-page cache of 8 MiB ranges, verifying every page fill against the
+   original digest, including reloads. Full objects and delta instructions can
+   cross page boundaries. The receiver never buffers the whole pack in RAM.
+3. After validation it checks write access again, uploads the index by multipart,
+   and re-reads both objects in bounded ranges, comparing their sizes and full
+   digests. A multipart ETag is not a content digest. Only then can it mark both
+   intents uploaded. The final SQL transaction still checks the current ACL,
+   live lease, storage epoch and old OIDs before publishing the complete batch,
+   catalog and any closure proof. The keys become authoritative without a copy.
+
+Allow signed initiation, part PUTs, completion, abort and range GETs. Incomplete
+uploads with a known ID get a bounded best-effort abort. Unpublished intents
+survive errors, including lost initiation/completion replies. The elected
+maintenance worker needs permission to list and abort outstanding uploads and
+reclaim retired keys. Never delete objects just because a client lost its reply.
 
 | Resource | `large-bootstrap-v1` bound |
 | --- | ---: |
@@ -70,7 +86,7 @@ the operation deadline independently bound that repeated work. The default
 operation deadline stays 120 seconds; a planned large transfer must explicitly
 select an appropriate finite deadline.
 
-The 10 GiB is charged live Rust backing, not an RSS promise. At the final
+The budgets describe charged live Rust backing, not RSS. In the 10 GiB RAM profile, at the final
 chunked growth, up to 4 GiB old plus 4.5 GiB new pack backing can coexist; the
 old buffer is gone before decode/index/graph storage is created. On a 16 GiB
 host budget the other 6 GiB independently for allocator retention, transport,
@@ -79,8 +95,8 @@ example `GIT_RS_CACHE_BYTES=67108864`) and do not run other heavy jobs or a
 second server on that host. Measure host/cgroup peak, not just the job budget.
 
 Commands and pack header are checked before bulk allocation. Terminal HTTP
-framing is required before starting CPU validation. One admitted, compressed
-pack backing survives from HTTP intake through staged S3 upload. The server
+framing is required before starting CPU validation. The same compressed bytes
+are used for validation and publication in either profile. The server
 checks the collision-detecting SHA-1 checksum and object IDs, inflates all
 physical entries with bounded maintained zlib/pack decoding, checks that each
 OFS base is an earlier physical entry start, and computes a v2 index from the
@@ -101,9 +117,8 @@ and buffers share the same job budget and all lanes join before graph validation
 The public Gitoxide tree traversal was not used because its traversal does not
 give the application this aggregate admission, full-chain policy and shared
 checkpoint control; framing and reconstruction still use Gitoxide public
-entry/zlib/delta APIs. The
-full ordered command projection is compared before joining the existing source
-fences, staged PUTs, and one authoritative SQL commit. No scratch pack, native
+entry/zlib/delta APIs. The full ordered command projection is compared before
+the final upload checks and one authoritative SQL commit. No scratch pack, native
 server fallback, SQL import, or partial publication is used.
 
 ## Later ordinary pushes
@@ -154,7 +169,9 @@ building block is a verified import into a **new, empty** repository:
 `admission`, `source`, `body`, `inventory`, `graph`, `index`, `upload`, `publish`,
 and `status`, and outcomes `completed`/`failed`. The matching `stage_active`
 gauge shows work still in progress. Stage durations accumulate in
-`git_rs_receive_bootstrap_stage_seconds_sum`. `publish/completed` means SQL
+`git_rs_receive_bootstrap_stage_seconds_sum`. For multipart, `body` includes
+pack staging, `inventory` and `graph` include range reads, and `upload` covers
+the index and final readback. `publish/completed` means SQL
 confirmed publication; `publish/failed` means it was not confirmed and does not
 by itself distinguish rollback from an unknown result. `status/completed` means
 status framing and flush succeeded, even if the protocol response was negative.
@@ -185,9 +202,10 @@ stay in `crates/git-core/src/receive/{walk,semantics}.rs`. The existing pinned
 source inventory in `docs/gitoxide-source.json` already covers the admitted pack
 decoder, pack memory seam, maintained index writer, and controlled zlib hook.
 
-The receive integration fixture exercises a multipart pack spanning two parts,
-loss of initiation and completion responses, a completion error, and corrupted
-readback. It checks retained intents, successful publication and a native clone.
+The receive integration fixture pauses before HTTP EOF, interrupts a partial
+upload, changes authority during validation, and injects lost responses, short
+reads and changed data after page eviction. It checks retained intents, exact
+pack and index bytes, a native clone and an independent bundle restore.
 The optional
 `GIT_RS_TEST_LARGE_RECEIVE=1` lane of the existing receive integration fixture
 generates a synthetic native repack above the baseline count cap, pushes it to

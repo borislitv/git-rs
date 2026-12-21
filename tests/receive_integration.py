@@ -47,10 +47,10 @@ def pack_objects(objects):
     return result + hashlib.sha1(result).digest()
 
 
-def post(port, body, headers=None):
+def post(port, body, headers=None, *, slug="team/project"):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     try:
-        conn.request("POST", "/team/project.git/git-receive-pack", body,
+        conn.request("POST", f"/{slug}.git/git-receive-pack", body,
                      {"Content-Type": "application/x-git-receive-pack-request", **(headers or {})})
         response = conn.getresponse()
         return response.status, response.read()
@@ -652,14 +652,15 @@ def bootstrap_publication(f, commit_gateway, gateway):
     def staged():
         return set(f.sql("SELECT object_key,state FROM git_rs.staged_objects WHERE retired_at IS NULL").splitlines())
 
-    for mode in ("unknown-multipart-init", "multipart-complete-error", "unknown-pack-complete", "corrupt-get"):
+    for mode in ("unknown-multipart-init", "multipart-complete-error", "unknown-pack-complete",
+                 "corrupt-get", "short-get", "unknown-idx-complete", "corrupt-idx-get"):
         prior_intents = staged()
         gateway.arm(mode)
         try:
             rejected = f.git(source, "push", "--porcelain", url, "main", ok=False)
             assert rejected.returncode != 0 and publication() == before, rejected.stderr
             assert not f.git(source, "ls-remote", "--refs", url).stdout
-            if mode == "corrupt-get":
+            if mode in ("corrupt-get", "short-get"):
                 assert gateway.pack_gets > 0, "multipart did not read back the completed pack"
             else:
                 assert gateway.reached.is_set(), (mode, "multipart did not reach its fault boundary")
@@ -711,6 +712,181 @@ def bootstrap_publication(f, commit_gateway, gateway):
     f.stop("closure-baseline")
     f.results["bootstrap_closure_commit_rollback_confirmation_and_restart"] = True
     f.results["multipart_bootstrap_pack_readback_and_failed_upload_intents"] = True
+
+
+def staging_failures(f, gateway):
+    slug = "team/incomplete"
+    f.cli("create", slug, "alice")
+    f.cli("grant", slug, "alice", "importer", "writer", "refs/tags/")
+    repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/incomplete')"
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "multipart-bootstrap-v1"
+    try:
+        _, port = f.start("incomplete", principal="importer")
+    finally:
+        del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
+    blob = b"synthetic tag target"
+    tip = hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest().encode()
+    zero = b"0" * 40
+    name = b"refs/tags/new-\xff"
+    command = pkt(zero + b" " + tip + b" " + name + b"\0report-status")
+    cmd = command + b"0000"
+    pack = pack_objects([(3, blob)])
+
+    def idle():
+        wait_for(lambda: f.sql(f"SELECT count(*) FROM git_rs.repository_leases WHERE repo_id={repo}") == "0",
+                 "failed staging lease cleanup")
+
+    def unpublished(attempts):
+        idle()
+        intents = f.sql(f"SELECT state FROM git_rs.staged_objects WHERE repo_id={repo}").splitlines()
+        assert intents == ["planned"] * (2 * attempts), (attempts, intents)
+        for table in ("packs", "refs", "operations"):
+            assert f.sql(f"SELECT count(*) FROM git_rs.{table} WHERE repo_id={repo}") == "0"
+        assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs WHERE pack_key IN "
+                     f"(SELECT object_key FROM git_rs.staged_objects WHERE repo_id={repo})") == "0"
+
+    try:
+        # Refuse the entire batch before any upload, including a denied second
+        # ref or an update claiming an old value on this empty snapshot.
+        for batch in (command + pkt(zero + b" " + tip + b" refs/heads/denied"),
+                      pkt(tip + b" " + zero + b" " + name + b"\0report-status")):
+            _, status = post(port, batch + b"0000" + pack, slug=slug)
+            assert b"ok refs/" not in status
+            unpublished(0)
+
+        # The first full part has gone to the provider when the client cuts
+        # the request short. Wait for the actual abort and owner cleanup.
+        partial = pack_objects([(3, random.Random(349).randbytes(9 << 20))])
+        gateway.arm("observe-abort")
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+            conn.request("POST", f"/{slug}.git/git-receive-pack", cmd + partial[:8 << 20],
+                         {"Content-Type": "application/x-git-receive-pack-request",
+                          "Content-Length": str(len(cmd) + len(partial))})
+            conn.sock.shutdown(socket.SHUT_WR)
+            assert gateway.reached.wait(10), "truncated body did not abort its multipart upload"
+        gateway.reset()
+        unpublished(1)
+        # A bad Git trailer, damaged zlib with a recomputed Git trailer, and
+        # a well-formed pack which omits the requested object.
+        damaged = pack[:-21] + bytes([pack[-21] ^ 1])
+        for attempt, data in enumerate((pack[:-1] + bytes([pack[-1] ^ 1]),
+                                        damaged + hashlib.sha1(damaged).digest(),
+                                        pack_objects([(3, b"different")])), 2):
+            status = raw_push(port, tip, [name], pack=data, slug=slug)
+            assert b"ng " + name in status and b"ok refs/" not in status
+            unpublished(attempt)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            for attempt, fence in enumerate(("prefix", "lease", "epoch"), 5):
+                gateway.arm("pause-first-get")
+                writer = pool.submit(raw_push, port, tip, [name], pack=pack, slug=slug)
+                try:
+                    assert gateway.reached.wait(10), fence
+                    if fence == "prefix":
+                        f.cli("grant", slug, "alice", "importer", "writer", "refs/heads/")
+                    elif fence == "lease":
+                        f.sql(f"UPDATE git_rs.repository_leases SET expires_at=clock_timestamp() WHERE repo_id={repo}")
+                    else:
+                        f.sql(f"UPDATE git_rs.repositories SET storage_epoch=storage_epoch+1 WHERE id={repo}")
+                finally:
+                    gateway.reset()
+                status = writer.result(timeout=15)
+                assert b"ng " + name in status and b"ok refs/" not in status, fence
+                unpublished(attempt)
+                if fence == "prefix":
+                    f.cli("grant", slug, "alice", "importer", "writer", "refs/tags/")
+
+        # Five parts evict block zero from the four-page cache. The second
+        # read of that block must fail before even the index is uploaded.
+        large = random.Random(949).randbytes(33 << 20)
+        large_tip = hashlib.sha1(b"blob %d\0" % len(large) + large).hexdigest().encode()
+        large_pack = pack_objects([(3, large)])
+        gateway.arm("changed-reload")
+        report = raw_push(port, large_tip, [name], pack=large_pack, slug=slug)
+        assert gateway.reached.is_set() and gateway.pack_gets >= 6 and b"ng " + name in report
+        unpublished(8)
+        failed_indexes = f.sql(f"SELECT object_key FROM git_rs.staged_objects WHERE repo_id={repo} "
+                               "AND object_key LIKE '%.idx'").splitlines()
+        assert len(failed_indexes) == 8
+        assert all(f.s3("HEAD", key, ok=False).stdout == b"404" for key in failed_indexes)
+        assert b"ok " + name in raw_push(port, large_tip, [name], pack=large_pack, slug=slug)
+        idle()
+        assert f.sql(f"SELECT encode(name,'hex'),encode(oid,'hex') FROM git_rs.refs WHERE repo_id={repo}") == name.hex() + "|" + large_tip.decode()
+        assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "1"
+        f.results["staging_failure_isolation"] = "passed"
+    finally:
+        gateway.reset()
+        f.stop("incomplete")
+
+
+def streaming_bootstrap(f, gateway):
+    """Stop the client mid-body: a private part must already be in flight."""
+    slug = "team/streaming"
+    f.cli("create", slug, "alice")
+    source = f.base / "stream-source"
+    f.git(f.base, "init", "-b", "main", source)
+    (source / "large").write_bytes(random.Random(217).randbytes(10 << 20))
+    for i in range(8):
+        (source / "delta").write_bytes(b"a long common line\n" * 4000 + str(i).encode())
+        f.git(source, "add", ".")
+        f.git(source, "commit", "-m", str(i))
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    pack = f.git(source, "pack-objects", "--all", "--stdout", "--delta-base-offset").stdout
+    cmd = pkt(b"0" * 40 + b" " + tip + b" refs/heads/main\0report-status") + b"0000"
+    repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/streaming')"
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "multipart-bootstrap-v1"
+    try:
+        _, port = f.start("staging")
+    finally:
+        del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
+    try:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
+            conn.putrequest("POST", f"/{slug}.git/git-receive-pack")
+            conn.putheader("Content-Type", "application/x-git-receive-pack-request")
+            conn.putheader("Content-Length", str(len(cmd) + len(pack)))
+            conn.endheaders()
+            gateway.arm("pause-first-put")
+            try:
+                conn.send(cmd + pack[:8 << 20])
+                assert gateway.reached.wait(5), "no S3 part until the entire body was buffered"
+                url = f"http://127.0.0.1:{port}/{slug}.git"
+                assert f.git(source, "ls-remote", url, ok=False).returncode, "bootstrap admitted a second owner"
+                assert f.sql(f"SELECT count(*) FROM git_rs.staged_objects WHERE repo_id={repo} AND state='planned'") == "2"
+                for table in ("packs", "refs", "operations"):
+                    assert f.sql(f"SELECT count(*) FROM git_rs.{table} WHERE repo_id={repo}") == "0"
+                assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs WHERE pack_key IN "
+                             f"(SELECT object_key FROM git_rs.staged_objects WHERE repo_id={repo})") == "0"
+            finally:
+                gateway.reset()
+            conn.send(pack[8 << 20:])
+            response = conn.getresponse()
+            assert response.status == 200 and b"ok refs/heads/main" in response.read()
+        keys = f.sql(f"SELECT pack_key,idx_key FROM git_rs.packs WHERE repo_id={repo}").split("|")
+        assert f.s3("GET", keys[0]).stdout == pack
+        path = f.base / "stream.pack"
+        path.write_bytes(pack)
+        f.git(source, "index-pack", "--strict", path)
+        assert f.s3("GET", keys[1]).stdout == path.with_suffix(".idx").read_bytes()
+        restored = f.base / "stream-clone.git"
+        f.git(source, "clone", "--mirror", f"http://127.0.0.1:{port}/{slug}.git", restored)
+        f.git(restored, "fsck", "--strict", "--full")
+        assert f.git(restored, "rev-parse", "HEAD").stdout.strip() == tip
+        bundle = f.server / "stream.bundle"
+        f.cli("backup", slug, "alice", "--output", bundle)
+        recovered = f.base / "stream-recovered.git"
+        f.git(f.base, "init", "--bare", recovered)
+        f.git(recovered, "bundle", "verify", bundle)
+        f.git(recovered, "fetch", bundle, "refs/heads/main:refs/heads/main")
+        f.git(recovered, "fsck", "--strict", "--full")
+        assert f.git(recovered, "rev-parse", "refs/heads/main").stdout.strip() == tip
+        expected = set(f.git(source, "rev-list", "--objects", "--no-object-names", "--all").stdout.splitlines())
+        for checkout in (restored, recovered):
+            actual = f.git(checkout, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").stdout
+            assert set(actual.splitlines()) == expected
+        f.results["staged_bundle_restored_objects"] = len(expected)
+        f.results["staged_before_http_eof"] = len(pack)
+    finally:
+        f.stop("staging")
 
 
 def large_bootstrap(f, helper):
@@ -825,6 +1001,8 @@ def run(args):
             f.env["GIT_RS_S3_ENDPOINT"] = gateway.endpoint
             f.env["PGPORT"] = str(commit_gateway.server_address[1])
             bootstrap_publication(f, commit_gateway, gateway)
+            streaming_bootstrap(f, gateway)
+            staging_failures(f, gateway)
             f.env.update(GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()),
                          GIT_RS_CACHE_PGPORT=str(cache_outage.server_address[1]))
             helper = str(args.receive_fixture_binary.resolve()) if args.receive_fixture_binary else None

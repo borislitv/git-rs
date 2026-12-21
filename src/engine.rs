@@ -28,7 +28,7 @@ impl Engine {
                 .ok_or_else(|| invalid("receive requires a bounded transport operation"))?;
             let cpu = self.blame.cpu();
             let admission = cpu
-                .try_admit(operation)?
+                .try_admit_receive(operation, false)?
                 .ok_or_else(|| invalid("receive CPU admission busy"))?;
             let session =
                 crate::receive::ReceiveSession::acquire(admission, self, slug, principal)?;
@@ -70,7 +70,7 @@ impl Engine {
         };
         if cgi.method == "GET" {
             let admission = cpu
-                .try_admit(operation)?
+                .try_admit_receive(operation, false)?
                 .ok_or_else(|| invalid("receive CPU admission busy"))?;
             let discovery =
                 crate::receive::ReceiveDiscovery::acquire_http(admission, request, principal)?;
@@ -82,7 +82,7 @@ impl Engine {
         let bootstrap = cpu.receive_profile().is_bootstrap();
         let admission_stage = crate::metrics::BootstrapStage::Admission.start(bootstrap);
         let admission = cpu
-            .try_admit_receive_http(operation)?
+            .try_admit_receive(operation, bootstrap)?
             .ok_or_else(|| invalid("receive CPU admission busy"))?;
         admission_stage.complete();
         let source_stage = crate::metrics::BootstrapStage::Source.start(bootstrap);

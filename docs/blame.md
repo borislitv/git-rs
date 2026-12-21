@@ -229,12 +229,12 @@ Selected indexes cap at 128 MiB. Graph and original deadline limits remain activ
 
 `GIT_RS_BLAME_RESOURCE_PROFILE` is read once at serving startup, before CPU workers
 or listeners. Omission and `baseline-v1` retain the existing defaults. Explicit
-`large-v1` selects a candidate blame-only resource policy; unknown/non-UTF-8 values
+`large-v1` selects a candidate large-reader resource policy; unknown/non-UTF-8 values
 fail startup. It is not an attribution/tuning selector or a qualification verdict.
 
 | Bound | `baseline-v1` | `large-v1` |
 | --- | --- | --- |
-| Actual CPU workers / queued actual jobs | existing configuration, default 1 / 0 | exactly 1 / 0 |
+| Workers available to blame / queued jobs | existing configuration, default 1 / 0 | exactly 1 / 0 |
 | Live admitted blame job capacity | 1 GiB | 4 GiB |
 | Decoder object slots / header slots | 4096 / 4096 | 4096 / 4096 |
 | Decoder entry-capacity quota | 32 MiB | 512 MiB |
@@ -251,6 +251,9 @@ slot until cleanup. `Blame::new` and default constructors remain baseline;
 `new_with_resource_profile` is the explicit in-process counterpart, and
 `with_capacity` preserves and revalidates the selected policy.
 
+With ordinary receive and `GIT_RS_SERVING_MEMORY_LIMIT_BYTES`, `large-v1`
+reserves a second worker solely for push. Neither foreground blame nor warming
+can borrow that slot. See [serving memory sizing](../OPERATIONS.md).
 Generic CPU admission remains 1 GiB. Receive/upload/history/backup/maintenance
 source adapters retain their existing decoder and read defaults; the selector is
 not read by admin CLI constructors. Object size (128 MiB), complete porcelain

@@ -15,6 +15,14 @@
 {{- if gt (add (int .Values.cpu.concurrency) (int .Values.cpu.waiters)) 4 }}
 {{- fail "cpu.concurrency + cpu.waiters must be at most four" }}
 {{- end }}
+{{- if and .Values.haCache .Values.haCache.serving }}
+{{- if or (ne (int .Values.cpu.concurrency) 1) (ne (int .Values.cpu.waiters) 0) }}
+{{- fail "large-v1 serving requires cpu.concurrency=1 and cpu.waiters=0" }}
+{{- end }}
+{{- if not (and .Values.resources.limits .Values.resources.limits.memory) }}
+{{- fail "large-v1 serving requires resources.limits.memory" }}
+{{- end }}
+{{- end }}
 {{- if ne .Values.receiveProfile "baseline-v1" }}
 {{- if or (not .Values.http.enabled) (ne (int .Values.cpu.concurrency) 1) (ne (int .Values.cpu.waiters) 0) (gt (int64 .Values.cacheBytes) 67108864) }}
 {{- fail (printf "%s requires http.enabled, cpu.concurrency=1, cpu.waiters=0 and cacheBytes <= 67108864" .Values.receiveProfile) }}
