@@ -44,6 +44,9 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
   including clients that do not request `--atomic`.
 - Readers/writers take durable database leases. Explicit maintenance requires an exclusive lease;
   connection loss leaves the lease until expiry rather than prematurely releasing a reader.
+  Upload, history and backup use the refs and packs from one leased snapshot. A concurrent
+  push can advance refs without interrupting that read. Each Smart HTTP request takes its
+  own authorized snapshot; discovery does not grant access to objects in a later request.
 - Concurrent operations share one bounded CPU runtime and a RAM LRU/singleflight range cache.
   Evicted reader pins retain their actual capacity charge. No request bare repository,
   pack-file materialization or filesystem cache is required; cold replicas read SQL/S3.

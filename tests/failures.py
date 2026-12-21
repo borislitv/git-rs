@@ -234,6 +234,9 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
             raise EOFError
         with self.server.lock:
             mode = self.server.mode
+            if mode == "pause-first-put" and self.command == "PUT":
+                self.server.mode = None
+                mode = "pause-put"
         target = urlsplit(self.path)
         query = parse_qs(target.query, keep_blank_values=True)
         complete = self.command == "POST" and "uploadId" in query
@@ -319,19 +322,25 @@ class CommitGateway(OwnedGateway, socketserver.TCPServer):
         self.upstream_port = port
         self.operation = b"SELECT publish("
         self.mode = None
+        self.skip = 0
         self.lock = threading.Lock()
         self.dropped = threading.Event()
         super().__init__(("127.0.0.1", 0), CommitRelay)
 
-    def arm(self, mode, *, operation=b"SELECT publish("):
+    def arm(self, mode, *, operation=b"SELECT publish(", skip=0):
         self.dropped.clear()
         self.release.clear()
-        self.operation = operation
-        self.mode = mode
+        with self.lock:
+            self.operation = operation
+            self.skip = skip
+            self.mode = mode
 
     def cut(self, phase):
         with self.lock:
             if self.mode == phase:
+                if self.skip:
+                    self.skip -= 1
+                    return False
                 self.mode = None
                 self.dropped.set()
                 return True
@@ -528,6 +537,188 @@ def backup_range_test(f, gateway, slug, principal):
     # cold, so it must fetch that range, but need not fetch it for every probe.
     assert reads[0] > reads[1] == 1, reads
     f.results["backup_pack_gets"] = {"uncached": reads[0], "cached": reads[1]}
+
+
+@contextmanager
+def paused_request(request, reached, release):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(request)
+        try:
+            wait_for(lambda: reached.is_set() or future.done(), "request gate")
+            if not reached.is_set():
+                raise AssertionError(f"request completed before fixture gate: {future.result().returncode}")
+            yield future
+            assert not future.done(), "request left the gate before the concurrent operation returned"
+        finally:
+            release()
+
+
+@contextmanager
+def concurrent_replica(f, name, principal="alice", **settings):
+    original = f.env
+    try:
+        f.env = dict(original, GIT_RS_BLAME_CONCURRENCY="2", **settings)
+        _, port = f.start(name, principal=principal)
+    finally:
+        f.env = original
+    try:
+        yield port
+    finally:
+        f.stop(name)
+
+
+def concurrent_reads(f, gateway, commits, writer_port):
+    print("held upload and history snapshots across concurrent pushes", flush=True)
+    slug = "team/snapshots"
+    f.cli("create", slug, "alice")
+    f.cli("grant", slug, "alice", "snapshot-reader", "reader", "refs/")
+    source = f.base / "snapshots"
+    f.git(f.base, "init", "--initial-branch=main", source)
+    writer = f"http://127.0.0.1:{writer_port}/{slug}.git"
+
+    def advance(message, branch="main"):
+        (source / "file").write_text(message + "\n")
+        f.git(source, "add", "file")
+        f.git(source, "commit", "-m", message)
+        f.git(source, "push", writer, "HEAD:refs/heads/" + branch)
+        return f.git(source, "rev-parse", "HEAD").stdout.strip()
+
+    def check_clone(path, tip):
+        # SSH can signal successful completion before the source hold is
+        # released. Verify cleanup independently of the next admission.
+        wait_for(lambda: f.sql("SELECT count(*) FROM git_rs.repository_leases l "
+                               "JOIN git_rs.repositories r ON r.id=l.repo_id "
+                               "WHERE r.slug='team/snapshots'") == "0", "upload lease release")
+        f.git(path, "fsck", "--strict", "--full")
+        assert f.git(path, "rev-parse", "HEAD").stdout.strip() == tip
+        expected = f.git(source, "rev-list", "--objects", "--no-object-names", tip.decode()).stdout
+        actual = f.git(path, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").stdout
+        assert set(actual.splitlines()) == set(expected.splitlines())
+
+    def held_catalog(request, *, skip=0):
+        # PostgreSQL committed the repeatable-read catalog, but the client has
+        # not received COMMIT yet. No repository row lock is held at this point.
+        commits.arm("pause-after", operation=b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", skip=skip)
+        return paused_request(request, commits.dropped, commits.release.set)
+
+    with concurrent_replica(f, "snapshot-reader", "snapshot-reader", PGPORT=str(commits.server_address[1])) as port:
+        reader = f"http://127.0.0.1:{port}/{slug}.git"
+        first = advance("initial")
+        bridge = f.base / "snapshot-bridge"
+        f.write_bridge(bridge, f.socket("snapshot-reader"), "snapshot-reader")
+        ssh_env = dict(f.env, GIT_SSH_COMMAND=str(bridge), GIT_SSH_VARIANT="simple",
+                       SSH_ORIGINAL_COMMAND=f"git-upload-pack '{slug}.git'")
+        clone = f.base / "snapshot-ssh.git"
+        with held_catalog(lambda: f.git(f.base, "clone", "--bare", f"ssh://fixture/{slug}.git",
+                                        clone, env=ssh_env)) as result:
+            second = advance("during SSH clone")
+        result.result()
+        check_clone(clone, first)
+
+        # Protocol v0: discovery and the subsequent POST each take a fresh
+        # snapshot. Pause the POST, not the advertisement.
+        http_clone = f.base / "snapshot-http.git"
+        with held_catalog(lambda: f.git(f.base, "-c", "protocol.version=0", "clone", "--bare",
+                                        reader, http_clone), skip=1) as result:
+            third = advance("during HTTP clone")
+        result.result()
+        check_clone(http_clone, second)
+        with held_catalog(lambda: f.git(http_clone, "-c", "protocol.version=0", "fetch", reader,
+                                        "refs/heads/main:refs/heads/main"), skip=1) as result:
+            advance("during HTTP fetch", "side")
+        result.result()
+        check_clone(http_clone, third)
+
+        current = third
+        for args in [(), ("--path", "file")]:
+            expected = f.git(source, "rev-list", "--topo-order", current.decode()).stdout
+            gateway.arm("pause-get")
+            with paused_request(lambda: f.cli("history", slug, "snapshot-reader", *args),
+                                gateway.reached, gateway.reset) as result:
+                current = advance("during path history" if args else "during history")
+            assert result.result().stdout == expected
+        f.git(http_clone, "fetch", reader, "refs/heads/main:refs/heads/main")
+        check_clone(http_clone, current)
+
+        # A previous discovery does not authorize a new POST for an old tip.
+        def want(oid):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                line = b"want " + oid + b"\n"
+                body = b"%04x" % (4 + len(line)) + line + b"00000009done\n"
+                connection.request("POST", f"/{slug}.git/git-upload-pack", body,
+                                   {"Content-Type": "application/x-git-upload-pack-request"})
+                response = connection.getresponse()
+                assert response.status == 200
+                return response.read()
+            finally:
+                connection.close()
+
+        assert want(current).startswith(b"0008NAK\nPACK")
+        assert current in f.git(source, "ls-remote", reader, "refs/heads/main").stdout
+        new_tip = advance("after discovery")
+        assert b"PACK" not in want(current)
+        assert want(new_tip).startswith(b"0008NAK\nPACK")
+
+        revoke = ("DELETE FROM git_rs.permissions WHERE principal='snapshot-reader' "
+                  "AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/snapshots')")
+        gateway.arm("pause-get")
+        with paused_request(lambda: f.cli("history", slug, "snapshot-reader", ok=False),
+                            gateway.reached, gateway.reset) as result:
+            f.sql(revoke)
+        denied = result.result()
+        assert denied.returncode and not denied.stdout and b"source authority changed" in denied.stderr
+
+        f.cli("grant", slug, "alice", "snapshot-reader", "reader", "refs/")
+        with held_catalog(lambda: f.git(source, "ls-remote", reader, ok=False)) as result:
+            f.sql(revoke)
+        denied = result.result()
+        assert denied.returncode and not denied.stdout, "revoked reader received refs"
+        f.results["held_read_snapshots"] = "passed"
+
+
+def concurrent_writers(f, gateway, writer_port):
+    print("independent pushes and conflicting atomic batches during a pending PUT", flush=True)
+    with concurrent_replica(f, "snapshot-writer") as port:
+        for scenario in ("replicas", "same-process", "conflict"):
+            slug = "team/writers-" + scenario
+            f.cli("create", slug, "alice")
+            source = f.base / scenario
+            f.git(f.base, "init", "--initial-branch=main", source)
+            paused = f"http://127.0.0.1:{port}/{slug}.git"
+            direct = f"http://127.0.0.1:{writer_port}/{slug}.git"
+            conflict = scenario == "conflict"
+            tips = {}
+            for name in ("base", "left", "right"):
+                if name != "base":
+                    f.git(source, "switch", "-c", name, "main")
+                (source / "file").write_text(name + "\n")
+                f.git(source, "add", "file")
+                f.git(source, "commit", "-m", name)
+                tips[name] = f.git(source, "rev-parse", "HEAD").stdout.strip()
+            f.git(source, "push", direct, "main", "main:refs/heads/side")
+            extra = ["left:refs/heads/extra"] if conflict else []
+            gateway.arm("pause-first-put")
+            with paused_request(lambda: f.git(source, "push", paused, "left:main", *extra, ok=False),
+                                gateway.reached, gateway.reset) as pending:
+                target = paused if scenario == "same-process" else direct
+                f.git(source, "push", target, "right:main" if conflict else "right:side")
+            result = pending.result()
+            if conflict:
+                assert result.returncode and b"[remote rejected]" in result.stderr, result.stderr
+            else:
+                assert result.returncode == 0, (scenario, result.stderr)
+            expected = {b"refs/heads/main": tips["right" if conflict else "left"],
+                        b"refs/heads/side": tips["base" if conflict else "right"]}
+            clone = f.base / (scenario + ".git")
+            f.git(source, "clone", "--mirror", direct, clone)
+            f.git(clone, "fsck", "--strict", "--full")
+            refs = f.git(clone, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+            assert dict(line.split() for line in refs.splitlines()) == expected
+            packs = f.sql("SELECT count(*) FROM git_rs.packs p JOIN git_rs.repositories r "
+                          f"ON r.id=p.repo_id WHERE r.slug='{slug}'")
+            assert int(packs) == (2 if conflict else 3), (scenario, packs)
+    f.results["concurrent_publication"] = "passed"
 
 
 def backup_snapshot_test(f, gateway, source, normal_url):
@@ -915,6 +1106,8 @@ def exercise(f):
             assert int(f.sql("SELECT count(*) FROM git_rs.operations")) == count + 1
             assert f.git(source, "ls-remote", url).stdout == before
             f.cleanup("team/project")
+            concurrent_reads(f, gateway, commits, port)
+            concurrent_writers(f, gateway, port)
         finally:
             commits.close()
         f.results["unknown_commit_confirmation_and_rollback"] = "passed"
