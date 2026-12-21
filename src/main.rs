@@ -278,11 +278,32 @@ fn serve(args: &[String]) -> Result<()> {
     let resources = git_rs::blame::ResourceProfile::from_os_value(selected_resources.as_deref())?;
     let selected_receive = std::env::var_os("GIT_RS_RECEIVE_RESOURCE_PROFILE");
     let receive = git_rs::receive::ResourceProfile::from_os_value(selected_receive.as_deref())?;
-    let mut blame = git_rs::blame::Blame::new_with_resource_profiles(
+    let cache_bytes = source_cache_bytes()?;
+    let jobs_budget = if resources == git_rs::blame::ResourceProfile::LargeV1
+        && !receive.is_bootstrap()
+        && std::env::var_os("GIT_RS_SERVING_MEMORY_LIMIT_BYTES").is_some()
+    {
+        // Static partitions: one large read and one ordinary receive, plus
+        // both caches. Leave at least a quarter for runtime and transport.
+        let memory = blame_capacity("GIT_RS_SERVING_MEMORY_LIMIT_BYTES", 0)?;
+        let derived = blame_capacity(
+            "GIT_RS_CACHE_MEMORY_BYTES",
+            git_rs::derived_cache::CacheConfig::DEFAULT_MEMORY_BYTES,
+        )?;
+        Some(
+            (memory - memory.div_ceil(4))
+                .saturating_sub(cache_bytes)
+                .saturating_sub(derived),
+        )
+    } else {
+        None
+    };
+    let mut blame = git_rs::blame::Blame::new_with_serving_budget(
         blame_capacity("GIT_RS_BLAME_CONCURRENCY", 1)?,
         blame_capacity("GIT_RS_BLAME_WAITERS", 0)?,
         resources,
         receive,
+        jobs_budget,
     )?;
     if let Some(key_file) = std::env::var_os("GIT_RS_BLAME_CHECKPOINT_KEY_FILE") {
         let config = git_rs::derived_cache::CacheConfig::from_env()?;
@@ -341,7 +362,6 @@ fn serve(args: &[String]) -> Result<()> {
         return Err(invalid("bootstrap receive requires a Smart HTTP listener"));
     }
     let socket = PathBuf::from(option(args, "--socket")?);
-    let cache_bytes = source_cache_bytes()?;
     if receive.is_bootstrap() && cache_bytes > 64 * 1024 * 1024 {
         return Err(invalid(
             "bootstrap receive requires GIT_RS_CACHE_BYTES <= 67108864",

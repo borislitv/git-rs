@@ -49,7 +49,7 @@ pub(crate) fn copy_bounded(
 
 pub(crate) fn copy_controlled(
     input: &mut impl Read,
-    output: &mut impl Write,
+    output: &mut (impl Write + ?Sized),
     max: Option<u64>,
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {

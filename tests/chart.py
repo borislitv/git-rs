@@ -97,6 +97,9 @@ def repository_ha_contracts(helm):
     selected = [d["metadata"]["name"] for d in workloads if all(
         d["spec"]["template"]["metadata"].get("labels", {}).get(k) == v for k, v in selector.items())]
     assert selected == ["git-rs"]
+    serving = resource(docs, "Deployment", "git-rs")["spec"]["template"]["spec"]["containers"][0]
+    memory = next(item for item in serving["env"] if item["name"] == "GIT_RS_SERVING_MEMORY_LIMIT_BYTES")
+    assert memory["valueFrom"]["resourceFieldRef"] == {"resource": "limits.memory", "divisor": "1"}
     serve = resource(docs, "Deployment", "git-rs")["spec"]
     worker = resource(docs, "Deployment", "git-rs-warmer")["spec"]
     assert serve["replicas"] == 3 and worker["replicas"] == 1 and worker["strategy"] == {"type": "Recreate"}
@@ -253,6 +256,9 @@ def repository_ha_contracts(helm):
         render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
+                              ({"cpu": {"concurrency": 2}}, "large-v1 serving requires cpu.concurrency=1"),
+                              ({"cpu": {"waiters": 1}}, "large-v1 serving requires cpu.concurrency=1"),
+                              ({"resources": {"limits": {"memory": None}}}, "large-v1 serving requires resources.limits.memory"),
                               ({"haCache": {"namespaceBytes": 8388608}}, "haCache.persistent conflicts"),
                               ({"haCache": {"ttlSeconds": 1}}, "haCache.persistent conflicts"),
                               ({"haCache": {"namespaceRows": 16}}, "haCache.persistent conflicts"),

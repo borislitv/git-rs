@@ -43,13 +43,15 @@ pub(crate) fn identifier() -> Result<String> {
 }
 
 impl CacheConfig {
+    pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
     pub fn new(namespace: String, owner: String) -> Self {
         Self {
             namespace,
             owner,
             inline_bytes: 256 * 1024,
             max_payload_bytes: 8 * 1024 * 1024,
-            memory_bytes: 64 * 1024 * 1024,
+            memory_bytes: Self::DEFAULT_MEMORY_BYTES,
             namespace_bytes: 1024 * 1024 * 1024,
             namespace_rows: 10000,
             persistent: false,

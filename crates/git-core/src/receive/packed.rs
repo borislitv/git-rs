@@ -17,6 +17,10 @@ use std::{
 
 #[path = "packed_forest.rs"]
 mod forest;
+#[path = "packed_input.rs"]
+mod input;
+use input::Input;
+pub use input::PackRanges;
 
 const HASH: gix_hash::Kind = gix_hash::Kind::Sha1;
 const QUANTUM: usize = 32 * 1024;
@@ -79,7 +83,7 @@ pub enum Progress {
 
 pub struct Packed<'a> {
     identity: &'a SnapshotIdentity,
-    file: pack::data::File<&'a [u8]>,
+    backing: Backing<'a>,
     physical: ChargedVec<Record>,
     index: ChargedVec<(ObjectId, u32, u64)>,
     hash: ObjectId,
@@ -90,6 +94,11 @@ pub struct Packed<'a> {
     frontier_peak: usize,
     exhausted: Cell<bool>,
     _workspace: pack::memory::Reservation<'a>,
+}
+
+enum Backing<'a> {
+    Memory(pack::data::File<&'a [u8]>),
+    Staged(&'a dyn PackRanges, ChargedVec<forest::Node>),
 }
 
 #[derive(Clone, Copy)]
@@ -224,7 +233,7 @@ impl BaseWindow {
 
 struct Decoder<'a> {
     decoded: pack::memory::Buffer<'a, u8>,
-    inflate: gix_zlib::Inflate,
+    inflate: input::Inflater,
 }
 
 fn checked(control: &Control) -> gix_error::Result {
@@ -277,7 +286,7 @@ impl<'a> Packed<'a> {
         mut progress: impl FnMut(Progress),
     ) -> Result<Self> {
         Self::open_mode(
-            bytes,
+            Input::Memory(bytes),
             identity,
             control,
             budget,
@@ -305,7 +314,37 @@ impl<'a> Packed<'a> {
         mut progress: impl FnMut(Progress),
     ) -> Result<Self> {
         Self::open_mode(
-            bytes,
+            Input::Memory(bytes),
+            identity,
+            control,
+            budget,
+            decoder_budget,
+            limits,
+            receive,
+            false,
+            true,
+            &mut progress,
+        )
+    }
+
+    /// Validate the complete physical inventory of one private immutable pack.
+    /// Keep its checked OFS plan for subsequent graph reads from the same source.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit admission and format limits"
+    )]
+    pub fn open_ranges(
+        source: &'a dyn PackRanges,
+        identity: &'a SnapshotIdentity,
+        control: &Control,
+        budget: &CapacityBudget,
+        decoder_budget: &'a dyn pack::memory::Budget,
+        limits: ReadLimits,
+        receive: super::ReceiveLimits,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<Self> {
+        Self::open_mode(
+            Input::Staged(source),
             identity,
             control,
             budget,
@@ -323,7 +362,7 @@ impl<'a> Packed<'a> {
         reason = "shared admission and input checks for all inventory modes"
     )]
     fn open_mode(
-        bytes: &'a [u8],
+        input: Input<'a>,
         identity: &'a SnapshotIdentity,
         control: &Control,
         budget: &CapacityBudget,
@@ -339,12 +378,27 @@ impl<'a> Packed<'a> {
         if identity.object_hash != HASH {
             return Err(invalid("packed receive requires SHA-1"));
         }
-        let file = pack::data::File::from_data(bytes, Default::default(), HASH)?
-            .with_alloc_limit_bytes(Some(limits.max_decode_bytes));
-        let count = file.num_objects() as usize;
-        let end = bytes
-            .len()
+        let (backing, count, size) = match input {
+            Input::Memory(bytes) => {
+                let file = pack::data::File::from_data(bytes, Default::default(), HASH)?
+                    .with_alloc_limit_bytes(Some(limits.max_decode_bytes));
+                let count = file.num_objects() as usize;
+                (Backing::Memory(file), count, bytes.len())
+            }
+            Input::Staged(source) => {
+                let mut header = [0; pack::data::header::SIZE];
+                source.read_exact(0, &mut header, control)?;
+                let (_, count) = pack::data::header::decode(&header)?;
+                (
+                    Backing::Staged(source, ChargedVec::new(budget.clone(), 0)?),
+                    count as usize,
+                    usize::try_from(source.size())?,
+                )
+            }
+        };
+        let end = size
             .checked_sub(20)
+            .filter(|n| *n >= pack::data::header::SIZE)
             .ok_or_else(|| invalid("truncated pack"))?;
         if count > receive.max_incoming_objects
             || count > limits.max_graph_objects
@@ -357,12 +411,11 @@ impl<'a> Packed<'a> {
         }
         progress(Progress::Checksum);
         let mut hash = gix_hash::hasher(HASH);
-        for chunk in bytes[..end].chunks(QUANTUM) {
-            control.check()?;
-            hash.update(chunk);
-        }
+        input.visit(0..end, control, |chunk| hash.update(chunk))?;
         let hash = hash.try_finalize()?;
-        if hash.as_slice() != &bytes[end..] {
+        let mut trailer = [0; 20];
+        input.read_exact(end, &mut trailer, control)?;
+        if hash.as_slice() != trailer {
             return Err(invalid("packed receive checksum mismatch"));
         }
         progress(Progress::Entries);
@@ -372,14 +425,14 @@ impl<'a> Packed<'a> {
         )?;
         let mut packed = Self {
             identity,
-            file,
+            backing,
             hash,
             logical_bytes: 0,
             physical: ChargedVec::new(budget.clone(), count)?,
             index: ChargedVec::new(budget.clone(), count)?,
             decoder: RefCell::new(Decoder {
                 decoded: pack::memory::Buffer::new(decoder_budget),
-                inflate: gix_zlib::Inflate::default(),
+                inflate: input::Inflater::new(input),
             }),
             polls: Cell::new(DECODER_POLLS),
             exhausted: Cell::new(false),
@@ -388,9 +441,9 @@ impl<'a> Packed<'a> {
             _workspace: workspace,
         };
         if use_forest {
-            forest::inventory(
+            let nodes = forest::inventory(
                 &mut packed,
-                bytes,
+                input,
                 end,
                 count,
                 control,
@@ -399,8 +452,14 @@ impl<'a> Packed<'a> {
                 receive,
                 progress,
             )?;
+            if let Backing::Staged(_, retained) = &mut packed.backing {
+                *retained = nodes;
+            }
             return packed.finish_inventory(budget, control, progress);
         }
+        let Input::Memory(bytes) = input else {
+            return Err(invalid("range inventory requires the OFS forest"));
+        };
         let mut framing = budget.buffer(0)?;
         let mut offset = 12usize;
         let mut previous = (0, 0);
@@ -415,7 +474,7 @@ impl<'a> Packed<'a> {
             if offset >= end {
                 return Err(invalid("truncated physical packed receive inventory"));
             }
-            let entry = packed.file.entry(offset as u64)?;
+            let entry = packed.file()?.entry(offset as u64)?;
             let base = match &entry.header {
                 pack::data::entry::Header::RefDelta { .. } => {
                     return Err(invalid(
@@ -451,11 +510,12 @@ impl<'a> Packed<'a> {
                     framing = budget.buffer(size)?;
                 }
                 framing.resize_controlled(size, 0, control)?;
-                let (_, consumed, _) = packed.decoder_result(decoder.inflate.once_controlled(
-                    &bytes[start..end],
-                    framing.as_mut_slice(),
-                    &|| packed.tick(control),
-                ))?;
+                let (_, consumed, _) =
+                    packed.decoder_result(decoder.inflate.memory()?.once_controlled(
+                        &bytes[start..end],
+                        framing.as_mut_slice(),
+                        &|| packed.tick(control),
+                    ))?;
                 let (base_size, prefix) =
                     pack::data::delta::decode_header_size(framing.as_slice())?;
                 let (result_size, _) =
@@ -631,6 +691,13 @@ impl<'a> Packed<'a> {
         self.physical.as_slice().iter().map(|record| record.id)
     }
 
+    fn file(&self) -> Result<&pack::data::File<&'a [u8]>> {
+        match &self.backing {
+            Backing::Memory(file) => Ok(file),
+            Backing::Staged(..) => Err(invalid("staged pack has no contiguous backing")),
+        }
+    }
+
     fn decode(
         &self,
         entry: pack::data::Entry,
@@ -638,10 +705,10 @@ impl<'a> Packed<'a> {
         control: &Control,
         limits: ReadLimits,
     ) -> Result<pack::data::decode::entry::Outcome> {
-        let outcome = self.decoder_result(self.file.decode_entry_admitted(
+        let outcome = self.decoder_result(self.file()?.decode_entry_admitted(
             entry,
             &mut decoder.decoded,
-            &mut decoder.inflate,
+            decoder.inflate.memory()?,
             &|_, _| Ok(None),
             pack::data::decode::Limits {
                 max_delta_depth: limits.max_delta_depth,
@@ -662,8 +729,19 @@ impl<'a> Packed<'a> {
         budget: &CapacityBudget,
         limits: ReadLimits,
     ) -> Result<Object> {
+        if let Backing::Staged(source, nodes) = &self.backing {
+            return forest::object(
+                self,
+                *source,
+                nodes.as_slice(),
+                offset,
+                control,
+                budget,
+                limits,
+            );
+        }
         let mut decoder = self.decoder.borrow_mut();
-        let outcome = self.decode(self.file.entry(offset)?, &mut decoder, control, limits)?;
+        let outcome = self.decode(self.file()?.entry(offset)?, &mut decoder, control, limits)?;
         let mut data = budget.buffer(decoder.decoded.len())?;
         for chunk in decoder.decoded.chunks(QUANTUM) {
             control.check()?;

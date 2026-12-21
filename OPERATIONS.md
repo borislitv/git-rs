@@ -99,10 +99,25 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `GIT_RS_OPERATION_SECONDS` | operation deadline, integer `1..3600`, default 120 |
 | `GIT_RS_BLAME_CONCURRENCY`, `GIT_RS_BLAME_WAITERS` | shared receive/upload/blame/history CPU runtime: 1 / 0; concurrency 1–4, waiters 0–3, total at most 4 |
 | `GIT_RS_BLAME_RESOURCE_PROFILE` | startup-only blame policy: `baseline-v1` (default) or explicit `large-v1`; large requires concurrency 1 / queued waiters 0; see [blame resource policy](docs/blame.md#explicit-blame-resource-policy) |
-| `GIT_RS_RECEIVE_RESOURCE_PROFILE` | `serve` only: `baseline-v1` by default, or `large-bootstrap-v1` for a single admitted Smart HTTP job to an empty repository; see [bootstrap limits and telemetry](docs/large-receive.md) |
+| `GIT_RS_SERVING_MEMORY_LIMIT_BYTES` | `serve` container memory limit in bytes. Enables a reserved ordinary push slot with `large-v1` and `baseline-v1` receive; see sizing below. |
+| `GIT_RS_RECEIVE_RESOURCE_PROFILE` | `serve` only: `baseline-v1` by default. For one Smart HTTP import to an empty repository use `large-bootstrap-v1` (RAM) or `multipart-bootstrap-v1` (private S3 staging); see [bootstrap limits and telemetry](docs/large-receive.md) |
 | `GIT_RS_BLAME_CHECKPOINT_KEY_FILE` | optional protected absolute 32-byte signing-key file; requires explicit cache configuration |
 | `GIT_RS_BLAME_WARM_PATH` | optional single literal percent-encoded path; requires authenticated checkpoint cache; disabled by default |
 | `GIT_RS_DEBUG_TIMINGS=1` | opt-in fixed-field timing logs; initialized once at process entry, off by default |
+
+With `large-v1`, ordinary receive and an explicit serving memory limit, the
+shared executor reserves a second worker for one HTTP or SSH push. Keep the
+configured concurrency at 1 and waiters at 0. Reads and warming cannot take
+the push slot; a second push cannot take the read slot. Saturation can still
+reject requests. Without a declared limit the existing shared admission applies.
+Neither bootstrap profile adds a worker.
+
+At startup the reserved configuration must fit 4 GiB for the large reader,
+1 GiB for receive, `GIT_RS_CACHE_BYTES` and `GIT_RS_CACHE_MEMORY_BYTES` (each
+defaults to 64 MiB) in at most 75% of the declared limit. For example, 8 GiB
+fits with both defaults; 6 GiB fails startup. The remaining quarter allows for
+transport, allocator and runtime overhead; measure actual cgroup usage. The
+repository HA chart takes the limit from the serving container's `limits.memory`.
 
 The Helm chart obtains credentials from existing Secrets or bucket-claim outputs. Do not put
 credentials, private keys or real identity maps in values files, command-line flags or source
@@ -432,7 +447,9 @@ SQL using stale repeatable-read snapshots.
    snapshot. Rust reads catalogued physical objects through bounded authenticated ranges.
 2. One complete immutable command batch is sealed before SQL/status. Controlled Rust ingestion
    validates all physical entries, typed graph closure and fast-forward facts; new pack/idx
-   identities have durable staged intents before immutable uploads.
+   identities have durable staged intents before immutable uploads. Multipart
+   bootstrap streams to its private pack key before validation. Only the
+   validated pack and index with successful readback can enter publication.
 3. One SQL transaction locks the repository, validates the live lease/storage epoch, current
    permissions, old OIDs and complete ref namespace post-image, and publishes refs/catalog/audit.
 4. If the COMMIT transport is lost, the same operation/manifest is confirmed with a fresh

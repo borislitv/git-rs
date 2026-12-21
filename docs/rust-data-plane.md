@@ -247,9 +247,11 @@ Rust must preserve these invariants:
 
 - A reader uses one consistent leased refs/catalog snapshot. Replica-local data
   is disposable and cannot become a second source of truth.
-- A push validates all received objects and the resulting graph, uploads immutable
-  objects, then publishes the entire authorized old-OID-checked ref update and
-  catalog in one confirmed transaction, including non-atomic client pushes.
+- A push requires complete object and graph validation and immutable uploads
+  before publication. Multipart bootstrap may stage a private pack during intake
+  under durable intent, then validate authenticated ranges. Only one confirmed
+  transaction publishes the authorized old-OID-checked ref batch and catalog,
+  including for non-atomic client pushes.
 - Failure before publication cannot expose dangling refs. Orphan uploads are not
   published state and remain subject to separately fenced reclamation.
 - An unknown COMMIT outcome is not blindly retried. Durable operation identity

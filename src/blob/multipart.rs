@@ -14,37 +14,18 @@ use git_rs_core::{
 };
 use openssl::sha::Sha256;
 use quick_xml::{Reader, events::Event};
-use std::io::Write;
+use std::{
+    io::Write,
+    sync::{Arc, Mutex},
+};
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_PAGES: usize = 4;
 const MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = (MAX_BYTES / PART_BYTES as u64) as usize;
 const METADATA_BYTES: usize = 2 * 1024 * 1024;
 
 impl Store {
-    /// Upload the admitted, already validated bytes under an existing durable
-    /// staging intent. The caller advances that intent only after readback.
-    pub(super) fn upload_multipart_bytes(
-        &self,
-        key: &str,
-        bytes: &[u8],
-        expected: &str,
-        control: &Control,
-        budget: &CapacityBudget,
-    ) -> Result<()> {
-        validate_key(key)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
-            return Err(invalid("multipart pack size out of bounds"));
-        }
-        let mut output = Multipart::new(self.clone(), key, control.clone(), budget)?;
-        output.write_all(bytes)?;
-        let (size, digest) = output.finish()?;
-        if size != bytes.len() as u64 || digest != expected {
-            return Err(invalid("multipart pack length or digest mismatch"));
-        }
-        self.verify_multipart(key, size, expected, control, budget)
-    }
-
     fn verify_multipart(
         &self,
         key: &str,
@@ -84,7 +65,161 @@ pub(crate) struct UploadPlan {
     guard: String,
 }
 
+/// A completed private upload. It cannot be used as a catalog entry: object
+/// inventory, graph checks, index generation and readback are still required.
+pub(crate) struct StagedPack {
+    plan: UploadPlan,
+    size: u64,
+    digest: String,
+    blocks: Vec<[u8; 32]>,
+    cache: [Mutex<Option<(usize, CapacityBuffer)>>; CACHE_PAGES],
+    operation: Arc<process::Operation>,
+    budget: CapacityBudget,
+    _metadata: CapacityReservation,
+}
+
+impl git_rs_core::receive::packed::PackRanges for StagedPack {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_exact(&self, mut offset: u64, mut out: &mut [u8], control: &Control) -> Result<()> {
+        if offset
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(invalid("staged range outside pack"));
+        }
+        while !out.is_empty() {
+            control.check()?;
+            self.operation.check()?;
+            let block = usize::try_from(offset / PART_BYTES as u64)?;
+            let start = block as u64 * PART_BYTES as u64;
+            let mut slot = self.cache[block % self.cache.len()]
+                .lock()
+                .map_err(|_| invalid("staged range cache stopped"))?;
+            if slot.as_ref().is_none_or(|(id, _)| *id != block) {
+                let length = usize::try_from((self.size - start).min(PART_BYTES as u64))?;
+                let mut page = self.budget.buffer(length)?;
+                page.resize_controlled(length, 0, control)?;
+                // OFS lanes run on scoped threads. Enter the original operation
+                // there too, so each range observes the same cancellation owner.
+                self.operation.enter(|| {
+                    self.plan.store.source_range(
+                        &self.plan.pack_key,
+                        self.size,
+                        start,
+                        page.as_mut_slice(),
+                        control,
+                    )
+                })?;
+                let mut hash = Sha256::new();
+                for chunk in page.as_slice().chunks(32 * 1024) {
+                    control.check()?;
+                    hash.update(chunk);
+                }
+                if self.blocks.get(block) != Some(&hash.finish()) {
+                    return Err(invalid("staged part digest mismatch"));
+                }
+                *slot = Some((block, page));
+            }
+            let (_, page) = slot
+                .as_ref()
+                .ok_or_else(|| invalid("missing staged block"))?;
+            let data = &page.as_slice()[usize::try_from(offset - start)?..];
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            out = &mut out[n..];
+            offset += n as u64;
+        }
+        Ok(())
+    }
+}
+
+impl StagedPack {
+    /// Once the inventory and graph are complete, readback uses its own buffer.
+    pub(crate) fn release_pages(&mut self) {
+        self.cache = Default::default();
+    }
+
+    /// Only the non-CPU publication owner calls this after semantic validation.
+    pub(crate) fn complete(&self, hash: &str, index: &[u8], control: &Control) -> Result<Pack> {
+        crate::protocol::Oid::parse(hash.as_bytes())?;
+        let plan = &self.plan;
+        let mut output = Multipart::new(
+            plan.store.clone(),
+            &plan.index_key,
+            control.clone(),
+            &self.budget,
+        )?;
+        output.write_all(index)?;
+        let (idx_size, idx_digest) = output.finish()?;
+        plan.store.verify_multipart(
+            &plan.pack_key,
+            self.size,
+            &self.digest,
+            control,
+            &self.budget,
+        )?;
+        plan.store.verify_multipart(
+            &plan.index_key,
+            idx_size,
+            &idx_digest,
+            control,
+            &self.budget,
+        )?;
+        control.check()?;
+        self.operation.check()?;
+        plan.uploaded()?;
+        Ok(Pack {
+            hash: hash.into(),
+            pack_key: plan.pack_key.clone(),
+            idx_key: plan.index_key.clone(),
+            pack_size: self.size,
+            pack_digest: self.digest.clone(),
+            idx_size,
+            idx_digest,
+        })
+    }
+}
+
 impl UploadPlan {
+    pub(crate) fn stage(
+        self,
+        operation: Arc<process::Operation>,
+        control: &Control,
+        budget: &CapacityBudget,
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<StagedPack> {
+        // One concurrent range read per cache slot. Pages are charged on allocation.
+        let metadata = budget.reservation(MAX_PARTS * 32 + CACHE_PAGES * METADATA_BYTES)?;
+        let mut output =
+            Multipart::new(self.store.clone(), &self.pack_key, control.clone(), budget)?;
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(MAX_PARTS)?;
+        output.block_digests = Some(blocks);
+        write(&mut output)?;
+        output.part()?;
+        let blocks = output
+            .block_digests
+            .take()
+            .ok_or_else(|| invalid("missing upload digests"))?;
+        let (size, digest) = output.finish()?;
+        if blocks.len() as u64 != size.div_ceil(PART_BYTES as u64) {
+            return Err(invalid("incomplete staged pack"));
+        }
+        Ok(StagedPack {
+            plan: self,
+            size,
+            digest,
+            blocks,
+            cache: Default::default(),
+            operation,
+            budget: budget.clone(),
+            _metadata: metadata,
+        })
+    }
+
     pub fn begin(store: Store, repo: &str, operation: &str) -> Result<Self> {
         Self::begin_guarded(store, repo, operation, String::new())
     }
@@ -204,6 +339,7 @@ impl UploadPlan {
 struct Multipart {
     buffer: CapacityBuffer,
     parts: Vec<String>,
+    block_digests: Option<Vec<[u8; 32]>>,
     store: Store,
     key: String,
     upload: String,
@@ -242,6 +378,7 @@ impl Multipart {
         Ok(Self {
             buffer,
             parts,
+            block_digests: None,
             store,
             key: key.into(),
             upload,
@@ -280,7 +417,11 @@ impl Multipart {
             self.control.check()?;
             hash.update(chunk);
         }
-        let digest = crate::protocol::hex(&hash.finish());
+        let digest = hash.finish();
+        if let Some(blocks) = &mut self.block_digests {
+            blocks.push(digest);
+        }
+        let digest = crate::protocol::hex(&digest);
         let etag = metrics::measure(Metric::Dependency(Dependency::S3Put), || {
             self.store.request_metadata(
                 reqwest::Method::PUT,

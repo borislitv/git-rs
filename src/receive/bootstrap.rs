@@ -1,9 +1,46 @@
-//! Native full push to an empty held source. One admitted compressed backing
-//! moves from framing through validation into the authoritative upload.
+//! Native full push to an empty held source. One immutable backing moves from
+//! framing through validation into publication, in RAM or private S3 ranges.
 use super::*;
 use crate::metrics::BootstrapStage;
-use git_rs_core::receive::packed::{InventoryFailure, Packed, Progress, ReuseStatistics};
+use git_rs_core::receive::packed::{
+    InventoryFailure, PackRanges, Packed, Progress, ReuseStatistics,
+};
 use std::io::Read;
+
+pub(super) enum Body {
+    Memory(CapacityBuffer),
+    Staged(Box<crate::blob::StagedPack>),
+}
+
+/// A staging preflight, not a publication grant. The empty snapshot can only
+/// accept creations. Recheck the live byte prefix before either upload without
+/// holding a transaction while reading the client or contacting storage.
+pub(super) fn check_staging<'a>(
+    source: &Source,
+    names: impl Iterator<Item = &'a [u8]>,
+    control: &Control,
+) -> Result<()> {
+    source.check()?;
+    let row = metadata::sql(&format!(
+        "SELECT encode(write_prefix,'hex') FROM permissions WHERE repo_id={}::uuid \
+         AND principal={} AND role IN ('writer','maintainer','owner') \
+         AND octet_length(write_prefix) <= {};",
+        metadata::text(&source.snapshot.id),
+        metadata::text(&source.principal),
+        CommandLimits::default().max_ref_bytes,
+    ))?;
+    let encoded = row
+        .strip_suffix('\n')
+        .ok_or_else(|| invalid("write denied"))?;
+    let prefix = crate::protocol::unhex(encoded.as_bytes())?;
+    for name in names {
+        control.check()?;
+        if !name.starts_with(&prefix) {
+            return Err(invalid("ref write denied"));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn run_http(
     session: ReceiveSession<'_>,
@@ -34,11 +71,12 @@ pub(super) fn run_http(
         capacity.clone(),
         CommandLimits::default(),
     )?;
-    let mut bytes = capacity.buffer(0)?;
-    if !body.fill_buf()?.is_empty() {
-        if matches!(&section, CommandSection::Noop(_)) {
+    let bytes = if body.fill_buf()?.is_empty() {
+        Body::Memory(capacity.buffer(0)?)
+    } else {
+        let CommandSection::Commands(batch) = &section else {
             return Err(invalid("unexpected input after HTTP no-op"));
-        }
+        };
         const HEADER: usize = gix::odb::pack::data::header::SIZE;
         let mut header = [0; HEADER];
         body.read_exact(&mut header)?;
@@ -46,24 +84,49 @@ pub(super) fn run_http(
         if count as usize > profile.limits().1.max_incoming_objects {
             return Err(invalid("large receive pack count exceeds profile"));
         }
-        let limit = profile.body_limit().map(usize::try_from).transpose()?;
-        bytes = capacity.buffer(32 * 1024)?;
-        bytes.extend_from_slice(&header)?;
-        transport::copy_controlled(
-            &mut body,
-            &mut transport::MemoryOutput {
-                bytes: &mut bytes,
-                control,
-                limit: limit.unwrap_or(isize::MAX as usize),
-            },
-            None, // The HTTP body reader owns the framed byte policy, including commands.
-            &|| {
+        let mut copy = |output: &mut dyn Write| -> Result<()> {
+            output.write_all(&header)?;
+            transport::copy_controlled(&mut body, output, None, &|| {
                 io.operation().check()?;
                 control.check()?;
                 Ok(())
-            },
-        )?;
-    }
+            })
+        };
+        if profile == ResourceProfile::MultipartBootstrapV1 {
+            let source = &session.source;
+            let commands = batch.commands();
+            if count == 0
+                || commands
+                    .iter()
+                    .any(|cmd| !cmd.old().is_null() || cmd.new().is_null())
+            {
+                return Err(invalid("bootstrap requires new refs and incoming objects"));
+            }
+            check_staging(source, commands.iter().map(|cmd| cmd.name()), control)?;
+            let plan = crate::blob::UploadPlan::begin(
+                source.store.clone(),
+                &source.snapshot.id,
+                &source.operation_id,
+            )?;
+            Body::Staged(Box::new(plan.stage(
+                io.operation().clone(),
+                control,
+                capacity,
+                copy,
+            )?))
+        } else {
+            let limit = profile
+                .body_limit()
+                .ok_or_else(|| invalid("missing in-memory body limit"))?;
+            let mut bytes = capacity.buffer(32 * 1024)?;
+            copy(&mut transport::MemoryOutput {
+                bytes: &mut bytes,
+                control,
+                limit: usize::try_from(limit)?,
+            })?;
+            Body::Memory(bytes)
+        }
+    };
     // At this point Body has checked terminal HTTP framing; neither a partial
     // body nor buffered bytes beyond the terminal boundary can enter the job.
     drop(body);
@@ -80,7 +143,7 @@ pub(super) fn run_http(
 struct Job {
     source: Source,
     section: CommandSection,
-    bytes: CapacityBuffer,
+    bytes: Body,
     profile: ResourceProfile,
 }
 
@@ -119,14 +182,18 @@ fn validate(
     source: &Source,
     commands: CommandBatch,
     projection: &CommandProjection,
-    bytes: CapacityBuffer,
+    mut bytes: Body,
     profile: ResourceProfile,
     control: &Control,
     capacity: &CapacityBudget,
 ) -> Result<ValidatedPack> {
     let inventory = BootstrapStage::Inventory.start(true);
     source.check()?;
-    if bytes.as_slice().is_empty() {
+    let size = match &bytes {
+        Body::Memory(buf) => buf.as_slice().len() as u64,
+        Body::Staged(pack) => pack.size(),
+    };
+    if size == 0 {
         return Err(invalid("bootstrap updates require an incoming pack"));
     }
     let identity = source.identity();
@@ -135,40 +202,53 @@ fn validate(
     let mut substage: Option<metrics::BootstrapStageGuard> = None;
     let mut reuse = ReuseStatistics::default();
     let packed = metrics::measure(Metric::Phase(Phase::ReceivePackPrepare), || {
-        Packed::open_forest(
-            bytes.as_slice(),
-            &identity,
-            control,
-            capacity,
-            &decoder_budget,
-            read_limits,
-            receive_limits,
-            |progress| {
-                let next = match progress {
-                    Progress::Checksum => BootstrapStage::InventoryChecksum,
-                    Progress::Entries => BootstrapStage::InventoryEntries,
-                    Progress::Sort => BootstrapStage::InventorySort,
-                    Progress::Resolving { .. } => return,
-                    Progress::Reuse(delta) => {
-                        reuse.hits += delta.hits;
-                        reuse.avoided_ancestor_bytes += delta.avoided_ancestor_bytes;
-                        metrics::bootstrap_reuse(None, delta);
-                        return;
-                    }
-                    Progress::EntryBatch {
-                        objects,
-                        logical_bytes,
-                        checkpoints,
-                    } => {
-                        metrics::bootstrap_inventory(objects, logical_bytes, checkpoints);
-                        return;
-                    }
-                };
-                if let Some(previous) = substage.replace(next.start(true)) {
-                    previous.complete();
+        let report = |progress| {
+            let next = match progress {
+                Progress::Checksum => BootstrapStage::InventoryChecksum,
+                Progress::Entries => BootstrapStage::InventoryEntries,
+                Progress::Sort => BootstrapStage::InventorySort,
+                Progress::Resolving { .. } => return,
+                Progress::Reuse(delta) => {
+                    reuse.hits += delta.hits;
+                    reuse.avoided_ancestor_bytes += delta.avoided_ancestor_bytes;
+                    metrics::bootstrap_reuse(None, delta);
+                    return;
                 }
-            },
-        )
+                Progress::EntryBatch {
+                    objects,
+                    logical_bytes,
+                    checkpoints,
+                } => {
+                    metrics::bootstrap_inventory(objects, logical_bytes, checkpoints);
+                    return;
+                }
+            };
+            if let Some(previous) = substage.replace(next.start(true)) {
+                previous.complete();
+            }
+        };
+        match &bytes {
+            Body::Memory(buf) => Packed::open_forest(
+                buf.as_slice(),
+                &identity,
+                control,
+                capacity,
+                &decoder_budget,
+                read_limits,
+                receive_limits,
+                report,
+            ),
+            Body::Staged(pack) => Packed::open_ranges(
+                pack.as_ref(),
+                &identity,
+                control,
+                capacity,
+                &decoder_budget,
+                read_limits,
+                receive_limits,
+                report,
+            ),
+        }
     });
     metrics::bootstrap_reuse(Some(packed.is_ok()), reuse);
     if let Err(error) = &packed
@@ -195,7 +275,7 @@ fn validate(
             .run_packed(commands, &source.snapshot)
     });
     metrics::bootstrap_work(
-        bytes.as_slice().len() as u64,
+        size,
         objects as u64,
         logical,
         checkpoints.max(packed.statistics().2),
@@ -246,14 +326,16 @@ fn validate(
     index_stage.complete();
     let hash = packed.hash().to_string();
     drop(packed);
+    if let Body::Staged(pack) = &mut bytes {
+        pack.release_pages();
+    }
     source.check()?;
     control.check()?;
     Ok(ValidatedPack {
-        pack: Some(PackBytes {
+        pack: Some(PackBytes::Bootstrap {
             hash,
-            pack: PackBacking::Packed(bytes),
-            index: PackBacking::Packed(index),
-            multipart: profile == ResourceProfile::MultipartBootstrapV1,
+            pack: bytes,
+            index,
         }),
         fast_forward,
         closed_entries,

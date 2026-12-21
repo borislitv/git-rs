@@ -233,7 +233,8 @@ termination remains a crash-safe stop rather than graceful request draining. Per
 PostgreSQL limits are documented in [operations](../../OPERATIONS.md).
 
 `receiveProfile` defaults to `baseline-v1`. For an initial pack with more than 100,000
-objects, use `large-bootstrap-v1` on an empty repository over Smart HTTP. This sets the
+objects, use `large-bootstrap-v1` (RAM) or `multipart-bootstrap-v1` (stream directly
+to a private S3 key) on an empty repository over Smart HTTP. This sets the
 profile only on `serve`; it requires `http.enabled`, one CPU worker, zero waiters and at
 most 64 MiB of source cache. Size the pod and the operation deadline for the import.
 After the push, verify the refs and the pack's closure record, restore the original
@@ -245,6 +246,12 @@ runtime: default one worker/no queue, maximum four total slots. Four transport
 admissions are not four independent CPU pools. These values do not increase pod,
 sidecar or dependency quotas. `packThreads`, `GIT_RS_PACK_THREADS` and the old serving
 `scratch` values are rejected; serving uses bounded immutable ranges and RAM.
+
+`haCache.serving` selects `large-v1`: set `cpu.concurrency: 1`, `cpu.waiters: 0`
+and `resources.limits.memory`. The chart passes that limit in bytes to the backend.
+With ordinary receive, the executor adds one push-only worker and validates that
+the 4 GiB reader, 1 GiB push and both caches fit in 75% of the limit at startup.
+Do not raise concurrency to enable parallel push. Bootstrap uses one shared slot.
 
 `debugTimings: true` sets `GIT_RS_DEBUG_TIMINGS=1` only on the backend and rolls its pods. It is
 disabled by default. The bounded lossy writer emits correlated fixed-field diagnostics; monitor
