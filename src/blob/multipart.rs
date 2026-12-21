@@ -20,6 +20,7 @@ use std::{
 };
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
+const CACHE_PAGES: usize = 4;
 const MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = (MAX_BYTES / PART_BYTES as u64) as usize;
 const METADATA_BYTES: usize = 2 * 1024 * 1024;
@@ -71,7 +72,7 @@ pub(crate) struct StagedPack {
     size: u64,
     digest: String,
     blocks: Vec<[u8; 32]>,
-    cache: [Mutex<Option<(usize, CapacityBuffer)>>; 4],
+    cache: [Mutex<Option<(usize, CapacityBuffer)>>; CACHE_PAGES],
     operation: Arc<process::Operation>,
     budget: CapacityBudget,
     _metadata: CapacityReservation,
@@ -136,6 +137,11 @@ impl git_rs_core::receive::packed::PackRanges for StagedPack {
 }
 
 impl StagedPack {
+    /// Once the inventory and graph are complete, readback uses its own buffer.
+    pub(crate) fn release_pages(&mut self) {
+        self.cache = Default::default();
+    }
+
     /// Only the non-CPU publication owner calls this after semantic validation.
     pub(crate) fn complete(&self, hash: &str, index: &[u8], control: &Control) -> Result<Pack> {
         crate::protocol::Oid::parse(hash.as_bytes())?;
@@ -185,9 +191,8 @@ impl UploadPlan {
         budget: &CapacityBudget,
         write: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<StagedPack> {
-        // Charge digests, cache metadata and bounded HTTP buffers for four
-        // concurrent range reads. Each page itself is charged on allocation.
-        let metadata = budget.reservation(MAX_PARTS * 32 + 4 * METADATA_BYTES)?;
+        // One concurrent range read per cache slot. Pages are charged on allocation.
+        let metadata = budget.reservation(MAX_PARTS * 32 + CACHE_PAGES * METADATA_BYTES)?;
         let mut output =
             Multipart::new(self.store.clone(), &self.pack_key, control.clone(), budget)?;
         let mut blocks = Vec::new();

@@ -85,6 +85,7 @@ impl Input<'_> {
         range: Range<usize>,
         out: &mut [u8],
         control: &Control,
+        mut crc: Option<&mut crc32fast::Hasher>,
         mut poll: impl FnMut() -> Result<()>,
     ) -> Result<usize> {
         codec.reset();
@@ -115,6 +116,13 @@ impl Input<'_> {
             if produced > out.len() {
                 return Err(invalid("pack stream exceeds declared entry size"));
             }
+            // Count the final zlib bytes, but not lookahead into the next
+            // entry. A second pass here would reload evicted range pages.
+            let used = next - consumed;
+            if let Some(crc) = crc.as_mut() {
+                crc.update(&chunk[cursor..cursor + used]);
+            }
+            cursor += used;
             if status == gix_zlib::Status::StreamEnd {
                 if produced != out.len() {
                     return Err(invalid("short pack entry"));
@@ -124,7 +132,6 @@ impl Input<'_> {
             if next == consumed && produced == written {
                 return Err(invalid("truncated pack stream"));
             }
-            cursor += next - consumed;
         }
     }
 }

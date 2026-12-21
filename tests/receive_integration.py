@@ -809,8 +809,24 @@ def staging_failures(f, gateway):
                                "AND object_key LIKE '%.idx'").splitlines()
         assert len(failed_indexes) == 8
         assert all(f.s3("HEAD", key, ok=False).stdout == b"404" for key in failed_indexes)
+        gateway.reset()
+        before = gateway.pack_gets
         assert b"ok " + name in raw_push(port, large_tip, [name], pack=large_pack, slug=slug)
         idle()
+        # Five parts for the pack checksum and five for final readback. Only
+        # the two conflicting pages need reloading for each decode pass
+        # (framing and object ID). The blob is a complete graph leaf and
+        # index CRC must not add another pass.
+        downloads = gateway.pack_gets - before
+        assert downloads <= 5 + 5 + 2 * 2, downloads
+        f.results["five_part_pack_gets"] = downloads
+        oracle = f.base / "five-part.git"
+        f.git(f.base, "init", "--bare", oracle)
+        path = f.base / "five-part.pack"
+        path.write_bytes(large_pack)
+        f.git(oracle, "index-pack", "--strict", path)
+        idx = f.sql(f"SELECT idx_key FROM git_rs.packs WHERE repo_id={repo}")
+        assert f.s3("GET", idx).stdout == path.with_suffix(".idx").read_bytes()
         assert f.sql(f"SELECT encode(name,'hex'),encode(oid,'hex') FROM git_rs.refs WHERE repo_id={repo}") == name.hex() + "|" + large_tip.decode()
         assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "1"
         f.results["staging_failure_isolation"] = "passed"

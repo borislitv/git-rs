@@ -182,7 +182,7 @@ fn validate(
     source: &Source,
     commands: CommandBatch,
     projection: &CommandProjection,
-    bytes: Body,
+    mut bytes: Body,
     profile: ResourceProfile,
     control: &Control,
     capacity: &CapacityBudget,
@@ -326,6 +326,9 @@ fn validate(
     index_stage.complete();
     let hash = packed.hash().to_string();
     drop(packed);
+    if let Body::Staged(pack) = &mut bytes {
+        pack.release_pages();
+    }
     source.check()?;
     control.check()?;
     Ok(ValidatedPack {

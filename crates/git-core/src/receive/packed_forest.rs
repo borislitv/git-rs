@@ -157,11 +157,14 @@ pub(super) fn inventory(
                 nodes.as_slice()[parent].plan.child(0, inflated, limits)?;
             }
             buffer(&mut framing, inflated, budget, control)?;
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&header[..start - offset]);
             let consumed = inflate_entry(
                 input,
                 start..end,
                 framing.as_mut_slice(),
                 &mut inflate.inflate,
+                Some(&mut crc),
                 control,
                 &totals,
             )?;
@@ -188,8 +191,6 @@ pub(super) fn inventory(
                 .checked_add(consumed)
                 .filter(|n| consumed != 0 && *n <= end)
                 .ok_or_else(|| invalid("packed receive entry overlaps checksum"))?;
-            let mut crc = crc32fast::Hasher::new();
-            input.visit(offset..next, control, |chunk| crc.update(chunk))?;
             nodes.push(
                 Node {
                     offset,
@@ -359,22 +360,30 @@ fn inflate_entry(
     range: std::ops::Range<usize>,
     out: &mut [u8],
     inflate: &mut input::Inflater,
+    crc: Option<&mut crc32fast::Hasher>,
     control: &Control,
     totals: &Totals,
 ) -> Result<usize> {
     match (input, inflate) {
         (Input::Memory(bytes), input::Inflater::Memory(inflate)) => {
+            let data = &bytes[range];
             let (_, consumed, produced) = codec(
-                inflate.once_controlled(&bytes[range], out, &|| tick(control, totals)),
+                inflate.once_controlled(data, out, &|| tick(control, totals)),
                 totals,
             )?;
             if produced != out.len() {
                 return Err(invalid("pack entry length mismatch"));
             }
+            if let Some(crc) = crc {
+                for chunk in data[..consumed].chunks(QUANTUM) {
+                    control.check()?;
+                    crc.update(chunk);
+                }
+            }
             Ok(consumed)
         }
         (Input::Staged(_), input::Inflater::Ranges(decoder)) => {
-            input.inflate(decoder, range, out, control, || {
+            input.inflate(decoder, range, out, control, crc, || {
                 codec(tick(control, totals), totals)
             })
         }
@@ -464,6 +473,7 @@ impl Lane<'_> {
             node.start..node.end,
             destination,
             self.inflate,
+            None,
             self.control,
             self.totals,
         )?;

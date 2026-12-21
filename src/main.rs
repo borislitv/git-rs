@@ -286,7 +286,10 @@ fn serve(args: &[String]) -> Result<()> {
         // Static partitions: one large read and one ordinary receive, plus
         // both caches. Leave at least a quarter for runtime and transport.
         let memory = blame_capacity("GIT_RS_SERVING_MEMORY_LIMIT_BYTES", 0)?;
-        let derived = blame_capacity("GIT_RS_CACHE_MEMORY_BYTES", 64 << 20)?;
+        let derived = blame_capacity(
+            "GIT_RS_CACHE_MEMORY_BYTES",
+            git_rs::derived_cache::CacheConfig::DEFAULT_MEMORY_BYTES,
+        )?;
         Some(
             (memory - memory.div_ceil(4))
                 .saturating_sub(cache_bytes)

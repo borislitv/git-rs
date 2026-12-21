@@ -615,6 +615,22 @@ def reserved_receive(f, gateway):
                 f.git(source, "push", remote, "main", env=env)
             assert old + b"\trefs/heads/main\n" in read.result().stdout
             assert f.git(source, "rev-parse", "HEAD").stdout.strip() in f.git(source, "ls-remote", url).stdout
+        # A single SSH upload owns the snapshot from advertisement through
+        # pack delivery. Advance main via HTTP while its first GET is paused.
+        clone = f.base / "reserved-clone.git"
+        reader = dict(ssh_env, SSH_ORIGINAL_COMMAND=f"git-upload-pack '{slug}.git'")
+        old = f.git(source, "rev-parse", "HEAD").stdout.strip()
+        (source / "file").write_text("during clone\n")
+        f.git(source, "commit", "-am", "during clone")
+        gateway.arm("pause-first-get")
+        with paused_request(lambda: f.git(f.base, "clone", "--bare", f"ssh://fixture/{slug}.git", clone,
+                                          env=reader), gateway.reached, gateway.reset) as read:
+            f.git(source, "push", url, "main")
+        read.result()
+        f.git(clone, "fsck", "--strict", "--full")
+        assert f.git(clone, "rev-parse", "HEAD").stdout.strip() == old
+        tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+        assert tip + b"\trefs/heads/main\n" in f.git(source, "ls-remote", url).stdout
         (source / "file").write_text("writer in flight\n")
         f.git(source, "commit", "-am", "writer")
         gateway.arm("pause-first-put")
