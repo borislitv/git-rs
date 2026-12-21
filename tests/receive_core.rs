@@ -496,11 +496,13 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     let budget = CapacityBudget::new(64 * 1024 * 1024);
     let vendor = budget::Budget::new(budget.clone())?;
     let read = limits();
-    let control = control();
+    // These are independent requests. In debug builds the combined work can
+    // exhaust one request's deadline before the workspace check even starts.
+    let serial_control = control();
     let old = Packed::open_with_reuse(
         &bytes,
         &identity,
-        &control,
+        &serial_control,
         &budget,
         &vendor,
         read,
@@ -508,10 +510,13 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
         true,
         |_| {},
     )?;
+    let mut serial = Vec::new();
+    old.write_index(&mut serial, &serial_control)?;
+    let forest_control = control();
     let new = Packed::open_forest(
         &bytes,
         &identity,
-        &control,
+        &forest_control,
         &budget,
         &vendor,
         read,
@@ -532,16 +537,15 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
         "keep only the branch parent, not the physically distant siblings"
     );
     let mut idx = Vec::new();
-    let mut serial = Vec::new();
-    new.write_index(&mut idx, &control)?;
-    old.write_index(&mut serial, &control)?;
+    new.write_index(&mut idx, &forest_control)?;
     assert_eq!(idx, serial);
     drop((old, new));
     let source = Ranges(&bytes);
+    let staged_control = control();
     let staged = Packed::open_ranges(
         &source,
         &identity,
-        &control,
+        &staged_control,
         &budget,
         &vendor,
         read,
@@ -549,10 +553,12 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
         |_| {},
     )?;
     let mut index = Vec::new();
-    staged.write_index(&mut index, &control)?;
+    staged.write_index(&mut index, &staged_control)?;
     assert_eq!(index, serial);
     for id in ids {
-        let object = (&staged).object(&id, &control, &budget, read)?.unwrap();
+        let object = (&staged)
+            .object(&id, &staged_control, &budget, read)?
+            .unwrap();
         assert_eq!(object_id(object.kind, object.data.as_slice()), id);
     }
     drop(staged);
@@ -563,7 +569,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     let err = Packed::open_forest(
         &bytes,
         &identity,
-        &control,
+        &control(),
         &budget,
         &vendor,
         cap,
@@ -572,9 +578,13 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     )
     .err()
     .expect("two full buffers plus instructions exceed the old chain workspace contract");
-    assert_eq!(err.downcast_ref(), Some(&InventoryFailure::ChainWorkspace));
+    assert_eq!(
+        err.downcast_ref(),
+        Some(&InventoryFailure::ChainWorkspace),
+        "unexpected workspace error: {err}"
+    );
     let before = budget.used();
-    let stopped = Control::new(Instant::now() + Duration::from_secs(10));
+    let stopped = control();
     let err = Packed::open_forest(
         &bytes,
         &identity,
@@ -590,6 +600,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
         },
     );
     assert!(err.is_err());
+    assert_eq!(stopped.check(), Err(git_rs_core::StopReason::Cancelled));
     assert_eq!(
         budget.used(),
         before,
