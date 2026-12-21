@@ -129,13 +129,8 @@ fn acquire(slug: &str, principal: &str, admitted: &CpuAdmission<'_>) -> Result<A
     auth::principal(principal)?;
     let io = admitted.io_control();
     io.control().check()?;
-    let source = Source::acquire(
-        slug,
-        principal,
-        false,
-        io.operation().clone(),
-        admitted.budget(),
-    )?;
+    let source =
+        Source::acquire_snapshot(slug, principal, io.operation().clone(), admitted.budget())?;
     source.check()?;
     Ok(source)
 }

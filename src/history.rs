@@ -259,7 +259,7 @@ pub fn list_filtered(
     }
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire(slug, principal, false, operation()?, admitted.budget())?;
+    let source = Source::acquire_snapshot(slug, principal, operation()?, admitted.budget())?;
     let branch = branch.unwrap_or(&source.snapshot.default_ref);
     if !branch.starts_with(b"refs/heads/") {
         return Err(invalid("history requires a full branch ref"));
