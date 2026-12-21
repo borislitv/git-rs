@@ -1,6 +1,6 @@
 [package]
 name = "git-rblame"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.99"
 description = "Optional Git external command for server-assisted blame"

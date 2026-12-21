@@ -75,6 +75,13 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.9** keeps clone, fetch and history snapshots usable across concurrent
+pushes. A `large-v1` server with an explicit memory limit reserves one ordinary
+push slot alongside its reader. The opt-in `multipart-bootstrap-v1` profile
+streams the first HTTP pack into private S3 storage and validates it by range
+before publishing refs. See [limits and sizing](docs/large-receive.md).
+Upgrade readers and warmers together and rewarm the new producer. No schema change.
+
 **0.1.8** fixes premature EOF during clone and fetch when the outgoing pack
 includes a complete delta chain that is expensive to reconstruct. Backup can
 copy the same chains and reuse immutable source ranges within an export.
