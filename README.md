@@ -130,17 +130,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-For example, the **0.1.0-rc.3** release provides:
+Use the **0.1.10** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.3` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.10` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,

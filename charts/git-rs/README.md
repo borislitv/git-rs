@@ -81,14 +81,14 @@ its replacement. A zero-unavailable rollout needs room on a fourth eligible host
    `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
+3. Use the `0.1.10` OCI chart with these example values. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.0-rc.4 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.10 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
@@ -488,9 +488,9 @@ Edit `.local/values.yaml` for the selected profile and precreate the required Se
 
 ```sh
 helm upgrade --install git-rs oci://ghcr.io/borislitv/charts/git-rs \
-  --version 0.1.0-rc.2 --namespace git-backend -f .local/values.yaml \
+  --version 0.1.10 --namespace git-backend -f .local/values.yaml \
   --wait --timeout 10m
-kubectl -n git-backend exec deployment/git-rs-git-rs -c backend -- \
+kubectl -n git-backend exec deployment/git-rs -c backend -- \
   git-rs create team/project alice
 ```
 
@@ -539,7 +539,7 @@ Use a TCP load balancer for SSH or a controlled local port-forward for evaluatio
 to sidecar port 2222. Verify the server host key before using the shared account:
 
 ```sh
-kubectl -n git-backend port-forward service/git-rs-git-rs 2222:22
+kubectl -n git-backend port-forward service/git-rs 2222:22
 # In another terminal, after provisioning trusted known_hosts:
 GIT_SSH_COMMAND='ssh -p 2222 -o StrictHostKeyChecking=yes' \
   git clone git-rs@127.0.0.1:team/project.git

@@ -1060,8 +1060,12 @@ def thread_spawn_pressure_test(f):
             environment = f.env
             url = f"http://127.0.0.1:{port}/team/project.git"
             if listener == "ssh":
+                # Git appends the host and remote command to the SSH client.
+                # Only the fixed bridge argv belongs to the backend CLI.
+                bridge = f.base / "thread-pressure-bridge"
+                f.write_bridge(bridge, f.socket(name))
                 environment = dict(f.env, GIT_SSH_VARIANT="simple",
-                    GIT_SSH_COMMAND=shlex.join(f.bridge_command(f.socket(name))),
+                    GIT_SSH_COMMAND=shlex.quote(str(bridge)),
                     SSH_ORIGINAL_COMMAND="git-upload-pack 'team/project.git'")
                 url = "fixture.invalid:team/project.git"
             assert f.git(f.base, "ls-remote", url, env=environment).stdout == b""
