@@ -15,7 +15,11 @@ struct TimingLogs {
     origin: Instant,
 }
 static TIMING_LOGS: OnceLock<Option<TimingLogs>> = OnceLock::new();
-static SERVICE_LOGS: OnceLock<std::result::Result<NonBlocking, &'static str>> = OnceLock::new();
+struct Diagnostics {
+    writer: NonBlocking,
+    closed_terminal: bool,
+}
+static SERVICE_LOGS: OnceLock<std::result::Result<Diagnostics, &'static str>> = OnceLock::new();
 
 /// Closed, request-independent diagnostics. Never enqueue formatted errors,
 /// client identities, paths or other unbounded request data.
@@ -60,6 +64,17 @@ impl ServiceEvent {
 /// The process/serve owner, never a request, retains the shutdown guard. The
 /// queue holds at most 1024 fixed-size records and one worker owns sink I/O.
 pub fn init_service_logs() -> Result<Option<TimingGuard>> {
+    init_diagnostics(true)
+}
+
+/// Warmer and administration processes also release source holds. Give their
+/// cleanup failures the bounded queue without changing normal CLI errors or
+/// making command success depend on a working stderr descriptor.
+pub fn init_cleanup_logs() -> Option<TimingGuard> {
+    init_diagnostics(false).ok().flatten()
+}
+
+fn init_diagnostics(closed_terminal: bool) -> Result<Option<TimingGuard>> {
     use std::os::fd::AsFd;
     let mut guard = None;
     SERVICE_LOGS
@@ -78,28 +93,31 @@ pub fn init_service_logs() -> Result<Option<TimingGuard>> {
                 .thread_name("git-rs-errors")
                 .finish(sink);
             guard = Some(TimingGuard(Some(worker)));
-            Ok(writer)
+            Ok(Diagnostics {
+                writer,
+                closed_terminal,
+            })
         })
         .as_ref()
         .map_err(|message| crate::invalid(message))?;
     Ok(guard)
 }
 
-/// True means serving owns this diagnostic, even if its bounded queue drops it.
-/// CLI/library callers without serving initialization keep their existing error
-/// reporting; requests must never fall back to synchronous stderr on overflow.
+/// True means the process owns this diagnostic, even if its bounded queue drops
+/// it. Requests must never fall back to synchronous stderr on overflow.
 pub fn service_event(event: ServiceEvent) -> bool {
-    let Some(Ok(writer)) = SERVICE_LOGS.get() else {
+    let Some(Ok(logs)) = SERVICE_LOGS.get() else {
         return false;
     };
-    let _ = writer.clone().write_all(event.record());
+    let _ = logs.writer.clone().write_all(event.record());
     true
 }
 
 /// Only for the process-exit reporter, after the service guard has been
 /// dropped. The queue is no longer live, but the closed-label policy remains.
 pub fn terminal_service_record() -> Option<&'static [u8]> {
-    matches!(SERVICE_LOGS.get(), Some(Ok(_))).then_some(ServiceEvent::TerminalFailure.record())
+    matches!(SERVICE_LOGS.get(), Some(Ok(logs)) if logs.closed_terminal)
+        .then_some(ServiceEvent::TerminalFailure.record())
 }
 
 #[must_use]
@@ -921,7 +939,7 @@ impl Registry {
         let dropped = SERVICE_LOGS
             .get()
             .and_then(|logs| logs.as_ref().ok())
-            .map_or(0, |logs| logs.error_counter().dropped_lines());
+            .map_or(0, |logs| logs.writer.error_counter().dropped_lines());
         writeln!(output, "git_rs_service_logs_dropped_total {dropped}").unwrap();
         header(
             &mut output,

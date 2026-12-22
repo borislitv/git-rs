@@ -709,7 +709,14 @@ fn run() -> Result<()> {
                 .map_err(|_| invalid("expected UTF-8 argument"))
         })
         .collect::<Result<Vec<_>>>()?;
-    match args.get(1).map(String::as_str) {
+    let command = args.get(1).map(String::as_str);
+    let _cleanup_logs = match command {
+        Some(
+            "warm-repository" | "warm-reconcile" | "history" | "backup" | "truncate" | "cleanup",
+        ) => metrics::init_cleanup_logs(),
+        _ => None,
+    };
+    match command {
         Some("--version") => {
             println!("git-rs {}", env!("CARGO_PKG_VERSION"));
             Ok(())

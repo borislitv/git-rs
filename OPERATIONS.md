@@ -446,7 +446,7 @@ repository without an enabled owner (including through membership) rolls back.
 | Role | Read | Ref writes |
 | --- | --- | --- |
 | reader | whole repository | none |
-| writer | whole repository | fast-forward/create in prefix; no deletion or existing-tag rewrite |
+| writer | whole repository | create in prefix; advance commits by fast-forward (including notes); no deletion or existing-tag rewrite |
 | maintainer | whole repository | also non-fast-forward/delete in prefix, except protected default branch |
 | owner | whole repository | maintainer behavior plus grants and explicit truncate/cleanup |
 

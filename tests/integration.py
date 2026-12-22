@@ -1062,9 +1062,27 @@ def history_core_test(f):
     slug = "team/project"
     native = f.git(source, "rev-list", "--topo-order", "main").stdout
     assert f.cli("history", slug, "alice").stdout == native
+    # A failed best-effort release must be observable without corrupting
+    # successful history output or disclosing the database error.
+    repo_id = f.sql("SELECT id FROM git_rs.repositories WHERE slug='team/project'")
+    leases = f"FROM git_rs.repository_leases WHERE repo_id='{repo_id}'"
+    wait_for(lambda: f.sql("SELECT count(*) " + leases) == "0", "history holds drained")
+    f.sql("CREATE FUNCTION git_rs.reject_release() RETURNS trigger LANGUAGE plpgsql AS $$ "
+          "BEGIN RAISE EXCEPTION 'private-release-detail'; END $$; "
+          "CREATE TRIGGER reject_release BEFORE DELETE ON git_rs.repository_leases "
+          f"FOR EACH ROW WHEN (OLD.repo_id='{repo_id}') EXECUTE FUNCTION git_rs.reject_release();")
+    try:
+        result = f.cli("history", slug, "alice")
+        assert result.stdout == native and f.sql("SELECT count(*) " + leases) == "1"
+        assert result.stderr.splitlines().count(b"git_rs_error event=lease_release_failed") == 1
+        assert b"private-release-detail" not in result.stderr
+    finally:
+        f.sql("DROP TRIGGER reject_release ON git_rs.repository_leases; "
+              "DROP FUNCTION git_rs.reject_release(); DELETE " + leases)
     assert f.cli("history", slug, "alice", "--ref", "refs/heads/main", "--max-commits", "2").stdout == f.git(
         source, "rev-list", "--topo-order", "-n", "2", "main").stdout
-    assert f.cli("history", slug, "alice", "--max-commits", "0", ok=False).returncode
+    invalid_count = f.cli("history", slug, "alice", "--max-commits", "0", ok=False)
+    assert invalid_count.returncode and b"history count must be in 1..=1000000" in invalid_count.stderr
     # One shared merge fixture: side.txt is introduced on side, and again
     # relative to main's first parent when the merge brings it to main.
     assert f.cli("history", slug, "alice", "--path", "side.txt").stdout == f.git(
@@ -1255,6 +1273,18 @@ def access_test(f, source, oid, owner_url, helper, port):
         return serial_ssh(f, "authenticated-http", source, env, *args, ok=ok)
 
     assert oid in ssh("ls-remote", remote).stdout
+    access("grant", repo, "alice", "group:dev", "writer", "refs/notes/")
+    access("grant", repo, "alice", "group:dev", "writer", "refs/tags/")
+    notes, tag = "refs/notes/commits", "refs/tags/immutable"
+    ssh("push", remote, "HEAD:" + notes, "HEAD:" + tag)
+    ssh("push", remote, updated.decode() + ":" + notes)
+    assert ssh("push", "--force", remote, "HEAD:" + notes, ok=False).returncode
+    assert ssh("push", "--force", remote, updated.decode() + ":" + tag, ok=False).returncode
+    assert set(ssh("ls-remote", remote, notes, tag).stdout.splitlines()) == {
+        updated + b"\t" + notes.encode(), oid + b"\t" + tag.encode()}
+    f.git(source, "-c", helper, "push", owner_url, ":" + notes, ":" + tag)
+    access("revoke", repo, "alice", "group:dev", "refs/notes/")
+    access("revoke", repo, "alice", "group:dev", "refs/tags/")
     ssh("push", remote, "HEAD:refs/heads/tmp/a", "HEAD:refs/heads/stable")
     assert ssh("push", "--atomic", remote, ":refs/heads/tmp/a", ":refs/heads/stable", ok=False).returncode
     assert len(ssh("ls-remote", remote, "refs/heads/tmp/a", "refs/heads/stable").stdout.splitlines()) == 2

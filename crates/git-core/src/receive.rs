@@ -217,14 +217,18 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
         let mut fast_forward =
             ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
         for command in commands.commands() {
-            let ff = if command.old().is_null() {
+            let ff = if command.old().is_null() || command.old() == command.new() {
                 true
-            } else if command.new().is_null() {
+            } else if command.new().is_null() || command.name().starts_with(b"refs/tags/") {
                 false
-            } else if command.name().starts_with(b"refs/heads/") {
-                work.is_ancestor(command.old(), command.new())?
             } else {
-                command.old() == command.new()
+                // Notes and other non-tag namespaces can also advance a commit
+                // history. Only branches require both endpoints to be commits.
+                work.is_fast_forward(
+                    command.old(),
+                    command.new(),
+                    command.name().starts_with(b"refs/heads/"),
+                )?
             };
             fast_forward.push(ff, &snapshot.control)?;
         }

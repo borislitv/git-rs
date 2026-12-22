@@ -728,6 +728,33 @@ fn command_count_byte_and_capacity_limits_are_checked_before_returning_a_batch()
 }
 
 #[test]
+fn notes_fast_forward_requires_physical_commit_ancestry_and_excludes_tags() {
+    let f = Fixture::new();
+    let tree = physical(Kind::Tree, []);
+    let old = commit(tree.id, &[], 1);
+    let next = commit(tree.id, &[old.id], 2);
+    let commands: &[(ObjectId, ObjectId, &[u8])] = &[
+        (old.id, next.id, b"refs/notes/commits"),
+        (next.id, old.id, b"refs/notes/rewind"),
+        (old.id, next.id, b"refs/tags/release"),
+        (tree.id, next.id, b"refs/other/from-tree"),
+        (old.id, tree.id, b"refs/other/to-tree"),
+    ];
+    let refs = Refs(
+        commands
+            .iter()
+            .map(|(old, _, name)| (name.to_vec(), *old))
+            .collect(),
+    );
+    let batch = f.batch(&command_bytes(commands, b"report-status"));
+    let result = f
+        .session(&[tree, old, next], ReceiveLimits::default())
+        .run(batch, &refs, &mut f.incoming(&[]))
+        .unwrap();
+    assert_eq!(result.fast_forward(), &[true, false, false, false, false]);
+}
+
+#[test]
 fn deletion_without_incoming_objects_retains_the_same_full_batch_and_false_ff() {
     let f = Fixture::new();
     let old = physical(Kind::Blob, b"stored previously".to_vec()).id;
