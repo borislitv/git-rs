@@ -5,7 +5,7 @@ server. Linux amd64 builds target Ubuntu 24.04 with OpenSSL 3. Native Git must
 be on `PATH`. Download `SHA256SUMS` and the matching archive to a clean directory:
 
 ```sh
-version=0.1.9
+version=0.1.10
 archive=git-rblame-$version-linux-amd64.tar.gz
 gh release download "v$version" -R borislitv/git-rs -p "$archive" -p SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
@@ -34,8 +34,15 @@ Default remote display: abbreviated commit, author, line and local content.
 For machine comparison use `--line-porcelain`; the server profile corresponds
 to `git blame --root --line-porcelain --diff-algorithm=myers --no-textconv REV -- FILE`
 with normal Git defaults (no mailmap or ignore-revision customizations). One
-numeric `-L START,END` is supported. Use repository-relative or current-directory
-relative literal names without dot components. `git blame` itself stays local.
+numeric `-L START,END` is supported. Give a literal path relative to the current
+directory, without `.` or `..` components. From a subdirectory, use the following
+form for a path relative to the repository root:
+
+```sh
+git -C "$(git rev-parse --show-toplevel)" rblame --require-server HEAD -- src/lib.rs
+```
+
+`git blame` itself stays local.
 
 If the file has uncommitted changes and no explicit revision was given, Git
 handles the working tree locally. Unsupported options, missing credentials,

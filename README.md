@@ -76,9 +76,11 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
-**Unreleased:** source layout 3 adds group membership, multiple write prefixes and
-`git-rs access` for operators and automation. [Migrate the source database](OPERATIONS.md#source-layout-3)
-before enabling the new runtime. Anonymous HTTP and the custom SSH adapter default to off.
+**0.1.10** adds group membership, multiple write prefixes and `git-rs access` for
+operators and automation. Anonymous HTTP and the custom SSH adapter default to off.
+Drain old processes and [migrate the source database to layout 3](OPERATIONS.md#source-layout-3)
+before enabling the new runtime. Refresh dedicated warmer bindings and rewarm with
+the new producer. This release also fixes shallow fetches across merges.
 
 **0.1.9** keeps clone, fetch and history snapshots usable across concurrent
 pushes. A `large-v1` server with an explicit memory limit reserves one ordinary
@@ -291,7 +293,8 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   admission; exceeding a bound is an error, not a native fallback or whole-pack allocation.
 - Git SHA-1 repositories only; four admitted requests per serving process; operation deadline
   defaults to 120 seconds and is configurable from 1 to 3600 seconds;
-  incoming pack/body up to 4 GiB. Durable holds cover the remaining operation plus a
+  incoming pack/body up to 4 GiB on the baseline profile. [HTTP bootstrap profiles](docs/large-receive.md)
+  have separate body, pack and memory limits. Durable holds cover the remaining operation plus a
   30-second cleanup margin; longer operations also extend crash-recovery maintenance delays.
 - `GIT_RS_PACK_THREADS` and `GIT_RS_BLAME_WORKER` are obsolete and rejected.
   `GIT_RS_BLAME_CONCURRENCY`/`GIT_RS_BLAME_WAITERS` configure the shared CPU runtime:
@@ -300,8 +303,9 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   limit and a 256 MiB complete-output limit. Optional complete-body/checkpoint reuse
   still requires source holds and fresh fences. Jobs have finite independent lifetimes;
   waiters retain their individual deadlines. Warming is disabled by default.
-- Default RAM range cache 64 MiB, maximum cacheable entry 8 MiB, 4 KiB accounting increments
-  and at most 256 lookup slots. Fills, metadata and evicted-but-live pins retain their charges.
+- The serving RAM range cache defaults to 64 MiB with at most 256 lookup slots. The entry
+  limit is 8 MiB for `baseline-v1`; `large-v1` uses half the configured capacity clamped
+  to 8–128 MiB. Fills, metadata and evicted-but-live pins retain their byte charges.
   This is backing-capacity accounting, not a process/pod RSS or allocator-overhead guarantee.
 - Default branch `main` is protected from deletion/rewind, including owner pushes. Read access
   is repository-wide; ref write prefixes do not hide objects or branches from readers.
