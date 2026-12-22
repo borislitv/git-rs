@@ -279,6 +279,10 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         target: Option<&oid>,
         mut visit: impl FnMut(ObjectId, &crate::Object) -> Result<()>,
     ) -> Result<(Reachable, bool)> {
+        // Initial tips were bounded separately. Until pop, multiple pending
+        // edges may name the same commit, so this is not a unique-object set.
+        // Each parent push is still charged to the aggregate edge counter.
+        pending.max = pending.len().saturating_add(self.limits.max_graph_edges);
         let mut seen = IdList::new(self, self.limits.max_graph_objects)?;
         let mut membership = Seen::new(self)?;
         let mut edges = 0usize;

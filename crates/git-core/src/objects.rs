@@ -368,6 +368,18 @@ pub trait VerifiedObjectProvider {
         self.header(id, control)
     }
 
+    /// Session-aware probe. Providers that resolve physical delta chains must
+    /// enforce the caller's transfer limits as well as their own admission.
+    /// Generic decoded sources have no additional chain to check.
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        _limits: ReadLimits,
+    ) -> Result<Option<Header>> {
+        self.transfer_header(id, control)
+    }
+
     fn object(
         &self,
         id: &oid,
@@ -503,7 +515,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     pub(crate) fn transfer_header(&self, id: &oid) -> Result<Option<Header>> {
         self.control.check()?;
         self.check_hash_kind(id)?;
-        let header = self.provider.transfer_header(id, &self.control)?;
+        let header = self
+            .provider
+            .transfer_header_with_limits(id, &self.control, self.limits)?;
         self.control.check()?;
         Ok(header)
     }
@@ -595,9 +609,20 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             self.control.check()?;
             let tree = self.required(&tree_id, Kind::Tree)?;
             let mut found = None;
-            for entry in gix_object::TreeRefIter::from_bytes(tree.data.as_slice(), tree_id.kind()) {
+            let mut entries =
+                gix_object::TreeRefIter::from_bytes(tree.data.as_slice(), tree_id.kind());
+            loop {
+                let next = entries.next_controlled(&|| {
+                    #[cfg(test)]
+                    self.control
+                        .observe(crate::control::TestCheckpoint::TreeEntryScan);
+                    self.control
+                        .check()
+                        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
+                });
+                // Preserve the typed stop reason even if the inner scan stopped.
                 self.control.check()?;
-                let entry = entry?;
+                let Some(entry) = next? else { break };
                 let filename: &[u8] = entry.filename.as_ref();
                 if filename == component {
                     if found.is_some() {

@@ -410,7 +410,7 @@ fn queued_capture_can_drop_last_executor_owner_without_self_join() {
         .unwrap();
     queued.cancel();
     entered_rx.recv_timeout(WAIT).unwrap();
-    drop(executor); // the watcher will destroy the sole remaining owner
+    drop(executor); // the discard thread will destroy the sole remaining owner
     release.send(()).unwrap();
     assert_eq!(
         queued.wait_timeout(WAIT),
@@ -458,6 +458,75 @@ fn shutdown_discards_queued_captures_before_running_stop_acknowledgment() {
         Ok(Err(JobError::Stopped(StopReason::Cancelled)))
     );
     shutdown.join().unwrap();
+}
+
+#[test]
+fn bounded_queued_cleanup_does_not_delay_a_running_jobs_deadline_flag() {
+    let executor = pool(1, 2);
+    let (busy, busy_rx) = mpsc::channel();
+    let (resume, resume_rx) = mpsc::channel();
+    let gate = executor
+        .submit(control(), JobOptions::default(), move |_, _| {
+            busy.send(()).unwrap();
+            resume_rx.recv_timeout(WAIT * 2).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    busy_rx.recv_timeout(WAIT).unwrap();
+
+    struct Cleanup(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            let _ = self.1.recv_timeout(WAIT * 4);
+        }
+    }
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let cleanup = Cleanup(entered, release_rx);
+    let queued = executor
+        .submit::<(), _>(control(), JobOptions::default(), move |_, _| {
+            let _cleanup = cleanup;
+            panic!("cancelled queued callback executed")
+        })
+        .unwrap();
+    queued.cancel();
+    entered_rx.recv_timeout(WAIT).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(gate.wait_timeout(WAIT), Ok(Ok(())));
+
+    // Start the absolute clock only after the destructor has entered its gate.
+    // The callback itself must see the flag before its final outer check.
+    let (observed, observed_rx) = mpsc::channel();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let active = executor
+        .submit(
+            Control::new(deadline),
+            JobOptions::default(),
+            move |c, _| {
+                let safety = Instant::now() + WAIT * 2;
+                while !c.cancellation_flag().load(Ordering::Acquire) {
+                    if Instant::now() >= safety {
+                        return Err(JobError::Failed("deadline flag never set".into()));
+                    }
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                observed.send(Instant::now()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(observed_rx.recv_timeout(WAIT).unwrap() >= deadline);
+    assert_eq!(
+        active.wait_timeout(WAIT),
+        Ok(Err(JobError::Stopped(StopReason::Deadline)))
+    );
+    assert_eq!(queued.wait_timeout(Duration::ZERO), Err(WaitError::Timeout));
+    release.send(()).unwrap();
+    assert_eq!(
+        queued.wait_timeout(WAIT),
+        Ok(Err(JobError::Stopped(StopReason::Cancelled)))
+    );
 }
 
 #[test]

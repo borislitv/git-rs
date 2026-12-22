@@ -202,6 +202,39 @@ fn compact_spans_match_git_at_historical_tips() {
 }
 
 #[test]
+fn physical_lineage_charges_the_open_parent_but_not_the_terminal_marker() {
+    use git_rs_core::SnapshotSession;
+    let mut repo = Fixture::new();
+    let path = b"rows";
+    let root = repo.commit(&[(path, b"a\n", "100644")], &[], 1, b"root\n", None);
+    let tip = repo.commit(&[(path, b"b\n", "100644")], &[root], 2, b"edit\n", None);
+    let budget = CapacityBudget::new(64 << 20);
+    let open = |objects| {
+        let provider = repo.provider();
+        let identity = provider.identity.clone();
+        let mut limits = BlameOptions::default().read_limits();
+        limits.max_graph_objects = objects;
+        limits.max_graph_edges = 1;
+        SnapshotSession::open(provider, &identity, control(), budget.clone(), limits).unwrap()
+    };
+    let request = BlameRequest { commit: &tip, path };
+    assert!(matches!(
+        open(1).lineage_block(request, 1),
+        Err(BlameError::WorkLimit)
+    ));
+    let base = BlameRequest {
+        commit: &root,
+        path,
+    };
+    let terminal = open(1).lineage_block(base, 1).unwrap().unwrap();
+    assert!(terminal.next().is_none());
+    let block = open(2).lineage_block(request, 1).unwrap().unwrap();
+    assert_eq!(block.next().unwrap().commit.as_slice(), root.as_slice());
+    drop((terminal, block));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn physical_suffix_joins_only_the_matching_compact_base_within_the_job_limits() {
     use git_rs_core::SnapshotSession;
     use git_rs_core::blame::lineage::{LocalSpan, Replay};

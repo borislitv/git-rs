@@ -99,7 +99,7 @@ struct State {
     controls: Vec<(u64, Control)>,
     next_id: u64,
     stopped: bool,
-    // The watcher owns at most one removed queued closure until actual cleanup.
+    // The discard thread owns at most one removed closure until actual cleanup.
     // Its slot is not reusable while a captured destructor is still running.
     discarding: Option<u64>,
 }
@@ -109,9 +109,10 @@ struct Shared {
     queue_capacity: usize,
 }
 
-/// Fixed CPU workers plus one non-CPU deadline watcher, with fail-fast admission.
-/// The watcher discards stopped queued captures without waiting for a free CPU
-/// worker. Its queue slot and completion remain owned until cleanup finishes.
+/// Fixed CPU workers, one deadline watcher and one queued-discard thread per pool.
+/// Discard does not require a free CPU worker. Its queue slot and completion
+/// remain owned until cleanup finishes. Captured destructors never run on
+/// the thread propagating deadlines to other jobs.
 ///
 /// Cancellation is cooperative: arbitrary callbacks/destructors can block forever.
 /// Drop cancels and joins, rather than pretending an abort is a stop acknowledgment.
@@ -164,6 +165,12 @@ impl CpuExecutor {
             thread::Builder::new()
                 .name("git-core-deadlines".into())
                 .spawn(move || watch_deadlines(shared))?,
+        );
+        let shared = pool.shared.clone();
+        pool.threads.push(
+            thread::Builder::new()
+                .name("git-core-discard".into())
+                .spawn(move || discard_stopped(shared))?,
         );
         Ok(pool)
     }
@@ -277,19 +284,10 @@ fn acknowledge(shared: &Shared, id: u64) {
 }
 
 fn watch_deadlines(shared: Arc<Shared>) {
-    // This thread never executes a live callback. Mark cleanup as executor-owned
-    // too: captured destructors must not recursively submit into the same pool.
-    IN_WORKER.set(true);
     let mut state = shared.state.lock().unwrap();
-    loop {
+    while !state.stopped {
         let now = Instant::now();
-        // Control::cancel is also public and cannot notify this Condvar. Poll
-        // only while queued work exists, using the same finite watcher thread.
-        let mut delay = if state.queue.is_empty() {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_millis(10)
-        };
+        let mut delay = Duration::from_secs(60);
         for (_, control) in &state.controls {
             if control.deadline() <= now {
                 control.cancel();
@@ -297,11 +295,23 @@ fn watch_deadlines(shared: Arc<Shared>) {
                 delay = delay.min(control.deadline() - now);
             }
         }
-        if let Some(index) = state
-            .queue
-            .iter()
-            .position(|job| job.control.check().is_err())
-        {
+        state = shared.wake.wait_timeout(state, delay).unwrap().0;
+    }
+}
+
+fn discard_stopped(shared: Arc<Shared>) {
+    // Capture destruction is executor-owned too: nested submit must fail.
+    IN_WORKER.set(true);
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        // Explicit Control::cancel cannot notify this Condvar. Poll only while
+        // there are queued jobs and wake sooner for their absolute deadlines.
+        let mut next = None;
+        if let Some(index) = state.queue.iter().position(|job| {
+            let deadline = job.control.deadline();
+            next = Some(next.map_or(deadline, |old: Instant| old.min(deadline)));
+            job.control.check().is_err()
+        }) {
             let job = state.queue.remove(index).expect("queued index exists");
             state.discarding = Some(job.id);
             drop(state);
@@ -316,7 +326,14 @@ fn watch_deadlines(shared: Arc<Shared>) {
         if state.stopped {
             return;
         }
-        state = shared.wake.wait_timeout(state, delay).unwrap().0;
+        state = if let Some(deadline) = next {
+            let delay = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            shared.wake.wait_timeout(state, delay).unwrap().0
+        } else {
+            shared.wake.wait(state).unwrap()
+        };
     }
 }
 

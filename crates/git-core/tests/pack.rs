@@ -8,6 +8,10 @@ use git_rs_core::objects::Result as CoreResult;
 use git_rs_core::pack::{DecoderOptions, PackSet};
 use git_rs_core::{CapacityBudget, Control, ReadLimits};
 
+// Keep the non-codec headroom of mapped decoder fixtures explicit. An inline
+// OFS chain uses one codec, each live external REF resolution needs another.
+const INFLATE: usize = gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate;
+
 // Tiny synthetic pack fixtures. These writers intentionally use fixed Git v2
 // entry headers and v1 indexes; product decoding remains entirely in gix-pack.
 // Stored DEFLATE blocks keep corruption/offset fixtures independently readable.
@@ -539,6 +543,377 @@ impl<F: Fn(u64, &mut [u8], &Control)> git_rs_core::pack::ranges::PackSource for 
     }
 }
 
+// Pack/index pairs in catalog lookup order, including independently encoded
+// copies of one OID in distinct packs. Reopen writer output without the inputs.
+struct TestCatalog(Vec<(Vec<u8>, Vec<u8>)>);
+
+impl TestCatalog {
+    fn from_files(paths: &[std::path::PathBuf]) -> CoreResult<Self> {
+        let mut pairs = Vec::new();
+        for path in paths {
+            pairs.push((
+                std::fs::read(path.with_extension("pack"))?,
+                std::fs::read(path)?,
+            ));
+        }
+        Ok(Self(pairs))
+    }
+
+    fn open(
+        self,
+        control: &Control,
+        budget: &CapacityBudget,
+        source_limits: ReadLimits,
+        session_limits: ReadLimits,
+        options: DecoderOptions,
+    ) -> CoreResult<git_rs_core::SnapshotSession<git_rs_core::pack::ranges::RangePackSet<Self>>>
+    {
+        let identity = git_rs_core::SnapshotIdentity {
+            source: b"test-catalog".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: gix_hash::Kind::Sha1,
+        };
+        let provider = git_rs_core::pack::ranges::RangePackSet::new(
+            self,
+            identity.clone(),
+            budget.clone(),
+            source_limits,
+            options,
+            control,
+        )?;
+        git_rs_core::SnapshotSession::open(
+            provider,
+            &identity,
+            control.clone(),
+            budget.clone(),
+            session_limits,
+        )
+    }
+}
+
+impl git_rs_core::pack::ranges::PackSource for TestCatalog {
+    fn pack_count(&self) -> usize {
+        self.0.len()
+    }
+    fn pack_size(&self, pack: usize) -> CoreResult<u64> {
+        Ok(self.0[pack].0.len() as u64)
+    }
+    fn pack_hash(&self, pack: usize) -> CoreResult<gix_hash::ObjectId> {
+        let bytes = &self.0[pack].0;
+        Ok(checksum(&bytes[..bytes.len() - 20]))
+    }
+    fn pack_digest(&self, pack: usize) -> CoreResult<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(&self.0[pack].0).into())
+    }
+    fn index(
+        &self,
+        pack: usize,
+        control: &Control,
+        budget: &CapacityBudget,
+    ) -> CoreResult<git_rs_core::CapacityBuffer> {
+        let bytes = &self.0[pack].1;
+        let mut out = budget.buffer(bytes.len())?;
+        out.extend_controlled(bytes, bytes.len(), control)?;
+        Ok(out)
+    }
+    fn read_exact(
+        &self,
+        pack: usize,
+        offset: u64,
+        output: &mut [u8],
+        control: &Control,
+        _: &CapacityBudget,
+    ) -> CoreResult<()> {
+        control.check()?;
+        let start = usize::try_from(offset)?;
+        output.copy_from_slice(&self.0[pack].0[start..start + output.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<()> {
+    fn shorten(distance: usize, size: u8) -> Vec<u8> {
+        let mut entry = vec![0x64, u8::try_from(distance).unwrap()];
+        entry.extend(compressed(&[size, size - 1, 0x90, size - 1]));
+        entry
+    }
+
+    let dir = Directory::new();
+    let [a, b, c] = [blob(b"hello!"), blob(b"hello"), blob(b"hello!!")];
+    let full_a = full_blob(b"hello!");
+    let full_c = full_blob(b"hello!!");
+    // P1 has A full and B OFS(A). P0's first-match A is REF(B) (cycle),
+    // OFS(C) (depth 2, not 1), or a full duplicate safe for direct reuse.
+    let c_to_a = shorten(full_c.len(), 7);
+    for (first, depth, reusable) in [
+        (vec![(a, ref_delta(b))], 2, false),
+        (vec![(c, full_c), (a, c_to_a)], 1, false),
+        (vec![(a, full_a.clone())], 1, true),
+    ] {
+        let second = [(a, full_a.clone()), (b, shorten(full_a.len(), 6))];
+        let limits = ReadLimits {
+            max_delta_depth: depth,
+            ..ReadLimits::default()
+        };
+        let budget = CapacityBudget::new(8 << 20);
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let open = |catalog: TestCatalog| {
+            catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+        };
+        let source = open(TestCatalog::from_files(&[
+            dir.write("first", &first),
+            dir.write("second", &second),
+        ])?)?;
+        let selection = source.catalog_objects()?;
+        assert_eq!(selection.len(), first.len() + 1);
+        let mut pack = Vec::new();
+        let mut manifest = source.write_pack(&selection, &mut pack, Default::default())?;
+        if reusable {
+            let start = 12 + full_a.len();
+            assert_eq!(pack[start], 0x74, "REF with four instruction bytes");
+            assert_eq!(&pack[start + 1..start + 21], a.as_slice());
+        }
+        let mut index = Vec::new();
+        manifest.write_index(&mut index)?;
+        // Reverse the tag roots so the LIFO selection produces this same pack.
+        // Read back its envelope, then verify every body using only its index.
+        let names = [b"refs/tags/a", b"refs/tags/b", b"refs/tags/c"];
+        let mut refs: Vec<_> = selection
+            .iter()
+            .zip(names)
+            .map(|(id, name)| (name.as_slice(), id))
+            .collect();
+        refs.reverse();
+        let mut bundle = Vec::new();
+        source
+            .export_bundle(refs, b"refs/heads/main", &mut bundle)?
+            .verify(&mut bundle.as_slice())?;
+        assert!(bundle.ends_with(&pack));
+        let restored = open(TestCatalog(vec![(pack, index)]))?;
+        for id in selection.iter() {
+            let original = source.verified_object(&id)?.unwrap();
+            let output = restored.verified_object(&id)?.unwrap();
+            assert_eq!(output.as_slice(), original.as_slice());
+        }
+        drop((source, selection, manifest, restored));
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_receive_rechecks_leaf_plans_for_the_semantic_session() -> CoreResult<()> {
+    use git_rs_core::receive::{
+        CommandBatch, CommandLimits, ReceiveLimits, ReceiveSession, RefSnapshot,
+        packed::{InventoryFailure, PackRanges, Packed},
+    };
+    use git_rs_core::{CapacityReservation, SnapshotIdentity, SnapshotSession};
+    use std::sync::Mutex;
+
+    struct DecoderBudget(Mutex<(usize, CapacityReservation)>);
+    impl gix_pack::memory::Budget for DecoderBudget {
+        fn acquire(&self, bytes: usize) -> gix_error::Result {
+            let mut state = self.0.lock().unwrap();
+            let total = state.0.checked_add(bytes).unwrap();
+            state
+                .1
+                .resize(total)
+                .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))?;
+            state.0 = total;
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            let mut state = self.0.lock().unwrap();
+            let total = state.0.checked_sub(bytes).unwrap();
+            state.1.resize(total).unwrap();
+            state.0 = total;
+        }
+    }
+    struct Input(Vec<u8>);
+    impl PackRanges for Input {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact(&self, offset: u64, out: &mut [u8], control: &Control) -> CoreResult<()> {
+            control.check()?;
+            let start = usize::try_from(offset)?;
+            out.copy_from_slice(&self.0[start..start + out.len()]);
+            Ok(())
+        }
+    }
+    struct Empty;
+    impl RefSnapshot for Empty {
+        fn ref_oid(&self, _: &[u8]) -> Option<gix_hash::ObjectId> {
+            None
+        }
+    }
+
+    let mut bytes = gix_pack::data::header::encode(gix_pack::data::Version::V2, 3).to_vec();
+    let full = full_hello();
+    let first = ofs_delta(full.len(), 5, 6);
+    let second = ofs_delta(first.len(), 6, 7);
+    bytes.extend(full);
+    bytes.extend(first);
+    bytes.extend(second);
+    bytes.extend_from_slice(checksum(&bytes).as_slice());
+    let input = Input(bytes);
+    let identity = SnapshotIdentity {
+        source: b"packed-session".to_vec(),
+        generation: b"one".to_vec(),
+        object_hash: gix_hash::Kind::Sha1,
+    };
+    let budget = CapacityBudget::new(8 << 20);
+    let decoder = DecoderBudget(Mutex::new((0, budget.reservation(0)?)));
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let receive = ReceiveLimits::default();
+    let mut wire = Vec::new();
+    let zero = gix_hash::ObjectId::null(gix_hash::Kind::Sha1);
+    let tip = blob(b"hello!!");
+    gix_packetline::blocking_io::encode::data_to_write(
+        format!("{zero} {tip} refs/tags/bytes\0").as_bytes(),
+        &mut wire,
+    )?;
+    gix_packetline::blocking_io::encode::flush_to_write(&mut wire)?;
+    for staged in [false, true] {
+        let packed = if staged {
+            Packed::open_ranges(
+                &input,
+                &identity,
+                &control,
+                &budget,
+                &decoder,
+                ReadLimits::default(),
+                receive,
+                |_| {},
+            )?
+        } else {
+            Packed::open_forest(
+                &input.0,
+                &identity,
+                &control,
+                &budget,
+                &decoder,
+                ReadLimits::default(),
+                receive,
+                |_| {},
+            )?
+        };
+        let inventory = packed.statistics();
+        let steady = budget.used();
+        // 5 + 6 + 6 + 6 + 7 = 30 expanded bytes; workspace is only 2*7 + 12.
+        for (size, depth, workspace, failure) in [
+            (4, 2, 26, Some(InventoryFailure::ObjectBytes)),
+            (6, 2, 26, Some(InventoryFailure::ObjectBytes)),
+            (7, 1, 26, Some(InventoryFailure::ChainDepth)),
+            (7, 2, 25, Some(InventoryFailure::ChainWorkspace)),
+            (7, 2, 26, None),
+        ] {
+            let limits = ReadLimits {
+                max_object_bytes: size,
+                max_delta_depth: depth,
+                max_decode_bytes: workspace,
+                ..ReadLimits::default()
+            };
+            let snapshot =
+                SnapshotSession::open(&packed, &identity, control.clone(), budget.clone(), limits)?;
+            let commands = CommandBatch::read(
+                &mut wire.as_slice(),
+                &control,
+                budget.clone(),
+                CommandLimits::default(),
+            )?;
+            if let Some(expected) = failure {
+                let probe = snapshot.select_objects([tip], None, &[]).err().unwrap();
+                let read = snapshot.object(&tip).unwrap_err();
+                for error in [probe, read] {
+                    assert_eq!(error.downcast_ref::<InventoryFailure>(), Some(&expected));
+                }
+            } else {
+                assert_eq!(snapshot.select_objects([tip], None, &[])?.len(), 1);
+            }
+            let result = ReceiveSession::new(snapshot, receive)?.run_packed(commands, &Empty);
+            if let Some(expected) = failure {
+                let error = result
+                    .err()
+                    .expect("inventory success is not session admission");
+                assert_eq!(error.downcast_ref::<InventoryFailure>(), Some(&expected));
+            } else {
+                assert_eq!(result?.incoming_objects(), 3);
+            }
+            assert_eq!(packed.statistics(), inventory, "no second blob decode");
+            assert_eq!(budget.used(), steady);
+        }
+        drop(packed);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // Only the tree is named by a command. Its typed edge must not excuse
+    // an already-completed blob from the narrower depth policy either.
+    let mut tree = b"100644 file\0".to_vec();
+    tree.extend_from_slice(tip.as_slice());
+    let tree_id = gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Tree, &tree)?;
+    let mut bytes = input.0;
+    bytes.truncate(bytes.len() - 20);
+    bytes[8..12].copy_from_slice(&4u32.to_be_bytes());
+    gix_pack::data::entry::Header::Tree.write_to(tree.len() as u64, &mut bytes)?;
+    bytes.extend(compressed(&tree));
+    bytes.extend_from_slice(checksum(&bytes).as_slice());
+    wire.clear();
+    gix_packetline::blocking_io::encode::data_to_write(
+        format!("{zero} {tree_id} refs/tags/tree\0").as_bytes(),
+        &mut wire,
+    )?;
+    gix_packetline::blocking_io::encode::flush_to_write(&mut wire)?;
+    // The in-memory decoder reserves the file's allocation limit when the
+    // semantic walk first reads the tree. Fit that reservation in this fixture.
+    let tree_limits = ReadLimits {
+        max_decode_bytes: 4096,
+        ..ReadLimits::default()
+    };
+    let packed = Packed::open_forest(
+        &bytes,
+        &identity,
+        &control,
+        &budget,
+        &decoder,
+        tree_limits,
+        receive,
+        |_| {},
+    )?;
+    for depth in [1, 2] {
+        let snapshot = SnapshotSession::open(
+            &packed,
+            &identity,
+            control.clone(),
+            budget.clone(),
+            ReadLimits {
+                max_delta_depth: depth,
+                ..tree_limits
+            },
+        )?;
+        let commands = CommandBatch::read(
+            &mut wire.as_slice(),
+            &control,
+            budget.clone(),
+            CommandLimits::default(),
+        )?;
+        let result = ReceiveSession::new(snapshot, receive)?.run_packed(commands, &Empty);
+        if depth == 1 {
+            assert_eq!(
+                result.err().unwrap().downcast_ref::<InventoryFailure>(),
+                Some(&InventoryFailure::ChainDepth)
+            );
+        } else {
+            assert_eq!(result?.incoming_objects(), 4);
+        }
+    }
+    drop(packed);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
 #[test]
 fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResult<()> {
     use git_rs_core::pack::ranges::RangePackSet;
@@ -566,7 +941,7 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
         object_hash: gix_hash::Kind::Sha1,
     };
     let pack_size = pack.len();
-    let open = |limits, corrupt| {
+    let open_at = |limits, session_limits, corrupt| {
         let provider = RangePackSet::new(
             SlicePack {
                 pack: &pack,
@@ -588,9 +963,10 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
             &identity,
             control.clone(),
             budget.clone(),
-            limits,
+            session_limits,
         )
     };
+    let open = |limits, corrupt| open_at(limits, limits, corrupt);
     // Expanded = 5 + 6 + 6 + 6 + 7 = 30. Workspace = 2 * 7 + 12 = 26.
     let limits = ReadLimits {
         max_decode_bytes: 29,
@@ -609,6 +985,24 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
     expected.extend(full_hello());
     expected.extend_from_slice(checksum(&expected).as_slice());
     assert_eq!(output, expected);
+
+    // The source is admitted more broadly than this particular session. A
+    // transfer is still legal at the workspace limit despite expansion of 30.
+    let tighter = open_at(
+        ReadLimits::default(),
+        ReadLimits {
+            max_object_bytes: 7,
+            max_delta_depth: 2,
+            max_decode_bytes: 26,
+            ..limits
+        },
+        false,
+    )?;
+    assert_eq!(tighter.select_objects(all, None, &[])?.len(), 3);
+    let mut transferred = Vec::new();
+    tighter.write_pack(&selected, &mut transferred, Default::default())?;
+    assert_eq!(transferred, expected);
+    drop(tighter);
 
     let mut bundle = Vec::new();
     let refs = [
@@ -678,6 +1072,18 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
                 .write_pack(&catalog, &mut Vec::new(), Default::default())
                 .is_err()
         );
+        // Same immutable catalog, but the provider's original limits would
+        // allow the whole chain. Both selection and a forwarded selection
+        // must independently obey the new session's physical limits.
+        let session = open_at(ReadLimits::default(), strict, false)?;
+        let probe = session.select_objects(all, None, &[]).err().unwrap();
+        let mut output = Vec::new();
+        let writer = session
+            .write_pack(&selected, &mut output, Default::default())
+            .err()
+            .unwrap();
+        assert_eq!(probe.to_string(), writer.to_string());
+        assert_eq!(output.len(), 12, "no bytes of the first, oversized tip");
     }
     Ok(())
 }
@@ -1207,7 +1613,7 @@ fn invalid_delta_identity_is_never_published_even_with_a_verified_warm_base() {
     // The maintained decoder produces hello!, not the identity claimed here.
     let two = root.write("wrong-delta-id", &[(wrong, ref_delta(base))]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached([one, two], &control, &budget, limits, acceleration());
     drop(packs.decode(&base, &control, &budget, limits).unwrap());
@@ -1683,7 +2089,7 @@ fn cold_ofs_target_publishes_verified_intermediate_and_reuses_it_for_a_sibling()
         ],
     );
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached([index], &control, &budget, limits, acceleration());
     assert_eq!(
@@ -1779,7 +2185,7 @@ fn ofs_intermediate_publication_requires_its_exact_indexed_physical_location() {
         ]);
         let index = root.write("unproven-intermediate", &entries);
         let control = Control::new(Instant::now() + Duration::from_secs(10));
-        let budget = CapacityBudget::new(128 * 1024);
+        let budget = CapacityBudget::new(128 * 1024 + INFLATE);
         let limits = ReadLimits::default();
         let packs = root.open_cached([index], &control, &budget, limits, acceleration());
         assert_eq!(
@@ -1822,10 +2228,12 @@ fn ofs_intermediate_publication_requires_its_exact_indexed_physical_location() {
 fn discovered_ofs_intermediate_retains_original_chain_limits() {
     let root = Directory::new();
     let base_entry = full_hello();
-    // Shrink a five-byte base to one byte, so checking only cached output size
-    // would hide the original maximum object size and reconstruction work.
-    let mut middle_entry = vec![0x64, u8::try_from(base_entry.len()).unwrap()];
-    middle_entry.extend_from_slice(&compressed(&[5, 1, 1, b'x']));
+    // Two shrinking deltas: a valid depth-one policy can distinguish them.
+    let first = blob(b"he");
+    let mut first_entry = vec![0x64, u8::try_from(base_entry.len()).unwrap()];
+    first_entry.extend_from_slice(&compressed(&[5, 2, 0x90, 2]));
+    let mut middle_entry = vec![0x64, u8::try_from(first_entry.len()).unwrap()];
+    middle_entry.extend_from_slice(&compressed(&[2, 1, 1, b'x']));
     let target_entry = ofs_delta(middle_entry.len(), 1, 2);
     let middle = blob(b"x");
     let target = blob(b"x!");
@@ -1833,12 +2241,13 @@ fn discovered_ofs_intermediate_retains_original_chain_limits() {
         "intermediate-limits",
         &[
             (blob(b"hello"), base_entry),
+            (first, first_entry),
             (middle, middle_entry),
             (target, target_entry),
         ],
     );
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached([index], &control, &budget, limits, acceleration());
     assert_eq!(
@@ -1858,28 +2267,80 @@ fn discovered_ofs_intermediate_retains_original_chain_limits() {
             .as_slice(),
         b"x"
     );
-    // Original middle: maximum object 5, expanded work 5+4+1=10,
-    // depth 1, workspace 2*5+4=14; its cached payload itself is only one byte.
-    for tighter in [
-        ReadLimits {
-            max_object_bytes: 4,
-            ..limits
-        },
-        ReadLimits {
-            max_decode_bytes: 9,
-            ..limits
-        },
-        ReadLimits {
-            max_decode_bytes: 13,
-            ..limits
-        },
-        ReadLimits {
-            max_delta_depth: 0,
-            ..limits
-        },
+    // The cached one-byte intermediate has expansion 5+4+2+4+1=16,
+    // workspace 2*5+8=18 and depth two. No follow-up read may re-decode it.
+    let exact = ReadLimits {
+        max_object_bytes: 5,
+        max_decode_bytes: 18,
+        max_delta_depth: 2,
+        ..limits
+    };
+    let shallow = ReadLimits {
+        max_delta_depth: 1,
+        ..exact
+    };
+    let invalid = ReadLimits {
+        max_delta_depth: 0,
+        ..exact
+    };
+    assert_eq!(
+        packs
+            .cached_object(&middle, &control, invalid)
+            .err()
+            .unwrap()
+            .to_string(),
+        "snapshot limits must be nonzero"
+    );
+    assert_eq!(
+        packs
+            .cached_object(&first, &control, shallow)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        b"he"
+    );
+    assert_eq!(
+        packs
+            .decode(&middle, &control, &budget, exact)
+            .unwrap()
+            .unwrap()
+            .data
+            .as_slice(),
+        b"x"
+    );
+    for (tighter, reason) in [
+        (
+            ReadLimits {
+                max_object_bytes: 4,
+                ..exact
+            },
+            "delta object byte limit exceeded",
+        ),
+        (
+            ReadLimits {
+                max_decode_bytes: 15,
+                ..exact
+            },
+            "delta decoded-byte budget exceeded",
+        ),
+        (
+            ReadLimits {
+                max_decode_bytes: 17,
+                ..exact
+            },
+            "decode workspace byte budget exceeded",
+        ),
+        (shallow, "delta depth limit exceeded"),
     ] {
-        assert!(packs.cached_object(&middle, &control, tighter).is_err());
-        assert!(packs.decode(&middle, &control, &budget, tighter).is_err());
+        let pin = packs
+            .cached_object(&middle, &control, tighter)
+            .err()
+            .unwrap();
+        let decode = packs
+            .decode(&middle, &control, &budget, tighter)
+            .unwrap_err();
+        assert_eq!(pin.to_string(), reason);
+        assert_eq!(decode.to_string(), reason);
     }
     assert_eq!(packs.cache_stats(&control).unwrap().decodes, 1);
     drop(packs);
@@ -1903,7 +2364,7 @@ fn oversized_optional_ofs_intermediate_does_not_prevent_a_verified_target() {
         ],
     );
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached(
         [index],
@@ -1959,7 +2420,7 @@ fn pinned_quota_denial_skips_optional_ofs_intermediate_without_losing_the_target
         ));
     }
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached(
         indexes,
@@ -2086,7 +2547,7 @@ fn optional_ofs_intermediate_cannot_spend_the_oversized_targets_return_buffer() 
     // Find the actual baseline boundary, independently of private metadata sizes
     // and allocator capacity. Entry limit 5 excludes the six-byte intermediate;
     // entry limit 6 permits it, while the 32768-byte target is never eligible.
-    let (mut low, mut high) = (0, 256 * 1024);
+    let (mut low, mut high) = (0, 256 * 1024 + INFLATE);
     assert!(attempt(high, 5).is_some());
     while low < high {
         let middle = low + (high - low) / 2;
@@ -2218,7 +2679,7 @@ fn protected_ofs_result_stays_owned_through_mutable_conversion_with_retained_wor
     // Locate the cache-disabled boundary without copying internal admission
     // arithmetic. Add enough for the 16 KiB intermediate and fixed metadata,
     // but less than another mandatory 32 KiB mutable target allocation.
-    let (mut low, mut high) = (0, 512 * 1024);
+    let (mut low, mut high) = (0, 512 * 1024 + INFLATE);
     assert!(attempt(high, false, false).is_some());
     while low < high {
         let middle = low + (high - low) / 2;
@@ -2262,7 +2723,7 @@ fn maintained_controlled_cache_fetch_resolves_a_local_ofs_base() {
         ],
     );
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached([index], &control, &budget, limits, acceleration());
     assert_eq!(
@@ -2316,7 +2777,7 @@ fn optional_global_admission_denial_preserves_the_successful_uncached_result() {
     let id = blob(&bytes);
     let index = root.write("tight", &[(id, full_blob(&bytes))]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(64 * 1024);
+    let budget = CapacityBudget::new(64 * 1024 + INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 1,
         ..ReadLimits::default()
@@ -2354,7 +2815,7 @@ fn concurrent_cross_pack_decodes_share_cache_without_recursive_lock_ownership() 
     let one = root.write("concurrent-base", &[(base, full_hello())]);
     let two = root.write("concurrent-target", &[(target, ref_delta(base))]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + 4 * INFLATE);
     let limits = ReadLimits::default();
     let packs = Arc::new(root.open_cached([one, two], &control, &budget, limits, acceleration()));
     let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -2405,12 +2866,180 @@ fn acceleration() -> DecoderOptions {
     }
 }
 
+fn compressed_full_blob(bytes: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::new();
+    gix_pack::data::entry::Header::Blob
+        .write_to(bytes.len() as u64, &mut entry)
+        .unwrap();
+    let mut encoder = gix_zlib::stream::deflate::Compress::new(gix_zlib::Compression::default());
+    encoder
+        .write_all_controlled(bytes, &mut entry, &|| Ok(()))
+        .unwrap();
+    entry
+}
+
+#[test]
+fn mapped_inflate_admission_covers_preflight_and_nested_ref_decoders() -> CoreResult<()> {
+    let dir = Directory::new();
+    let base = blob(b"hello");
+    let target = blob(b"hello!");
+    let delta = dir.write("external", &[(target, ref_delta(base))]);
+    let full = dir.write("base", &[(base, full_hello())]);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
+    let hash = gix_hash::Kind::Sha1;
+    let incomplete = PackSet::open([delta.clone()], (), hash, &control, limits)?;
+    let packs = PackSet::open([delta, full], (), hash, &control, limits)?;
+    // One profile alone leaves no space for even the tiny preflight metadata.
+    // In particular, the missing base is discovered only after the size scan.
+    let tight = CapacityBudget::new(INFLATE);
+    for (source, id) in [(&packs, base), (&incomplete, target)] {
+        let error = source.decode(&id, &control, &tight, limits).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<git_rs_core::CapacityError>(),
+            Some(&git_rs_core::CapacityError::Exhausted)
+        );
+        assert_eq!(tight.used(), 0);
+    }
+    let one = CapacityBudget::new(2 * INFLATE);
+    assert_eq!(
+        packs
+            .decode(&base, &control, &one, limits)?
+            .unwrap()
+            .data
+            .as_slice(),
+        b"hello"
+    );
+    assert_eq!(
+        incomplete
+            .decode(&target, &control, &one, limits)
+            .unwrap_err()
+            .to_string(),
+        "missing REF delta base"
+    );
+    // Preflight passes, but the live parent inflater leaves less than a full
+    // slot for the recursive base. The vendor resolver wraps this error.
+    assert!(packs.decode(&target, &control, &one, limits).is_err());
+    assert_eq!(one.used(), 0);
+    let both = CapacityBudget::new(2 * INFLATE + 4096);
+    assert_eq!(
+        packs
+            .decode(&target, &control, &both, limits)?
+            .unwrap()
+            .data
+            .as_slice(),
+        b"hello!"
+    );
+    assert_eq!(both.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn cold_mapped_decode_can_reclaim_only_its_own_newly_published_body() -> CoreResult<()> {
+    let size = INFLATE + 32 * 1024;
+    let bytes = vec![b'x'; size];
+    let id = blob(&bytes);
+    let root = Directory::new();
+    let path = root.write("mapped-cold", &[(id, compressed_full_blob(&bytes))]);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
+    for cached in [false, true] {
+        let budget = CapacityBudget::new(2 * size + INFLATE + 16 * 1024);
+        let packs = PackSet::open_with_options(
+            [path.clone()],
+            (),
+            gix_hash::Kind::Sha1,
+            &control,
+            limits,
+            DecoderOptions {
+                cache_slots: usize::from(cached),
+                cache_bytes: if cached { size } else { 0 },
+                max_cache_entry_bytes: if cached { size } else { 0 },
+                retained_workspace_bytes: size,
+                ..DecoderOptions::default()
+            },
+            budget.clone(),
+        )?;
+        let object = packs.decode(&id, &control, &budget, limits)?.unwrap();
+        assert_eq!(object.data.as_slice(), bytes);
+        let stats = packs.cache_stats(&control)?;
+        assert_eq!(stats.workspace_capacity, size);
+        assert_eq!(stats.entries, 0, "no third body fits");
+        assert_eq!(stats.hits, u64::from(cached), "exercise the fresh pin");
+        drop((object, packs));
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn range_delta_reclaims_an_idle_grandparent_but_not_an_external_pin() -> CoreResult<()> {
+    const SIZE: usize = 2 << 20;
+    let dir = Directory::new();
+    let mut bytes = vec![b'x'; SIZE];
+    let root = blob(&bytes);
+    let mut entries = vec![(root, compressed_full_blob(&bytes))];
+    for suffix in *b"ab" {
+        // Two 2 MiB size varints, COPY 0x1fffff from offset zero, one literal.
+        let instructions = [
+            0x80, 0x80, 0x80, 1, 0x80, 0x80, 0x80, 1, 0xf0, 0xff, 0xff, 0x1f, 1, suffix,
+        ];
+        let mut delta = Vec::new();
+        gix_pack::data::entry::Header::OfsDelta {
+            base_distance: entries.last().unwrap().1.len() as u64,
+        }
+        .write_to(instructions.len() as u64, &mut delta)?;
+        delta.extend(compressed(&instructions));
+        bytes[SIZE - 1] = suffix;
+        entries.push((blob(&bytes), delta));
+    }
+    let tip = blob(&bytes);
+    let path = dir.write("range-grandparent", &entries);
+    let control = Control::new(Instant::now() + Duration::from_secs(15));
+    let limits = ReadLimits::default();
+    let caching = DecoderOptions {
+        cache_slots: 3,
+        cache_bytes: 3 * SIZE,
+        max_cache_entry_bytes: SIZE,
+        ..DecoderOptions::default()
+    };
+    for (options, pinned) in [
+        (DecoderOptions::default(), false),
+        (caching, false),
+        (caching, true),
+    ] {
+        let budget = CapacityBudget::new(5 << 20);
+        let session = TestCatalog::from_files(std::slice::from_ref(&path))?
+            .open(&control, &budget, limits, limits, options)?;
+        if pinned {
+            let hold = session.verified_object(&root)?.unwrap();
+            let error = session.verified_object(&tip).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<git_rs_core::CapacityError>(),
+                Some(&git_rs_core::CapacityError::Exhausted)
+            );
+            assert_eq!(hold.as_slice()[SIZE - 1], b'x');
+            drop(hold);
+        }
+        assert_eq!(session.verified_object(&tip)?.unwrap().as_slice(), bytes);
+        drop(session);
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn cold_header_needs_workspace_and_cache_but_not_a_third_mutable_body() {
     const BODY_BYTES: usize = 32 * 1024;
     // Two 32 KiB bodies plus 16 KiB for bounded metadata; a third body alone
     // would require 96 KiB. These bounds do not depend on decoder statistics.
-    const BUDGET_BYTES: usize = 80 * 1024;
+    const BUDGET_BYTES: usize = 80 * 1024 + INFLATE;
     let root = Directory::new();
     let bytes = vec![b'x'; BODY_BYTES];
     let id = blob(&bytes);
@@ -2452,7 +3081,10 @@ fn cold_header_needs_workspace_and_cache_but_not_a_third_mutable_body() {
     assert_eq!(stats.entries, 1);
     assert_eq!(stats.decodes, 1);
     assert!(budget.used() >= 2 * BODY_BYTES);
-    assert!(budget.used() <= BUDGET_BYTES);
+    assert!(budget.used() <= BUDGET_BYTES - INFLATE);
+    // Reoccupy just the released codec allowance. A warm header must not
+    // need it; in particular this cannot finance a third, mutable body.
+    let blocker = budget.reservation(INFLATE).unwrap();
     assert_eq!(
         packs.header(&id, &control, &budget, limits).unwrap(),
         Some(expected)
@@ -2487,6 +3119,7 @@ fn cold_header_needs_workspace_and_cache_but_not_a_third_mutable_body() {
     assert!(packs.header(&id, &control, &budget, limits).is_err());
     drop(packs);
     assert_eq!(pin.as_slice(), bytes);
+    drop(blocker);
     assert!(budget.used() >= BODY_BYTES);
     drop(pin);
     assert_eq!(budget.used(), 0);
@@ -2500,7 +3133,8 @@ fn verified_pack_find_borrows_pinned_bytes_without_an_intermediate_object_alloca
     let id = blob(b"hello");
     let index = root.write("immutable-find", &[(id, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    const CAPACITY: usize = 128 * 1024 + INFLATE;
+    let budget = CapacityBudget::new(CAPACITY);
     let limits = ReadLimits::default();
     let packs = root.open_cached([index], &control, &budget, limits, acceleration());
     let identity = SnapshotIdentity {
@@ -2515,15 +3149,15 @@ fn verified_pack_find_borrows_pinned_bytes_without_an_intermediate_object_alloca
     let witness = session.verified_object(&id).unwrap().unwrap();
     assert_eq!(witness.as_slice(), b"hello");
     let mut output = session.find_buffer(5).unwrap();
-    let blocker = budget.buffer(128 * 1024 - budget.used()).unwrap();
-    assert_eq!(budget.used(), 128 * 1024);
+    let blocker = budget.buffer(CAPACITY - budget.used()).unwrap();
+    assert_eq!(budget.used(), CAPACITY);
     assert_eq!(
         session.find_in(&id, &mut output).unwrap().unwrap().data,
         b"hello"
     );
     assert_eq!(
         budget.used(),
-        128 * 1024,
+        CAPACITY,
         "the immutable Find path must not allocate a second body"
     );
     assert!(
@@ -2570,7 +3204,7 @@ fn snapshot_pack_ids_are_exact_unique_decoder_identities_at_equal_offsets() {
     let one = root.write("one", &[(a, full_hello())]);
     let two = root.write("two", &[(b, full_blob(b"world"))]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached([one, two], &control, &budget, limits, acceleration());
     let first = packs.locate(&a, &control).unwrap().unwrap();
@@ -2604,7 +3238,7 @@ fn snapshot_pack_ids_are_exact_unique_decoder_identities_at_equal_offsets() {
             .as_slice(),
         b"world"
     );
-    let other = CapacityBudget::new(128 * 1024);
+    let other = CapacityBudget::new(128 * 1024 + INFLATE);
     assert!(
         packs
             .decode(&a, &control, &other, limits)
@@ -2625,7 +3259,7 @@ fn cache_copy_crosses_chunk_boundary_and_remains_independent_of_mutable_output()
     let id = blob(&body);
     let index = root.write("chunk-boundary", &[(id, full_blob(&body))]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(512 * 1024);
+    let budget = CapacityBudget::new(512 * 1024 + INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 1,
         ..ReadLimits::default()
@@ -2684,7 +3318,7 @@ fn tiny_pin_keeps_full_backing_and_metadata_after_snapshot_drop() {
     let other = blob(b"hello");
     let index = root.write("pins", &[(id, full_blob(&body)), (other, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let options = DecoderOptions {
         cache_slots: 1,
@@ -2738,7 +3372,7 @@ fn unpinned_slot_eviction_releases_old_capacity_and_publishes_new_object() {
     let new = blob(b"hello");
     let index = root.write("evict", &[(old, full_blob(&body)), (new, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let options = DecoderOptions {
         cache_slots: 1,
@@ -2774,7 +3408,7 @@ fn controlled_headers_use_actual_workspace_and_only_verified_memos() {
     let id = blob(b"hello");
     let index = root.write("tiny", &[(id, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(32 * 1024);
+    let budget = CapacityBudget::new(32 * 1024 + INFLATE);
     let limits = ReadLimits::default(); // 256 MiB ceiling, deliberately much larger than this budget.
     let options = DecoderOptions {
         cache_slots: 0,
@@ -2797,7 +3431,7 @@ fn controlled_headers_use_actual_workspace_and_only_verified_memos() {
     assert_eq!(first.decodes, 1);
     // Leave no room for another preflight or full decode. A verified memo needs
     // neither output admission nor inflate and still observes per-call limits.
-    let blocker = budget.buffer(32 * 1024 - budget.used()).unwrap();
+    let blocker = budget.buffer(32 * 1024 + INFLATE - budget.used()).unwrap();
     assert_eq!(
         packs
             .header(&id, &control, &budget, limits)
@@ -2831,7 +3465,7 @@ fn workspace_growth_requires_overlap_admission_then_reuses_large_small_large() {
         &[(a, full_blob(&small)), (b, full_blob(&large))],
     );
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 1,
         ..ReadLimits::default()
@@ -2929,7 +3563,7 @@ fn cross_pack_cache_recursion_preserves_full_chain_limits_on_warm_hits() {
     delta.extend_from_slice(&compressed(&[6, 7, 0x90, 6, 1, b'!']));
     let three = root.write("target", &[(target, delta)]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + 2 * INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 2,
         max_decode_bytes: 4096,
@@ -3025,7 +3659,7 @@ fn optional_quota_denial_never_turns_success_into_failure_or_memoizes_corruption
     let one = root.write("valid", &[(id, full_hello())]);
     let two = root.write("corrupt", &[(wrong, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(64 * 1024);
+    let budget = CapacityBudget::new(64 * 1024 + INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 1,
         ..ReadLimits::default()
@@ -3071,11 +3705,18 @@ fn optional_quota_denial_never_turns_success_into_failure_or_memoizes_corruption
 
 #[test]
 fn cross_pack_ref_delta_and_symlinked_indexes_are_found_explicitly() {
+    use git_rs_core::{SnapshotIdentity, SnapshotSession, pack::PackProvider};
+
     let root = Directory::new();
     let base = blob(b"hello");
     let result = blob(b"hello!");
     let base_index = root.write("base", &[(base, full_hello())]);
     let result_index = root.write("delta", &[(result, ref_delta(base))]);
+    let tip = blob(b"hello!!");
+    let mut second = vec![0x76];
+    second.extend_from_slice(result.as_slice());
+    second.extend_from_slice(&compressed(&[6, 7, 0x90, 6, 1, b'!']));
+    let tip_index = root.write("tip", &[(tip, second)]);
     let link = root.0.join("linked.idx");
     std::os::unix::fs::symlink(&result_index, &link).unwrap();
     std::os::unix::fs::symlink(
@@ -3085,7 +3726,7 @@ fn cross_pack_ref_delta_and_symlinked_indexes_are_found_explicitly() {
     .unwrap();
     let control = Control::new(Instant::now() + Duration::from_secs(10));
     let packs = PackSet::open(
-        [link, base_index],
+        [link, base_index, tip_index],
         root,
         gix_hash::Kind::Sha1,
         &control,
@@ -3093,31 +3734,39 @@ fn cross_pack_ref_delta_and_symlinked_indexes_are_found_explicitly() {
     )
     .unwrap();
     assert_eq!(packs.locate(&result, &control).unwrap().unwrap().pack, 0);
+    let budget = CapacityBudget::new(512 * 1024 * 1024);
+    let shallow = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
     let object = packs
-        .decode(
-            &result,
-            &control,
-            &CapacityBudget::new(512 * 1024 * 1024),
-            ReadLimits::default(),
-        )
+        .decode(&result, &control, &budget, shallow)
         .unwrap()
         .unwrap();
     assert_eq!(object.kind, gix_object::Kind::Blob);
     assert_eq!(object.data.as_slice(), b"hello!");
-    let shallow = ReadLimits {
-        max_delta_depth: 0,
-        ..ReadLimits::default()
-    };
-    assert!(
+    drop(object);
+    assert_eq!(
         packs
-            .decode(
-                &result,
-                &control,
-                &CapacityBudget::new(512 * 1024 * 1024),
-                shallow
-            )
-            .is_err()
+            .decode(&tip, &control, &budget, shallow)
+            .unwrap_err()
+            .to_string(),
+        "delta depth limit exceeded"
     );
+    let exact = ReadLimits {
+        max_delta_depth: 2,
+        ..shallow
+    };
+    assert_eq!(
+        packs
+            .decode(&tip, &control, &budget, exact)
+            .unwrap()
+            .unwrap()
+            .data
+            .as_slice(),
+        b"hello!!"
+    );
+    assert_eq!(budget.used(), 0);
     let small = ReadLimits {
         max_decode_bytes: 4,
         ..ReadLimits::default()
@@ -3132,6 +3781,24 @@ fn cross_pack_ref_delta_and_symlinked_indexes_are_found_explicitly() {
             )
             .is_err()
     );
+    let identity = SnapshotIdentity {
+        source: b"mapped-transfer".to_vec(),
+        generation: b"one".to_vec(),
+        object_hash: gix_hash::Kind::Sha1,
+    };
+    let provider = PackProvider::new(
+        identity.clone(),
+        packs,
+        budget.clone(),
+        ReadLimits::default(),
+    );
+    let session = SnapshotSession::open(provider, &identity, control, budget, shallow).unwrap();
+    assert_eq!(
+        session.select_objects([result], None, &[]).unwrap().len(),
+        1
+    );
+    let error = session.select_objects([tip], None, &[]).err().unwrap();
+    assert_eq!(error.to_string(), "delta depth limit exceeded");
 }
 
 #[test]
@@ -3310,7 +3977,7 @@ fn real_sealed_memfd_full_reads_hold_source_pins_through_cancellation() {
         max_decode_bytes: 4096,
         ..ReadLimits::default()
     };
-    let capacity = CapacityBudget::new(64 * 1024);
+    let capacity = CapacityBudget::new(64 * 1024 + INFLATE);
     let packs = PackSet::open(
         [sealed_index],
         source.clone(),
@@ -3412,7 +4079,7 @@ fn mixed_cross_pack_ref_and_local_ofs_share_depth_and_expansion_budgets() {
         max_delta_depth: 2,
         ..ReadLimits::default()
     };
-    let budget = CapacityBudget::new(64 * 1024);
+    let budget = CapacityBudget::new(64 * 1024 + 2 * INFLATE);
     let packs = PackSet::open([two, one], root, gix_hash::Kind::Sha1, &control, limits).unwrap();
     let bytes = packs
         .decode(&target, &control, &budget, limits)
@@ -3472,7 +4139,7 @@ fn corrupt_index_identity_never_returns_decoded_bytes_or_leaks_admission() {
         ..ReadLimits::default()
     };
     let packs = PackSet::open([index], root, gix_hash::Kind::Sha1, &control, limits).unwrap();
-    let budget = CapacityBudget::new(64 * 1024);
+    let budget = CapacityBudget::new(64 * 1024 + INFLATE);
     assert!(
         packs
             .decode(&claimed, &control, &budget, limits)
@@ -3495,7 +4162,7 @@ fn header_ring_overwrites_individual_duplicates_without_stale_slot_aliases() {
         .collect();
     let index = root.write("header-ring", &entries);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(64 * 1024);
+    let budget = CapacityBudget::new(64 * 1024 + INFLATE);
     let limits = ReadLimits {
         max_delta_depth: 1,
         ..ReadLimits::default()
@@ -3522,7 +4189,7 @@ fn header_ring_overwrites_individual_duplicates_without_stale_slot_aliases() {
     drop(packs.decode(&ids[2], &control, &budget, limits).unwrap()); // replace first A
     let check_headers_without_decode = |expected: &[(usize, u64)]| {
         let before = packs.cache_stats(&control).unwrap().decodes;
-        let blocker = budget.buffer(64 * 1024 - budget.used()).unwrap();
+        let blocker = budget.buffer(64 * 1024 + INFLATE - budget.used()).unwrap();
         for &(index, size) in expected {
             assert_eq!(
                 packs
@@ -3539,7 +4206,7 @@ fn header_ring_overwrites_individual_duplicates_without_stale_slot_aliases() {
     check_headers_without_decode(&[(0, 1), (1, 2), (2, 3)]); // second A survives
     drop(packs.decode(&ids[3], &control, &budget, limits).unwrap()); // replace last A
     {
-        let blocker = budget.buffer(64 * 1024 - budget.used()).unwrap();
+        let blocker = budget.buffer(64 * 1024 + INFLATE - budget.used()).unwrap();
         assert!(
             packs.header(&ids[0], &control, &budget, limits).is_err(),
             "an overwritten memo must miss, not return the new occupant's header"
@@ -3590,7 +4257,7 @@ fn indexed_slot_reuse_preserves_retained_pins_and_never_returns_evicted_keys() {
         .map(|(n, bytes)| root.write(&format!("indexed-{n}"), &[(ids[n], full_blob(bytes))]))
         .collect();
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(128 * 1024);
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached(
         indexes,
@@ -3735,7 +4402,7 @@ fn zero_slot_indexes_keep_uncached_reads_missing_objects_and_stop_semantics() {
     let id = blob(b"hello");
     let index = root.write("no-indexes", &[(id, full_hello())]);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(32 * 1024);
+    let budget = CapacityBudget::new(32 * 1024 + INFLATE);
     let limits = ReadLimits::default();
     let packs = root.open_cached(
         [index],

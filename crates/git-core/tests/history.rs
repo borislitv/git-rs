@@ -94,6 +94,44 @@ impl VerifiedObjectProvider for Source {
 }
 
 #[test]
+fn rewrite_rejects_collapsed_vertices_only_within_the_same_branch() -> Result<()> {
+    let budget = CapacityBudget::new(4 * 1024 * 1024);
+    for shared_branch in [true, false] {
+        let mut source = Source::new();
+        let p = source.commit(&[], 1);
+        let q = source.commit(&[], 2);
+        let a = source.commit(&[p, q], 3);
+        let b = source.commit(&[q, p], 3);
+        assert_ne!(a, b);
+        let tip = source.commit(&[a, b], 4);
+        let session = source.open(budget.clone());
+        if shared_branch {
+            // Both p and q follow both children in any topological order.
+            let error = session
+                .rewrite_history([(b"refs/heads/main".as_slice(), tip)], 3, b"rewrite")
+                .err()
+                .expect("two retained parents would become one root");
+            assert!(error.to_string().contains("merge retained commits"));
+        } else {
+            let result = session.rewrite_history(
+                [
+                    (b"refs/heads/a".as_slice(), a),
+                    (b"refs/heads/b".as_slice(), b),
+                ],
+                1,
+                b"rewrite",
+            )?;
+            let tips: Vec<_> = result.refs().map(|(_, id)| id).collect();
+            assert_eq!(tips.len(), 2);
+            assert_eq!(tips[0], tips[1]);
+            assert_eq!(result.snapshot().history(tips[0], 3)?.len(), 1);
+        }
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn history_reads_each_physical_commit_once_and_retains_only_completed_ids() -> Result<()> {
     let mut source = Source::new();
     let root = source.commit(&[], 900);

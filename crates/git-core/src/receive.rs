@@ -270,7 +270,9 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
             return Err(invalid("packed receive inventory exceeds semantic limits"));
         }
         let mut work = walk::Work::new(snapshot, self.limits, true)?;
-        for (id, kind) in packed.entries() {
+        for entry in packed.checked_entries(snapshot.limits) {
+            snapshot.control.check()?;
+            let (id, kind) = entry?;
             nonnull(&id)?;
             // The packed inventory collision-checked each physical object and
             // bound it to one exact index offset. No blob parser is required

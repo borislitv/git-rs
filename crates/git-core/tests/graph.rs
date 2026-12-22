@@ -113,6 +113,63 @@ fn missing_equal_ids_and_missing_merge_parents_are_errors_not_positive_hits() {
 }
 
 #[test]
+fn pending_duplicates_are_edges_not_additional_graph_objects() -> Result<()> {
+    let mut objects = source();
+    let a = commit(&mut objects, &[], 1, "a");
+    let b = commit(&mut objects, &[], 2, "b");
+    let tip = commit(&mut objects, &[a, b], 3, "merge");
+    let session = open(
+        objects,
+        ReadLimits {
+            max_graph_objects: 3,
+            max_graph_edges: 2,
+            ..ReadLimits::default()
+        },
+    );
+    let reachable = session.reachable_from_refs([
+        (b"refs/heads/a".as_slice(), tip),
+        (b"refs/heads/b".as_slice(), tip),
+        (b"refs/heads/c".as_slice(), tip),
+    ])?;
+    assert_eq!(reachable.iter().collect::<Vec<_>>(), [tip, b, a]);
+
+    for edge_limit in [8, 9] {
+        let mut objects = source();
+        let a = commit(&mut objects, &[], 1, "a");
+        let b = commit(&mut objects, &[], 2, "b");
+        let c = commit(&mut objects, &[], 3, "c");
+        let m1 = commit(&mut objects, &[a, b, c], 4, "m1");
+        let m2 = commit(&mut objects, &[a, b, m1], 5, "m2");
+        let m3 = commit(&mut objects, &[a, b, m2], 6, "m3");
+        let identity = objects.identity.clone();
+        let budget = CapacityBudget::new(4 * 1024 * 1024);
+        let session = SnapshotSession::open(
+            objects,
+            &identity,
+            Control::new(Instant::now() + Duration::from_secs(10)),
+            budget.clone(),
+            ReadLimits {
+                max_graph_objects: 6,
+                max_graph_edges: edge_limit,
+                ..ReadLimits::default()
+            },
+        )?;
+        // The single-tip preflight has seven pending entries for six commits.
+        let history = session.history(m3, 6);
+        if edge_limit == 9 {
+            let history = history?;
+            assert_eq!(history.len(), 6);
+            assert_eq!(history.iter().next(), Some(m3));
+        } else {
+            let error = history.err().expect("all nine edges must be counted");
+            assert!(error.to_string().contains("edge limit exceeded"));
+        }
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn graph_fanout_limits_fail_without_returning_partial_reachability() {
     let mut source = source();
     let root = commit(&mut source, &[], 1, "root");

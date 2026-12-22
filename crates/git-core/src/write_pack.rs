@@ -131,6 +131,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 if packed.id != id {
                     return Err(invalid("packed object witness identity mismatch"));
                 }
+                // A catalog selection or a selection from another session on
+                // this snapshot need not have used the current writer's limits.
+                packed.validate_transfer(self.limits)?;
                 let header = if let Some(base_id) = packed.base {
                     // REF bases may occur later in the output. This is a complete
                     // pack, not a thin pack referring to client-local objects.

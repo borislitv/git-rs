@@ -121,6 +121,13 @@ pub struct PackedObject {
     pub(crate) entry: gix_pack::data::Entry,
     pub(crate) base: Option<ObjectId>,
     pub(crate) bytes: CapacityBuffer,
+    plan: DecodePlan,
+}
+
+impl PackedObject {
+    pub(crate) fn validate_transfer(&self, limits: ReadLimits) -> Result<()> {
+        self.plan.validate_transfer(limits)
+    }
 }
 
 /// A parsed index belongs to the exact immutable input, not a pack ordinal or
@@ -879,7 +886,7 @@ impl<S: PackSource> RangePackSet<S> {
         let Some(location) = self.locate(id, control)? else {
             return Ok(None);
         };
-        self.prepare(
+        let plan = self.prepare(
             location,
             control,
             self.limits,
@@ -897,10 +904,27 @@ impl<S: PackSource> RangePackSet<S> {
         )?;
         let base = match entry.header {
             gix_pack::data::entry::Header::RefDelta { base_id } => Some(base_id),
-            gix_pack::data::entry::Header::OfsDelta { .. } => Some(
-                self.frame(self.base(location, &entry, control)?, control)?
-                    .id,
-            ),
+            gix_pack::data::entry::Header::OfsDelta { .. } => {
+                let base = self.frame(self.base(location, &entry, control)?, control)?;
+                // Output uses REF and one first-match encoding per OID. Replacing
+                // a local OFS base by a different delta can splice two valid
+                // physical chains into a cycle or exceed the checked depth.
+                // A full duplicate only shortens the chain; otherwise decline
+                // reuse so the writer reconstructs this entry under normal limits.
+                if location.pack != 0 {
+                    let winner = self
+                        .locate(&base.id, control)?
+                        .ok_or_else(|| invalid("missing output delta base"))?;
+                    if winner != base.location {
+                        self.authenticate_pack(winner.pack, control)?;
+                        let first = self.entry(self.frame(winner, control)?, control)?;
+                        if !first.header.is_base() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Some(base.id)
+            }
             _ => None,
         };
         control.check()?;
@@ -909,6 +933,7 @@ impl<S: PackSource> RangePackSet<S> {
             entry,
             base,
             bytes,
+            plan,
         }))
     }
 
@@ -991,9 +1016,7 @@ impl<S: PackSource> RangePackSet<S> {
         entry: &gix_pack::data::Entry,
         control: &Control,
     ) -> Result<(u64, u64)> {
-        let _workspace = self
-            .budget
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
+        let _workspace = self.runtime.inflate_workspace(control)?;
         let mut decoder = gix_zlib::Decompress::default();
         let mut output = [0; 32];
         let mut input = [0; 32 * 1024];
@@ -1216,7 +1239,7 @@ impl<S: PackSource> RangePackSet<S> {
         if length > max_compressed {
             return Err(invalid("range-backed physical entry byte limit exceeded"));
         }
-        let mut input = self.budget.buffer(length)?;
+        let mut input = self.runtime.required_buffer(length, control)?;
         input.resize_controlled(length, 0, control)?;
         self.source.read_exact(
             frame.location.pack,
@@ -1276,11 +1299,9 @@ impl<S: PackSource> RangePackSet<S> {
         if &actual != entry {
             return Err(invalid("immutable range-backed entry header changed"));
         }
-        let mut output = self.budget.buffer(size)?;
+        let mut output = self.runtime.required_buffer(size, control)?;
         output.resize_controlled(size, 0, control)?;
-        let _workspace = self
-            .budget
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
+        let _workspace = self.runtime.inflate_workspace(control)?;
         let header = usize::try_from(entry.data_offset - frame.location.offset)?;
         let (status, consumed, produced) = gix_zlib::Inflate::default().once_controlled(
             &input.as_slice()[header..],
@@ -1390,7 +1411,7 @@ impl<S: PackSource> RangePackSet<S> {
                 return Err(invalid("range-backed delta base size mismatch"));
             }
             let kind = base.header().kind;
-            let mut data = self.budget.buffer(size)?;
+            let mut data = self.runtime.required_buffer(size, control)?;
             data.resize_controlled(size, 0, control)?;
             gix_pack::data::delta::reconstruct_controlled(
                 base.as_slice(),
@@ -1619,6 +1640,14 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
         &self.identity
     }
     fn transfer_header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
+        self.transfer_header_with_limits(id, control, self.limits)
+    }
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        limits: ReadLimits,
+    ) -> Result<Option<gix_object::Header>> {
         // Never install a transfer-only plan as a pending decode or memo.
         drop(self.pending_read.take());
         let Some(location) = self.locate(id, control)? else {
@@ -1633,6 +1662,7 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
             PlanUse::TransferHeader,
             &mut [],
         )?;
+        plan.validate_transfer(limits)?;
         Ok(Some(plan.header))
     }
     fn header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
