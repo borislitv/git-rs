@@ -287,6 +287,45 @@ fn a_foreign_shallow_boundary_does_not_prevent_fetching_a_new_history() -> Resul
 }
 
 #[test]
+fn relative_deepen_without_a_visible_frontier_keeps_complete_history() -> Result<()> {
+    for version in [Version::V0, Version::V1, Version::V2] {
+        for foreign in [false, true] {
+            let mut f = Fixture::new(version);
+            let mut args = Vec::new();
+            if foreign {
+                args.push(format!("shallow {}\n", "a".repeat(40)));
+            }
+            args.push("deepen 1\n".to_owned());
+            let mut request = if version == Version::V2 {
+                let mut wire = packet("command=fetch\n");
+                wire.extend(b"0001");
+                wire.extend(packet(&format!("want {}\n", f.tip)));
+                wire.extend(packet("deepen-relative\n"));
+                for arg in &args {
+                    wire.extend(packet(arg));
+                }
+                wire
+            } else {
+                f.request("shallow deepen-relative", &args)
+            };
+            request.extend(packet(&format!("have {}\n", f.middle)));
+            request.extend(packet("done\n"));
+            if version == Version::V2 {
+                request.extend(b"0000");
+            }
+            let mut output = Vec::new();
+            f.upload.run(&mut Cursor::new(request), &mut output, true)?;
+            let start = output.windows(4).position(|w| w == b"PACK").unwrap();
+            // The common parent already includes the root and shared tree.
+            assert!(!output[..start].windows(8).any(|w| w == b"shallow "));
+            assert_eq!(&output[start + 8..start + 12], &1u32.to_be_bytes());
+            f.assert_released();
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn deepen_since_accepts_post_2038_times_but_depth_stays_bounded() {
     let mut f = Fixture::new(Version::V1);
     for (argument, ok) in [

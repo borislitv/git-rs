@@ -392,7 +392,9 @@ impl<G> PackSet<G> {
                 return Ok(Some(VerifiedObject::from_cached(pin)));
             }
         }
-        let mut prepared = Prepared::new(budget, limits.max_delta_depth)?;
+        let mut prepared = Runtime::required(self.runtime.as_deref(), control, || {
+            Prepared::new(budget, limits.max_delta_depth)
+        })?;
         // The temporary inflaters in preflight do not overlap one another or
         // the root decoder. Admit one slot for this whole cold operation;
         // memo and body hits above require no codec.
@@ -520,7 +522,9 @@ impl<G> PackSet<G> {
                     workspace: size,
                 }
             } else {
-                let mut instructions = AdmittedVec::new(budget, size)?;
+                let mut instructions = Runtime::required(self.runtime.as_deref(), control, || {
+                    AdmittedVec::new(budget, size)
+                })?;
                 instructions.resize(size, control)?;
                 let source = bundle
                     .pack

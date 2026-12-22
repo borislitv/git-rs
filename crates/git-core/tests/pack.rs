@@ -704,6 +704,44 @@ fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<(
 }
 
 #[test]
+fn duplicate_delta_with_the_same_chain_preserves_transfer_only_reuse() -> CoreResult<()> {
+    let dir = Directory::new();
+    let [a, b, c] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
+    let full = full_hello();
+    let first = ofs_delta(full.len(), 5, 6);
+    let next = ofs_delta(first.len(), 6, 7);
+    let entries = [(a, full), (b, first), (c, next)];
+    let short = dir.write("short", &entries[..2]);
+    let long = dir.write("long", &entries);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let budget = CapacityBudget::new(8 << 20);
+    // Both B encodings have the same plan. C fits transfer (26) but not
+    // reconstruction (30), so falling back would reject a complete pack.
+    let limits = ReadLimits {
+        max_decode_bytes: 26,
+        max_delta_depth: 2,
+        ..ReadLimits::default()
+    };
+    let write = |paths: &[std::path::PathBuf]| -> CoreResult<Vec<u8>> {
+        let session = TestCatalog::from_files(paths)?.open(
+            &control,
+            &budget,
+            limits,
+            limits,
+            DecoderOptions::default(),
+        )?;
+        let selected = session.select_objects([a, b, c], None, &[])?;
+        let mut output = Vec::new();
+        session.write_pack(&selected, &mut output, Default::default())?;
+        Ok(output)
+    };
+    let expected = write(std::slice::from_ref(&long))?;
+    assert_eq!(write(&[short, long])?, expected);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn packed_receive_rechecks_leaf_plans_for_the_semantic_session() -> CoreResult<()> {
     use git_rs_core::receive::{
         CommandBatch, CommandLimits, ReceiveLimits, ReceiveSession, RefSnapshot,
@@ -2975,6 +3013,52 @@ fn cold_mapped_decode_can_reclaim_only_its_own_newly_published_body() -> CoreRes
         drop((object, packs));
         assert_eq!(budget.used(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn mapped_workspace_reclaims_only_an_unpinned_cached_base() -> CoreResult<()> {
+    const SIZE: usize = 1 << 20;
+    let dir = Directory::new();
+    let bytes = vec![b'x'; SIZE];
+    let base = blob(&bytes);
+    let full = compressed_full_blob(&bytes);
+    let target = blob(b"x");
+    let mut delta = Vec::new();
+    gix_pack::data::entry::Header::OfsDelta {
+        base_distance: full.len() as u64,
+    }
+    .write_to(6, &mut delta)?;
+    // 1 MiB -> 1 byte; copy offset zero, length one.
+    delta.extend(compressed(&[0x80, 0x80, 0x40, 1, 0x90, 1]));
+    let index = dir.write("shrinking", &[(base, full), (target, delta)]);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits::default();
+    let budget = CapacityBudget::new(INFLATE + 2 * SIZE + SIZE / 2);
+    let options = DecoderOptions {
+        cache_slots: 1,
+        cache_bytes: SIZE,
+        max_cache_entry_bytes: SIZE,
+        ..DecoderOptions::default()
+    };
+    let packs = dir.open_cached([index], &control, &budget, limits, options);
+    let pinned = packs
+        .decode_verified(&base, &control, &budget, limits)?
+        .unwrap();
+    assert_eq!(packs.cache_stats(&control)?.entries, 1);
+    let error = packs
+        .decode(&target, &control, &budget, limits)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<git_rs_core::CapacityError>(),
+        Some(&git_rs_core::CapacityError::Exhausted)
+    );
+    assert_eq!(pinned.as_slice(), bytes);
+    drop(pinned);
+    let value = packs.decode(&target, &control, &budget, limits)?.unwrap();
+    assert_eq!(value.data.as_slice(), b"x");
+    drop((value, packs));
+    assert_eq!(budget.used(), 0);
     Ok(())
 }
 

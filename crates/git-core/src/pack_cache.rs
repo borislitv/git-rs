@@ -472,27 +472,34 @@ impl Runtime {
     /// Mandatory decode work may reclaim unpinned optional bodies. This also
     /// covers preflight on a retry after an external reader drops its pin.
     /// Never retry allocator or cancellation errors.
-    fn required<T>(
-        &self,
+    pub(super) fn required<T>(
+        runtime: Option<&Self>,
         control: &Control,
-        allocate: impl Fn(&CapacityBudget) -> std::result::Result<T, CapacityError>,
+        allocate: impl Fn() -> Result<T>,
     ) -> Result<T> {
-        let mut remaining = self.options.cache_slots;
+        let Some(runtime) = runtime else {
+            return allocate();
+        };
+        let mut remaining = runtime.options.cache_slots;
         loop {
             control.check()?;
-            match allocate(&self.budget) {
+            match allocate() {
                 Ok(buffer) => return Ok(buffer),
-                Err(CapacityError::Exhausted) if remaining > 0 => {
+                Err(error)
+                    if remaining > 0
+                        && error.downcast_ref::<CapacityError>()
+                            == Some(&CapacityError::Exhausted) =>
+                {
                     remaining -= 1;
-                    if !self.evict_one(&|| {
+                    if !runtime.evict_one(&|| {
                         control
                             .check()
                             .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
                     })? {
-                        return Err(CapacityError::Exhausted.into());
+                        return Err(error);
                     }
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -502,12 +509,14 @@ impl Runtime {
         bytes: usize,
         control: &Control,
     ) -> Result<CapacityBuffer> {
-        self.required(control, |budget| budget.buffer(bytes))
+        Self::required(Some(self), control, || Ok(self.budget.buffer(bytes)?))
     }
 
     pub(super) fn inflate_workspace(&self, control: &Control) -> Result<CapacityReservation> {
-        self.required(control, |budget| {
-            budget.reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)
+        Self::required(Some(self), control, || {
+            Ok(self
+                .budget
+                .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?)
         })
     }
 
@@ -903,7 +912,9 @@ impl Workspace {
             .as_ref()
             .is_none_or(|buffer| buffer.capacity() < needed)
         {
-            let replacement = AdmittedVec::new(budget, needed)?;
+            let replacement = Runtime::required(runtime.map(Arc::as_ref), control, || {
+                AdmittedVec::new(budget, needed)
+            })?;
             owner.buffer = Some(replacement);
         }
         owner.buffer().resize(0, control)?;

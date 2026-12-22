@@ -886,6 +886,7 @@ impl<S: PackSource> RangePackSet<S> {
         let Some(location) = self.locate(id, control)? else {
             return Ok(None);
         };
+        let mut chain = [None, None];
         let plan = self.prepare(
             location,
             control,
@@ -893,37 +894,53 @@ impl<S: PackSource> RangePackSet<S> {
             &mut [None; 65],
             0,
             PlanUse::AuthenticatedCopy,
-            &mut [],
+            &mut chain,
         )?;
-        let frame = self.frame(location, control)?;
-        let bytes = self.authenticated_bytes(frame, control)?;
+        let [Some(root), parent] = chain else {
+            return Err(invalid("missing authenticated entry plan"));
+        };
+        let bytes = self.authenticated_bytes(root.frame, control)?;
         let entry = gix_pack::data::Entry::from_bytes(
             bytes.as_slice(),
             location.offset,
             self.identity.object_hash,
         )?;
+        if entry != root.entry {
+            return Err(invalid("authenticated entry header changed"));
+        }
         let base = match entry.header {
             gix_pack::data::entry::Header::RefDelta { base_id } => Some(base_id),
             gix_pack::data::entry::Header::OfsDelta { .. } => {
-                let base = self.frame(self.base(location, &entry, control)?, control)?;
-                // Output uses REF and one first-match encoding per OID. Replacing
-                // a local OFS base by a different delta can splice two valid
-                // physical chains into a cycle or exceed the checked depth.
-                // A full duplicate only shortens the chain; otherwise decline
-                // reuse so the writer reconstructs this entry under normal limits.
+                let base = parent.ok_or_else(|| invalid("missing authenticated base plan"))?;
+                // Output uses REF and the first encoding of each OID. Keep
+                // depth strictly decreasing along each substituted edge, and
+                // never increase either component of the checked workspace.
+                // This permits equivalent duplicate deltas without splicing
+                // two physically valid chains into a cycle or a longer chain.
                 if location.pack != 0 {
                     let winner = self
-                        .locate(&base.id, control)?
+                        .locate(&base.frame.id, control)?
                         .ok_or_else(|| invalid("missing output delta base"))?;
-                    if winner != base.location {
-                        self.authenticate_pack(winner.pack, control)?;
-                        let first = self.entry(self.frame(winner, control)?, control)?;
-                        if !first.header.is_base() {
+                    if winner != base.frame.location {
+                        let first = self.prepare(
+                            winner,
+                            control,
+                            self.limits,
+                            &mut [None; 65],
+                            0,
+                            PlanUse::AuthenticatedCopy,
+                            &mut [],
+                        )?;
+                        if first.header != base.plan.header
+                            || first.depth > base.plan.depth
+                            || first.max_object > base.plan.max_object
+                            || first.instructions > base.plan.instructions
+                        {
                             return Ok(None);
                         }
                     }
                 }
-                Some(base.id)
+                Some(base.frame.id)
             }
             _ => None,
         };

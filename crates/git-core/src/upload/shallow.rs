@@ -66,7 +66,10 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     let mut desired = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut added = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut removed = ChargedVec::new(snapshot.capacity.clone(), max)?;
-    if !request.deepening() {
+    // Relative depth counts from an existing frontier. If none of the
+    // client's shallow commits are visible, there is nothing to extend. An
+    // absolute depth here would cut off history the client already has.
+    if !request.deepening() || (request.relative && client.iter().next().is_none()) {
         for id in client.iter() {
             desired.push(*id, &snapshot.control)?;
         }
@@ -103,8 +106,7 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     let mut included = Set::new(snapshot.capacity.clone(), max)?;
     let mut ordered = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut pending = ChargedVec::new(snapshot.capacity.clone(), snapshot.limits.max_graph_edges)?;
-    let relative = request.relative && client.iter().next().is_some();
-    if relative {
+    if request.relative {
         // First retain the client's existing history up to its old frontier.
         // Then count only additional parent steps from that frontier. This avoids
         // making merge paths depend on an arbitrary first DFS visit or timestamp.
