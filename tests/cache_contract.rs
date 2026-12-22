@@ -6,8 +6,8 @@ mod pg_support;
 use git_rs::{
     Result,
     derived_cache::{
-        Access, ArtifactKey, CacheConfig, CacheMaintenance, Coordinator, DerivedCache, KeyParts,
-        Lookup,
+        Access, ArtifactKey, BlameBuilds, BuildLimits, CacheConfig, CacheMaintenance, Coordinator,
+        DerivedCache, KeyParts, Lookup,
     },
     invalid,
     process::Operation,
@@ -244,6 +244,30 @@ fn payload_and_namespace_quotas_leave_source_operations_usable() {
         c.namespace_bytes = 32768;
         let cache = cache(&c);
         let access = access();
+        let admin = pg_support::Admin::new();
+        let ns = &c.namespace;
+        for field in ["rows", "bytes", "persistent"] {
+            let mut other = c.clone();
+            match field {
+                "rows" => other.namespace_rows += 1,
+                "bytes" => other.namespace_bytes += 1,
+                _ => other.persistent = true,
+            }
+            let reopened = DerivedCache::open(other).unwrap();
+            assert!(reopened.get_or_claim(&key(field), access.clone()).is_err());
+            assert!(
+                BlameBuilds::new(&reopened)
+                    .claim(&key(field), access.clone(), BuildLimits::default())
+                    .is_err()
+            );
+            assert!(CacheMaintenance::new(&reopened).claim().is_err());
+        }
+        assert_eq!(
+            admin.scalar(&format!(
+                "SELECT count(*)::text FROM git_rs_cache.jobs WHERE namespace='{ns}'"
+            )),
+            "0"
+        );
         let first = key("first");
         let owner = claim(&cache, &first, access.clone());
         assert!(
@@ -256,6 +280,33 @@ fn payload_and_namespace_quotas_leave_source_operations_usable() {
                 .publish(&owner, access.as_ref(), &vec![1; 32768])
                 .unwrap()
         );
+        let stored = format!(
+            "SELECT d.payload::text FROM git_rs_cache.directory d JOIN git_rs_cache.payloads p
+             ON p.namespace=d.namespace AND p.id=d.payload WHERE d.namespace='{ns}'
+             AND d.state='ready' AND p.encoding='zstd-v1'"
+        );
+        let original = admin.scalar(&stored);
+        let mut tight = c.clone();
+        tight.memory_bytes = 6 * tight.max_payload_bytes + 65536; // below zstd workspace
+        let reader = DerivedCache::open(tight).unwrap();
+        assert!(
+            reader
+                .get_verified(&first, access.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reader.allocated(), 0);
+        let coordinator = Coordinator::new(reader.clone(), 1).unwrap();
+        let local = Operation::new(3)
+            .enter(|| {
+                coordinator.get_or_compute(first.clone(), access.clone(), |_| Ok(vec![1; 32768]))
+            })
+            .unwrap();
+        assert!(local.identity().is_none(), "local fallback is not a PG hit");
+        drop((local, coordinator));
+        assert_eq!(reader.allocated(), 0);
+        assert_eq!(admin.scalar(&stored), original);
+        drop(reader);
         let next = claim(&cache, &key("next"), access.clone());
         assert!(
             cache
@@ -279,6 +330,12 @@ fn payload_and_namespace_quotas_leave_source_operations_usable() {
                 .refs
                 .is_empty()
         );
+        drop((owner, next, cache));
+        let mut history = c.clone();
+        history.persistent = true;
+        DerivedCache::open(history).unwrap().migrate().unwrap();
+        let stale = DerivedCache::open(c).unwrap();
+        assert!(stale.get_verified(&first, pg_support::authority()).is_err());
     });
 }
 

@@ -72,6 +72,7 @@ impl BlameBuilds {
         process::remaining()?;
         limits.validate()?;
         access.check(key)?;
+        self.cache.inner.ensure_policy()?;
         let c = &self.cache.inner.config;
         let token = config::identifier()?;
         let started = Instant::now();

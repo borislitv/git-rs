@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -29,16 +30,25 @@ class Initial(Fixture):
         return int(self.admin("SELECT count(*) FROM git_rs.fixture_warm_quantum;"))
 
     @contextmanager
-    def child(self):
-        with subprocess.Popen([self.cli, "warm-reconcile", "--once"], env=self.warmer,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, start_new_session=True) as child:
+    def child(self, label):
+        log = self.directory / f"initial-{label}.log"
+        with log.open("xb") as output, subprocess.Popen(
+                [self.cli, "warm-reconcile", "--once"], env=self.warmer, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=output, start_new_session=True) as child:
             try:
-                yield child
+                yield child, log
             finally:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait(timeout=5)
+
+    @staticmethod
+    def failed(child, log, timeout, reason):
+        require(child.wait(timeout=timeout) == 1, f"{log.name}: expected CLI exit 1")
+        lines = log.read_bytes().splitlines()
+        failures = [line for line in lines if line.startswith(b"initial_warm_failed:")]
+        require(failures == [b"initial_warm_failed: " + reason], f"{log.name}: wrong initial failure")
+        return lines
 
     def between(self, child, expected):
         def released():
@@ -133,22 +143,22 @@ class Initial(Fixture):
 
         self.audit()
         require(len(os.sched_getaffinity(0)) >= lanes, "initial runtime fixture lacks its allotted CPUs")
-        self.warmer.update(GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_WARM_JOB_SECONDS="4",
+        self.warmer.update(GIT_RS_DEBUG_TIMINGS="1", GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_WARM_JOB_SECONDS="4",
                            GIT_RS_WARM_INITIAL_SECONDS="60", GIT_RS_WARM_SEGMENT_EDGES="2",
                            GIT_RS_WARM_INITIAL_SEGMENTS="8", GIT_RS_WARM_QUANTUM_PAUSE_MS="5000")
         if lanes != 1:
             self.warmer["GIT_RS_WARM_INITIAL_LANES"] = str(lanes)
         self.foreground.update(GIT_RS_BLAME_RESOURCE_PROFILE="large-v1")
 
-        with self.child() as child:
+        with self.child("revoke") as (child, log):
             self.between(child, 1)
             self.grant("alice", "none")
-            require(child.wait(timeout=12) != 0, "revocation did not stop the aggregate run")
+            self.failed(child, log, 12, b"initial warm source unavailable between quanta")
         self.drain()
         require(self.count() == 1 and not self.bodies(), "revocation continued or published a stale prefix")
         self.grant("alice", "reader")
 
-        with self.child() as child:
+        with self.child("cancel") as (child, _):
             self.between(child, 2)
             child.terminate()
             require(child.wait(timeout=6) == -signal.SIGTERM, "worker did not terminate between quanta")
@@ -156,23 +166,31 @@ class Initial(Fixture):
         require(not self.bodies(), "cancelled partial run published")
 
         self.warmer["GIT_RS_WARM_INITIAL_MIB"] = "64"
-        with self.child() as child:
-            require(child.wait(timeout=10) != 0, "worker bypassed initial memory admission")
+        with self.child("memory") as (child, log):
+            self.failed(child, log, 10, b"capacity admission: Exhausted")
         require(self.count() == 2 and not self.bodies(), "admission failure acquired source or published")
         del self.warmer["GIT_RS_WARM_INITIAL_MIB"]
 
         self.warmer["GIT_RS_WARM_INITIAL_SEGMENTS"] = "1"
-        with self.child() as child:
-            require(child.wait(timeout=12) != 0, "segment exhaustion was reported as success")
+        with self.child("segments") as (child, log):
+            lines = self.failed(child, log, 12, b"initial warm segment count exhausted")
+            require(any(line.startswith(b"initial_warm_quantum index=1 ") and b" outcome=completed segments=1 " in line
+                        for line in lines), "segment limit reached without completing the first window")
         self.drain()
         require(self.count() == 3 and not self.bodies(), "segment limit did not stop before publication")
         self.warmer["GIT_RS_WARM_INITIAL_SEGMENTS"] = "8"
 
+        trace = self.directory / "initial-complete.log"
         started = time.monotonic()
-        self.once()
+        self.once(trace=trace)
         # Three 2-edge windows (the last reaches root), then finalization.
         # Each gap exceeds the producer deadline and owns no source lease.
-        quanta = (3 + lanes - 1) // lanes
+        plans = [int(n) for n in re.findall(rb"(?m)^initial_warm_plan indexed=false windows=(\d+) ", trace.read_bytes())]
+        require(plans, "missing initial warm plan; inspect initial-complete.log")
+        require(plans[0] == lanes, f"requested {lanes} lanes, worker planned {plans[0]}; check CPU quota and affinity")
+        expected_widths = [min(lanes, 3 - start) for start in range(0, 3, lanes)]
+        require(plans == expected_widths, "unexpected initial window plan for six edges")
+        quanta = len(expected_widths)
         require(self.count() == 3 + quanta + 1 and time.monotonic() - started >= 5 * quanta,
                 "worker did not finish in independent renewed quanta")
         bodies = self.bodies()
@@ -189,6 +207,7 @@ class Initial(Fixture):
         # separate pass with the ordinary fixture budget.
         self.evict()
         del self.warmer["GIT_RS_WARM_QUANTUM_PAUSE_MS"]
+        del self.warmer["GIT_RS_DEBUG_TIMINGS"]
         self.warmer["GIT_RS_WARM_JOB_SECONDS"] = "30"
         self.once()
         require(set(self.bodies()) == {("alice", tip)}, "map warm lost the ordinary body")

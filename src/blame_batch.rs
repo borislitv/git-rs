@@ -358,6 +358,8 @@ pub(crate) struct BatchSnapshot {
     _metadata: CapacityReservation,
     budget: CapacityBudget,
     occupied: usize,
+    // Count at installation, independent of subsequent in-memory eviction.
+    imported_mappings: usize,
     pub revision: u64,
     pub objects_reused: u64,
     pub mappings_inserted: u64,
@@ -375,6 +377,7 @@ impl BatchSnapshot {
             _metadata: charge,
             budget,
             occupied: HEADER + TRAILER,
+            imported_mappings: 0,
             revision: 0,
             objects_reused: 0,
             mappings_inserted: 0,
@@ -388,6 +391,9 @@ impl BatchSnapshot {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.records.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
     pub fn mapping_count(&self) -> usize {
         self.records
@@ -537,13 +543,31 @@ impl BatchSnapshot {
         drop(record); // free storage before its reservation is refunded
         self.revision = self.revision.saturating_add(1);
     }
+    fn local_records(&self) -> impl Iterator<Item = &Record> + Clone {
+        self.records.iter().filter(|record| !record.imported)
+    }
+
+    // A v1 frame has one owner. Do not trade a usable imported mapping set
+    // for an empty roll, streamed metadata alone, or a smaller local prefix.
+    pub(super) fn can_checkpoint(&self) -> bool {
+        if self.imported_mappings == 0 {
+            return self.local_records().next().is_some();
+        }
+        self.local_records()
+            .filter(|r| matches!(r.key, UnitKey::Mapping { .. }))
+            .count()
+            >= self.imported_mappings
+    }
+
     pub(super) fn encode(&self, scope: &Scope, control: &Control) -> Result<CapacityBuffer> {
         control.check()?;
+        // Loading or copying a record never transfers producer ownership.
+        // Size, count and write the very same local subset without staging it.
+        let records = self.local_records();
         let length = HEADER
             + TRAILER
-            + self
-                .records
-                .iter()
+            + records
+                .clone()
                 .map(|r| RECORD_HEADER + r.bytes.as_slice().len())
                 .sum::<usize>();
         if length > WORK_BYTES {
@@ -559,9 +583,9 @@ impl BatchSnapshot {
         out[80..116].copy_from_slice(&scope.writer.writer);
         out[116..148].copy_from_slice(&scope.producer);
         out[148..180].copy_from_slice(&scope.options);
-        out[180..184].copy_from_slice(&(self.records.len() as u32).to_le_bytes());
+        out[180..184].copy_from_slice(&(records.clone().count() as u32).to_le_bytes());
         let mut offset = HEADER;
-        for record in &self.records {
+        for record in records {
             control.check()?;
             let data = record.bytes.as_slice();
             out[offset..offset + KEY_BYTES].copy_from_slice(&record.key.wire());
@@ -655,7 +679,8 @@ impl BatchSnapshot {
                 used: false,
             });
         }
-        if reader.remaining != TRAILER || batch.mapping_count() > MAX_MAPPINGS {
+        batch.imported_mappings = batch.mapping_count();
+        if reader.remaining != TRAILER || batch.imported_mappings > MAX_MAPPINGS {
             return Err(invalid("incomplete/trailing workset records"));
         }
         control.check()?;

@@ -47,10 +47,6 @@ impl Postgres {
         Ok(Self { runtime, pool, tls })
     }
 
-    fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        self.run_before(Instant::now() + Duration::from_secs(10), work)
-    }
-
     fn run_before<T>(&self, deadline: Instant, work: impl Future<Output = Result<T>>) -> Result<T> {
         process::check_operation()?;
         let remaining = if process::Operation::current().is_some() {
@@ -94,7 +90,24 @@ impl Postgres {
         rows_limit: usize,
         bytes_limit: usize,
     ) -> Result<Vec<Row>> {
-        self.run(async {
+        self.query_before(
+            Instant::now() + Duration::from_secs(10),
+            sql,
+            params,
+            rows_limit,
+            bytes_limit,
+        )
+    }
+
+    pub fn query_before(
+        &self,
+        deadline: Instant,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        rows_limit: usize,
+        bytes_limit: usize,
+    ) -> Result<Vec<Row>> {
+        self.run_before(deadline, async {
             let connection = self.acquire().await?;
             let mut rows = Vec::new();
             let mut bytes = 0usize;
@@ -181,22 +194,22 @@ impl Postgres {
             } else {
                 0
             };
-            if version < CACHE_LAYOUT || persistent {
-                let scripts = [
-                    (version == 0, include_str!("../../migrations/cache/schema.sql")),
-                    (version < 2, include_str!("../../migrations/cache/blame_tables.sql")),
-                    (version < 3, include_str!("../../migrations/cache/retirement_index.sql")),
-                    (version < 4, include_str!("../../migrations/cache/payload_encoding.sql")),
-                    (true, "ALTER TABLE namespaces ALTER COLUMN max_bytes DROP NOT NULL, ALTER COLUMN max_rows DROP NOT NULL;"),
-                    (true, include_str!("../../migrations/cache/functions.sql")),
-                    (version != 0 && version < 4, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
-                        UPDATE schema_version SET version=4 WHERE singleton;
-                        ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=4);"),
-                ];
-                for (needed, sql) in scripts {
-                    if needed {
-                        connection.client().batch_execute(sql).await.map_err(sql_error)?;
-                    }
+            // Explicit cache-migrate refreshes the functions even on an
+            // existing bounded v4 installation, without repeating table DDL.
+            let scripts = [
+                (version == 0, include_str!("../../migrations/cache/schema.sql")),
+                (version < 2, include_str!("../../migrations/cache/blame_tables.sql")),
+                (version < 3, include_str!("../../migrations/cache/retirement_index.sql")),
+                (version < 4, include_str!("../../migrations/cache/payload_encoding.sql")),
+                (version < CACHE_LAYOUT || persistent, "ALTER TABLE namespaces ALTER COLUMN max_bytes DROP NOT NULL, ALTER COLUMN max_rows DROP NOT NULL;"),
+                (true, include_str!("../../migrations/cache/functions.sql")),
+                (version != 0 && version < 4, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
+                    UPDATE schema_version SET version=4 WHERE singleton;
+                    ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=4);"),
+            ];
+            for (needed, sql) in scripts {
+                if needed {
+                    connection.client().batch_execute(sql).await.map_err(sql_error)?;
                 }
             }
             connection

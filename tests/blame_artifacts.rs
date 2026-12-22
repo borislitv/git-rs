@@ -54,6 +54,17 @@ fn complete_manifest_reuses_verified_chunks_across_independent_cache_pools() {
         admin.sql("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog");
         assert_eq!(admin.scalar(&format!("SELECT (p.encoding='zstd-v1' AND p.object_key IS NULL AND p.stored_size<p.size AND p.size=524288 AND e.size=p.size AND e.digest=p.digest)::text FROM git_rs_cache.manifest_children e JOIN git_rs_cache.payloads p ON p.namespace=e.namespace AND p.id=e.child WHERE e.namespace='{}' AND e.ordinal=0", config.namespace)), "true", "compressible logical half-MiB chunk must fit default physical inline threshold");
         drop(chunks);
+        let mut small = config.clone();
+        small.max_payload_bytes = small.inline_bytes; // root fits, first child does not
+        let limited = DerivedCache::open(small).unwrap();
+        assert!(
+            BlameArtifacts::new(&limited)
+                .get_verified(&key, ArtifactKind::CompleteBody, authority())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(limited.allocated(), 0);
+        drop(limited);
         let independent = DerivedCache::open(config.clone()).unwrap();
         let complete = BlameArtifacts::new(&independent)
             .get_verified(&key, ArtifactKind::CompleteBody, authority())
@@ -119,6 +130,10 @@ fn corrupt_child_or_wrong_manifest_kind_never_returns_partial_success() {
         let admin = Admin::new();
         admin.sql(&format!("UPDATE git_rs_cache.payloads SET body=convert_to('wrong','UTF8') WHERE namespace='{namespace}' AND id IN (SELECT child FROM git_rs_cache.manifest_children WHERE namespace='{namespace}')"));
         assert!(artifacts.get_verified(&key, ArtifactKind::CompleteMappingBatch, authority()).unwrap().is_none());
+        let expired = admin.scalar(&format!(
+            "SELECT count(*)::text FROM git_rs_cache.directory WHERE namespace='{namespace}' AND state='expired'"
+        ));
+        assert_eq!(expired, "2", "corruption must expire the child and its root");
         assert!(artifacts.get_verified(&key, ArtifactKind::CompleteBody, authority()).unwrap().is_none());
     });
 }
@@ -332,18 +347,24 @@ fn final_publication_fence_rolls_back_ready_root_after_child_fk_lock_wait() {
     });
     let locker = Admin::new();
     let observer = Admin::new();
+    let locker_pid = locker.scalar("SELECT pg_backend_pid()::text");
     locker.sql(&format!("UPDATE git_rs_cache.blame_builds SET lease_until=clock_timestamp()+interval '500 milliseconds' WHERE namespace='{namespace}'"));
     locker.sql(&format!("BEGIN; SELECT p.id FROM git_rs_cache.payloads p JOIN git_rs_cache.build_chunks c ON c.namespace=p.namespace AND c.child=p.id WHERE p.namespace='{namespace}' FOR UPDATE OF p;"));
     let publication = std::thread::spawn(move || {
         Operation::new(5).enter(|| artifacts.publish(&build, ArtifactKind::CompleteBody, &chunks))
     });
-    observer.until("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='git-rs-cache' AND wait_event_type='Lock' AND wait_event='transactionid' AND query LIKE '%publish_manifest%')::text");
+    observer.until(&format!("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='git-rs-cache' AND wait_event_type='Lock' AND wait_event='transactionid' AND query LIKE '%publish_manifest_v4%' AND {locker_pid}=ANY(pg_blocking_pids(pid)))::text"));
+    assert_eq!(observer.scalar(&format!("SELECT (lease_until>clock_timestamp())::text FROM git_rs_cache.blame_builds WHERE namespace='{namespace}'")), "true", "the child FK wait must start under a live build");
     observer.until(&format!("SELECT (lease_until<=clock_timestamp())::text FROM git_rs_cache.blame_builds WHERE namespace='{namespace}'"));
     locker.sql("ROLLBACK");
-    let answer = publication.join().unwrap();
-    assert!(
-        !matches!(answer, Ok(true)),
-        "final publication fence must reject expiry after the actual child FK lock wait"
+    let error = publication
+        .join()
+        .unwrap()
+        .expect_err("the final publication fence must roll back the root");
+    assert_eq!(
+        error.to_string(),
+        "PostgreSQL operation failed (SQLSTATE P0001)",
+        "a lock timeout is not evidence of the final publication fence"
     );
     assert_eq!(
         observer.scalar(&format!(

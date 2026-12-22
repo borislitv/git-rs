@@ -1,7 +1,8 @@
 //! Complete, bounded artifacts. A checkpoint is reusable completed work, not a
 //! serialized suspended blame traversal or a claim that the core can resume it.
 use super::{
-    Access, ArtifactKey, BuildLease, Claim, Coordinator, DerivedCache, Payload, config, hash,
+    Access, ArtifactKey, BuildLease, Claim, Coordinator, Corrupt, DerivedCache, Payload, Read,
+    codec, config, corrupt, hash,
 };
 use crate::{Result, invalid, process};
 use std::{sync::Arc, time::Instant};
@@ -409,14 +410,27 @@ impl BlameArtifacts {
         }
         let load = || -> Result<CompleteArtifact> {
             let specs = root.with_bytes(|bytes| {
-                let (manifest, tag) = manifest_bytes(bytes, kind)?;
+                let (manifest, tag) = manifest_bytes(bytes, kind)
+                    .map_err(|_| corrupt("invalid complete-artifact manifest"))?;
                 if let Some(verify) = verify {
                     verify(
                         manifest,
-                        tag.ok_or_else(|| invalid("unsigned complete body"))?,
-                    )?;
+                        tag.ok_or_else(|| corrupt("unsigned complete body"))?,
+                    )
+                    .map_err(|error| {
+                        // WriterProof rejects a bad tag with InvalidData. A
+                        // stopped control or unavailable verifier is local.
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+                        {
+                            corrupt("complete body authentication failed")
+                        } else {
+                            error
+                        }
+                    })?;
                 }
-                decode(manifest, kind)
+                decode(manifest, kind).map_err(|_| corrupt("invalid complete-artifact descriptor"))
             })?;
             let mut chunks = Vec::with_capacity(specs.len());
             let mut total = 0;
@@ -430,7 +444,8 @@ impl BlameArtifacts {
                 "SELECT git_rs_cache.check_manifest($1::text::uuid,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5,$6,$7)",
                 &[&c.namespace, &c.owner, &root_hold.payload, &root_hold.reader, &kind.code(), &(specs.len() as i32), &expected_total], 1, 64)?;
             if !rows[0].try_get::<_, bool>(0)? {
-                return Err(invalid("complete manifest descriptor absent or expired"));
+                root_hold.check()?;
+                return Err(corrupt("complete manifest descriptor absent"));
             }
             for (ordinal, (size, digest)) in specs.iter().enumerate() {
                 process::check_operation()?;
@@ -441,17 +456,30 @@ impl BlameArtifacts {
                     &[&c.namespace, &c.owner, &root_hold.payload, &root_hold.reader, &(ordinal as i32), &reader,
                         &c.read_seconds, &(c.max_payload_bytes as i64), &(*size as i64), &&digest[..]], 1, 1024)?;
                 let child_key = key.body_chunk(digest);
+                if rows.is_empty() {
+                    root_hold.check()?;
+                    // The query filters both logical and stored sizes. A
+                    // smaller reader cannot prove the descriptor is wrong.
+                    if c.max_payload_bytes < codec::MAX_BYTES {
+                        return Err(invalid("manifest child unavailable at local limit"));
+                    }
+                }
                 let child_access: Arc<dyn Access> = Arc::new(ScopedAccess {
                     key: key.clone(),
                     source: access.clone(),
                 });
-                let mut chunk = self
-                    .cache
-                    .load_read(&child_key, child_access, reader, started, rows)?
-                    .ok_or_else(|| invalid("manifest child absent, retired or expired"))?;
+                let mut chunk =
+                    match self
+                        .cache
+                        .load_read(&child_key, child_access, reader, started, rows)?
+                    {
+                        Read::Hit(chunk) => chunk,
+                        Read::Miss => return Err(corrupt("manifest child missing or corrupt")),
+                        Read::Unavailable => return Err(invalid("manifest child unavailable")),
+                    };
                 chunk.with_bytes(|bytes| {
                     if bytes.len() != *size || hash(bytes)? != *digest {
-                        return Err(invalid("manifest child integrity mismatch"));
+                        return Err(corrupt("manifest child integrity mismatch"));
                     }
                     Ok(())
                 })?;
@@ -478,10 +506,12 @@ impl BlameArtifacts {
         };
         match load() {
             Ok(artifact) => Ok(Some(artifact)),
-            Err(_) => {
+            Err(error) => {
                 process::check_operation()?;
                 access.check(key)?;
-                if let Some(id) = root.identity() {
+                if error.is::<Corrupt>()
+                    && let Some(id) = root.identity()
+                {
                     let _ = self.cache.invalidate(key, id);
                 }
                 Ok(None)

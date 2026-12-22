@@ -670,6 +670,94 @@ fn real_cross_process_partial_checkpoint_reduces_actual_diff_work_and_import_fen
 
 #[test]
 #[ignore = "requires exclusively owned loopback PostgreSQL/S3 and private tmpfs"]
+fn map_capacity_retry_imports_one_checkpoint_across_both_attempts() {
+    use git_rs::blame::ResourceProfile;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Probe(Mutex<(Option<Phase>, Vec<Phase>)>);
+    impl Observer for Probe {
+        fn observe(&self, phase: Phase, _: &Control) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.1.push(phase);
+            if state.0 == Some(phase) {
+                state.0 = None;
+                return Err(git_rs_core::CapacityError::Exhausted.into());
+            }
+            Ok(())
+        }
+    }
+
+    let cfg = config();
+    let probe = Arc::new(Probe::default());
+    let blame = Blame::new_with_resource_profile(1, 0, ResourceProfile::LargeV1)
+        .unwrap()
+        .with_authenticated_cache_key(cfg.clone(), &[7; 32])
+        .unwrap()
+        .with_observer(probe.clone());
+    let fixture = source_support::Fixture::new(blame, 10);
+    let root = fixture.root.join("native");
+    // Too short to split: a cold producer always reaches the memo callbacks.
+    let tip = history(&root, 3, &fixture.commit);
+    let expected = native_porcelain(&root, &tip);
+    publish_history(&fixture, &tip);
+    let request = Request::parse(&tip, "path=file").unwrap();
+    let run = |fail| {
+        *probe.0.lock().unwrap() = (fail, Vec::new());
+        let Response::Complete(body) = Operation::new(30)
+            .enter(|| fixture.engine.blame(&fixture.slug, "bob", &request))
+            .unwrap()
+        else {
+            panic!("expected a complete attribution");
+        };
+        let stats = body.work_statistics().unwrap();
+        let mut bytes = Vec::new();
+        Operation::new(10)
+            .enter(|| body.write_to(&mut bytes))
+            .unwrap();
+        assert_eq!(bytes, expected);
+        drop(body);
+        wait_for(|| fixture.engine.blame.admitted() == 0 && fixture.leases() == 0);
+        let (pending, phases) = std::mem::take(&mut *probe.0.lock().unwrap());
+        assert!(pending.is_none(), "fault phase not reached: {phases:?}");
+        (phases, stats)
+    };
+    let (seed, _) = run(None);
+    assert!(seed.contains(&Phase::CheckpointPublished));
+    assert!(seed.contains(&Phase::CompletedMapPublished));
+    let admin = cache_support::Admin::new();
+    admin.sql("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog");
+    // Keep both the exact map and this generation's checkpoint live.
+    admin.sql(&format!(
+        "UPDATE git_rs_cache.directory d SET expires_at=clock_timestamp()-interval '1 second' \
+         FROM git_rs_cache.jobs j, git_rs_cache.manifest_roots m \
+         WHERE d.namespace='{}' AND j.namespace=d.namespace AND j.key_hash=d.key_hash \
+         AND d.namespace=m.namespace AND d.payload=m.payload AND m.kind=1 \
+         AND position(convert_to('complete-blame-v2','UTF8') in j.canonical)>0",
+        cfg.namespace
+    ));
+    for stop in [Phase::WorkSetPrepared, Phase::CheckpointInstalled] {
+        let (phases, stats) = run(Some(stop));
+        let count = |p| phases.iter().filter(|&&phase| phase == p).count();
+        assert_eq!(count(Phase::WorkSetPrepared), 2);
+        assert_eq!(count(Phase::CheckpointDecoded), 1);
+        assert_eq!(count(Phase::CheckpointImported), 1);
+        assert_eq!(count(Phase::CheckpointInstalled), 1);
+        assert_eq!(count(Phase::CompletedMapHit), 0);
+        assert_eq!(count(Phase::CheckpointPublished), 0);
+        if stop == Phase::WorkSetPrepared {
+            assert_eq!(count(Phase::SegmentPlanning), 0);
+            assert!(stats.imported_mapping_loads > 0 && stats.mapping_hits > 0);
+        } else {
+            assert_eq!(stats.imported_mapping_loads, 0);
+            assert_eq!(stats.imported_objects_reused, 0);
+            assert!(stats.fresh_mapping_computations > 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires exclusively owned loopback PostgreSQL/S3 and private tmpfs"]
 fn fresh_source_fence_after_successful_outer_consumption_still_prevents_installation() {
     let fixture = source_support::Fixture::new(Blame::default(), 10);
     let tip = history(&fixture.root.join("native"), 3, &fixture.commit);
@@ -828,7 +916,8 @@ impl HttpServer {
         (headers.starts_with("HTTP/1.1 200 ") && body.len() == length).then(|| body.to_owned())
     }
     fn value(&self, name: &str) -> u64 {
-        metric_value(&self.metrics().expect("fixture metrics unavailable"), name).unwrap_or(0)
+        metric_value(&self.metrics().expect("fixture metrics unavailable"), name)
+            .unwrap_or_else(|| panic!("missing or invalid fixture metric: {name}"))
     }
     fn receive_diagnostics(&self) -> String {
         use std::fmt::Write;

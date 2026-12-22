@@ -40,16 +40,20 @@ class PgProxy(socketserver.ThreadingTCPServer):
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
 
-    def arm(self, sql, kind):
+    def arm(self, sql, kind, *, skip=0):
         with self.lock:
             assert self.fault is None
             self.hit.clear()
             self.release.clear()
             self.fault = (sql, kind)
+            self.skip = skip
 
     def take(self, sql):
         with self.lock:
             if self.fault and self.fault[0] in sql:
+                if self.skip:
+                    self.skip -= 1
+                    return None
                 kind = self.fault[1]
                 self.fault = None
                 return kind
@@ -209,6 +213,10 @@ class ObjectConnection(http.server.BaseHTTPRequestHandler):
                     gated = True
             if gated and kind != "response":
                 self.server.hit.set()
+                if kind == "unavailable":
+                    self.send_error(503, "synthetic cache read unavailable")
+                    self.server.finished.set()
+                    return
                 if kind == "forbidden":
                     self.send_error(403, "synthetic cache delete permission denied")
                     self.server.finished.set()

@@ -8,7 +8,7 @@ use super::{
 use crate::{Result, invalid, process};
 use std::{error::Error, fmt, sync::Arc};
 
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MIN_COMPRESS_BYTES: usize = 4096;
 const MIN_SAVED_BYTES: usize = 128;
 pub(super) const STEP_BYTES: usize = 65536;
@@ -28,15 +28,20 @@ impl Encoding {
 }
 
 #[derive(Debug)]
-struct MetadataError(&'static str);
-impl fmt::Display for MetadataError {
+pub(super) struct Corrupt(String);
+impl fmt::Display for Corrupt {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "invalid cache encoding metadata: {}", self.0)
+        out.write_str(&self.0)
     }
 }
-impl Error for MetadataError {}
+impl Error for Corrupt {}
+// Only evidence about the stored representation permits shared invalidation.
+// Allocation, cancellation and unclassified native errors stay local.
+pub(super) fn corrupt(message: &str) -> Box<dyn Error + Send + Sync> {
+    Box::new(Corrupt(message.into()))
+}
 fn metadata_error(message: &'static str) -> Box<dyn Error + Send + Sync> {
-    Box::new(MetadataError(message))
+    corrupt(&format!("invalid cache encoding metadata: {message}"))
 }
 
 pub(super) struct Metadata {
@@ -64,8 +69,11 @@ impl Metadata {
         };
         let size = |value: i64| -> Result<usize> {
             let size = usize::try_from(value).map_err(|_| metadata_error("negative size"))?;
-            if size > limit || size > MAX_BYTES {
+            if size > MAX_BYTES {
                 return Err(metadata_error("size limit exceeded"));
+            }
+            if size > limit {
+                return Err(invalid("local cache payload limit exceeded"));
             }
             Ok(size)
         };
@@ -94,14 +102,14 @@ impl Metadata {
 
     pub fn verify_stored(&self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.stored_size || hash(bytes)? != self.stored_digest {
-            return Err(invalid("cache stored payload integrity mismatch"));
+            return Err(corrupt("cache stored payload integrity mismatch"));
         }
         Ok(())
     }
 
     pub fn verify_logical(&self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.logical_size || hash(bytes)? != self.logical_digest {
-            return Err(invalid("cache logical payload integrity mismatch"));
+            return Err(corrupt("cache logical payload integrity mismatch"));
         }
         Ok(())
     }
@@ -233,10 +241,10 @@ mod native {
         let header = match zstd_safe::get_frame_header(&bytes[..bytes.len().min(MAX_HEADER)]) {
             Ok(FrameHeaderStatus::Complete(header)) => header,
             Ok(FrameHeaderStatus::Incomplete { .. }) => {
-                return Err(invalid("cache zstd truncated frame header"));
+                return Err(corrupt("cache zstd truncated frame header"));
             }
             Err(code) => {
-                return Err(invalid(&format!(
+                return Err(corrupt(&format!(
                     "cache zstd frame header: {}",
                     zstd_safe::get_error_name(code),
                 )));
@@ -248,7 +256,7 @@ mod native {
             || header.dictID != 0
             || header.checksumFlag != 1
         {
-            return Err(invalid("cache zstd unsupported frame profile"));
+            return Err(corrupt("cache zstd unsupported frame profile"));
         }
         Ok(())
     }
@@ -385,7 +393,7 @@ mod native {
                 (native_result(result)?, input.pos, output.pos())
             };
             if at_limit && produced != 0 {
-                return Err(invalid("cache zstd decoded output limit exceeded"));
+                return Err(corrupt("cache zstd decoded output limit exceeded"));
             }
             consumed = consumed
                 .checked_add(read)
@@ -394,10 +402,10 @@ mod native {
             written = written
                 .checked_add(produced)
                 .filter(|size| *size <= logical_size)
-                .ok_or_else(|| invalid("cache zstd decoded output limit exceeded"))?;
+                .ok_or_else(|| corrupt("cache zstd decoded output limit exceeded"))?;
             if remaining == 0 {
                 if consumed != bytes.len() || written != logical_size {
-                    return Err(invalid(
+                    return Err(corrupt(
                         "cache zstd trailing bytes or decoded size mismatch",
                     ));
                 }
@@ -405,7 +413,7 @@ mod native {
                 return Ok(owner);
             }
             if read == 0 && produced == 0 {
-                return Err(invalid(if consumed == bytes.len() {
+                return Err(corrupt(if consumed == bytes.len() {
                     "cache zstd truncated frame"
                 } else {
                     "cache zstd decoder made no progress"

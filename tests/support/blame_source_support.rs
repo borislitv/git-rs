@@ -12,7 +12,7 @@ use git_rs::{
 use std::{
     fs,
     io::Write,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -214,16 +214,22 @@ impl Fixture {
             .enter(|| metadata::grant(&self.slug, "alice", "bob", "reader", b"refs/"))
             .unwrap();
     }
-    pub fn source_files(&self) -> Vec<String> {
-        // Source reads must never materialize a request repository. Native
-        // producer files live only under the separate oracle directory.
-        fs::read_dir(&self.root)
+    pub fn source_files(&self) -> Vec<PathBuf> {
+        // The gate gives each exact test its own TMPDIR. Never enumerate a
+        // shared /tmp or change the environment of running worker threads.
+        let tmp = std::env::temp_dir();
+        let metadata = fs::symlink_metadata(&tmp).unwrap();
+        assert!(
+            tmp.is_absolute() && metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+            "run this exact test with a private empty TMPDIR"
+        );
+        assert_eq!(self.root.parent(), Some(tmp.as_path()));
+        let native = self.root.join("native");
+        fs::read_dir(tmp)
             .unwrap()
-            .filter_map(|entry| {
-                let entry = entry.unwrap();
-                let name = entry.file_name().into_string().unwrap();
-                (name != "native").then_some(name)
-            })
+            .chain(fs::read_dir(&self.root).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path != &self.root && path != &native)
             .collect()
     }
     pub fn put(&self, key: &str, path: &Path) {

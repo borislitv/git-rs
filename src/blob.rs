@@ -344,10 +344,12 @@ impl Store {
         Ok(pack)
     }
 
-    pub(crate) fn get_cache_bytes(&self, key: &str, size: usize) -> Result<Vec<u8>> {
+    /// None means a missing object or a complete size mismatch, never a
+    /// transport error, local cancellation or temporary service failure.
+    pub(crate) fn get_cache_bytes(&self, key: &str, size: usize) -> Result<Option<Vec<u8>>> {
         validate_key(key)?;
         let mut bytes = Vec::with_capacity(size);
-        self.request_memory(
+        let result = self.request_memory(
             reqwest::Method::GET,
             &format!("{}/{}/{}", self.endpoint, self.bucket, key),
             None,
@@ -356,11 +358,19 @@ impl Store {
             &mut bytes,
             size as u64,
             30,
-        )?;
-        if bytes.len() != size {
-            return Err(invalid("cache object size mismatch"));
+        );
+        match result {
+            Ok(()) => Ok((bytes.len() == size).then_some(bytes)),
+            Err(error)
+                if error.is::<transport::ResponseTooLarge>()
+                    || error
+                        .downcast_ref::<transport::Status>()
+                        .is_some_and(|status| status.0 == 404) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
-        Ok(bytes)
     }
 
     pub fn delete_retired(&self, key: &str) -> Result<()> {

@@ -605,7 +605,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION publish_v4(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,value bytea,seconds integer)
 RETURNS boolean LANGUAGE plpgsql AS $$
-DECLARE v payloads;
+DECLARE v payloads; finished jobs;
 BEGIN
     PERFORM guard(n,o);
     IF seconds NOT BETWEEN 1 AND 86400 THEN RAISE EXCEPTION 'invalid cache TTL'; END IF;
@@ -627,7 +627,16 @@ BEGIN
             WHERE ns.id=n AND ns.max_bytes IS NULL AND j.key_hash=k AND history_result(j.canonical,j.checkpoint_write)
         ) THEN 'infinity'::timestamptz ELSE clock_timestamp()+make_interval(secs=>seconds) END)
         ON CONFLICT(namespace,key_hash) DO UPDATE SET payload=excluded.payload,state='ready',expires_at=excluded.expires_at;
-    UPDATE jobs SET state='ready' WHERE namespace=n AND key_hash=k;
+    UPDATE jobs SET state='ready' WHERE namespace=n AND key_hash=k AND token=t AND generation=g AND state='computing'
+        RETURNING * INTO STRICT finished;
+    -- The directory upsert and the job transition can both wait. valid_job
+    -- requires 'computing', so fence the locked, just-finished row directly.
+    IF finished.build_key IS NOT NULL AND NOT valid_blame_build(n,finished.build_key,finished.build_token,finished.build_generation) THEN
+        RAISE EXCEPTION 'parent build expired during payload publication';
+    END IF;
+    IF finished.lease_until<=clock_timestamp() OR finished.hard_until<=clock_timestamp() THEN
+        RAISE EXCEPTION 'job expired during payload publication';
+    END IF;
     RETURN true;
 END $$;
 

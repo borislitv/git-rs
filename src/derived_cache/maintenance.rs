@@ -20,6 +20,7 @@ impl CacheMaintenance {
 
     pub fn claim(&self) -> Result<Option<MaintenanceLease>> {
         process::remaining()?;
+        self.cache.ensure_policy()?;
         let c = &self.cache.config;
         let token = super::config::identifier()?;
         let query = || {

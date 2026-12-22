@@ -44,6 +44,15 @@ impl std::fmt::Display for Status {
 }
 impl std::error::Error for Status {}
 
+#[derive(Debug)]
+pub(super) struct ResponseTooLarge;
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("S3 response length limit exceeded")
+    }
+}
+impl std::error::Error for ResponseTooLarge {}
+
 fn global() -> Result<&'static Transport> {
     static TRANSPORT: OnceLock<std::result::Result<Transport, String>> = OnceLock::new();
     TRANSPORT
@@ -336,7 +345,7 @@ impl Store {
                 return Err(Box::new(Status(response.status().as_u16())) as _);
             }
             if response.content_length().is_some_and(|size| size > limit) {
-                return Err(invalid("S3 response length limit exceeded"));
+                return Err(Box::new(ResponseTooLarge) as _);
             }
             let etag = response
                 .headers()
@@ -362,7 +371,7 @@ impl Store {
                 }
                 written = written.saturating_add(chunk.len() as u64);
                 if written > limit {
-                    return Err(invalid("S3 response length limit exceeded"));
+                    return Err(Box::new(ResponseTooLarge) as _);
                 }
                 for part in chunk.chunks(32 * 1024) {
                     process::check_operation()?;

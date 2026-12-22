@@ -287,16 +287,22 @@ fn queued_discard_reuses_root_admission_before_unrelated_running_work_finishes()
 
 #[test]
 fn started_observer_panic_keeps_root_admission_until_unused_capture_cleanup() {
-    struct Panics;
+    struct Panics(AtomicUsize);
     impl JobObserver for Panics {
-        fn observe(&self, _: &[u8], _: JobEvent, _: Instant) {
+        fn observe(&self, _: &[u8], event: JobEvent, _: Instant) {
+            if event == JobEvent::Started {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
             panic!("synthetic pre-prepare observer panic");
         }
     }
+    let observer = Arc::new(Panics(AtomicUsize::new(0)));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let calls = prepares.clone();
     let jobs = Arc::new(
         Jobs::<usize>::new(1, 0)
             .unwrap()
-            .with_observer(Arc::new(Panics)),
+            .with_observer(observer.clone()),
     );
     let cleanup_gate = Arc::new(Gate::default());
     let (started, started_rx) = mpsc::channel();
@@ -309,6 +315,7 @@ fn started_observer_panic_keeps_root_admission_until_unused_capture_cleanup() {
         Operation::new(6).enter(|| {
             requests.run(b"panic".to_vec(), 6, move |_, _| {
                 let _cleanup = cleanup;
+                calls.fetch_add(1, Ordering::AcqRel);
                 panic!("source acquired after observer failed");
             })
         })
@@ -322,6 +329,8 @@ fn started_observer_panic_keeps_root_admission_until_unused_capture_cleanup() {
     cleanup_gate.open();
     assert!(request.join().unwrap().is_err());
     until(|| jobs.admitted() == 0);
+    assert_eq!(observer.0.load(Ordering::Acquire), 1);
+    assert_eq!(prepares.load(Ordering::Acquire), 0);
     assert_eq!(jobs.waiters(), 0);
 }
 
@@ -818,6 +827,12 @@ fn owned_source_native_parity_lazy_selected_packs_and_batched_sql() {
     use git_rs::blame::{Blame, Response};
     let fixture = source_support::Fixture::new(Blame::default(), 1000);
     assert_ne!(fixture.selected, fixture.unrelated);
+    // Positive control in the engine's temp directory, outside the Git oracle.
+    assert!(fixture.source_files().is_empty());
+    let probe = fixture.root.with_extension("probe");
+    std::fs::create_dir(&probe).unwrap();
+    assert!(fixture.source_files().contains(&probe));
+    std::fs::remove_dir(probe).unwrap();
     // Keep index/header/trailer probes valid but damage every physical entry's
     // payload. Eager unrelated decoding/full-pack authentication must fail; lazy
     // selection must still return complete native-compatible attribution.
@@ -1332,11 +1347,11 @@ fn owned_source_http_blocked_output_keeps_hold_until_deadline_and_write_ack() {
     .unwrap();
     let mut reader = BufReader::new(client);
     let mut header = String::new();
+    let mut bounded = reader.by_ref().take(8192);
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        header.push_str(&line);
-        if line == "\r\n" {
+        let n = bounded.read_line(&mut header).unwrap();
+        assert!(n > 0, "premature EOF or oversized blame response header");
+        if n == 2 && header.ends_with("\r\n") {
             break;
         }
     }

@@ -57,7 +57,12 @@ def delay_first_exchange(env, check_renewal=None):
         thread.start()
         try:
             yield dict(env, **{key: f"http://127.0.0.1:{server.server_address[1]}"})
-            require(forwarded.is_set() and not errors, f"delayed cache exchange did not complete: {errors}")
+            require(forwarded.is_set() and not errors, "delayed cache exchange did not complete")
+        except RuntimeError as error:
+            # A failed probe also closes the socket and can fail the CLI first.
+            if errors:
+                raise RuntimeError(errors[0]) from error
+            raise
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -67,19 +72,31 @@ class LargeBody(Fixture):
     def assert_renewal(self):
         # Only the ordinary complete-body claim is eligible. Ignore the opaque
         # payload lease and optional map/seed rows.
-        def expiry():
-            return self.cache_sql("SELECT extract(epoch FROM max(lease_until))::numeric(20,6) "
+        def sample():
+            rows = self.cache_sql("SELECT encode(key_hash,'hex'),token,generation,hard_until,"
+                                  "(extract(epoch FROM lease_until)*1000000)::bigint,lease_until<hard_until "
                                   f"FROM git_rs_cache.blame_builds WHERE namespace='{self.namespace}' "
-                                  "AND position(convert_to('complete-blame-v2','UTF8') in canonical)>0;")
+                                  "AND lease_until>clock_timestamp() "
+                                  "AND position(convert_to('complete-blame-v2','UTF8') in canonical)>0;").splitlines()
+            require(len(rows) == 1, "expected one live signed body build during chunk I/O")
+            *attempt, expiry, room = rows[0].split("|")
+            return attempt, int(expiry), room == "t"
 
-        first = expiry()
-        require(bool(first), "no signed body build at first chunk exchange")
-        eventually(lambda: expiry() > first, "ordinary build lease did not renew during chunk I/O", seconds=3)
+        original, first, room = sample()
+        require(room, "body lease already at hard deadline; no measurable renewal headroom")
+
+        def advanced():
+            attempt, expiry, _ = sample()
+            require(attempt == original, "body build changed during blocked staging")
+            return expiry > first
+
+        eventually(advanced, "ordinary build lease did not renew during chunk I/O", seconds=3)
 
     def exercise(self):
         self.setup()
         settings = dict(GIT_RS_BLAME_RESOURCE_PROFILE="large-v1", GIT_RS_CACHE_MEMORY_BYTES=str(384 << 20))
-        self.warmer.update(settings)
+        # Leave headroom above the 15 s build lease even after attribution.
+        self.warmer.update(settings, GIT_RS_WARM_JOB_SECONDS="60")
         self.foreground.update(settings)
         self.prepare_client()
         with self.service("push", self.receive_args(), self.writer) as (health, listener):
@@ -90,7 +107,7 @@ class LargeBody(Fixture):
             self.drain()
         require(not self.bodies(), "cache must be cold before worker execution")
         with delay_first_exchange(self.warmer, self.assert_renewal) as self.warmer:
-            self.once()
+            self.once(seconds=70)
         warmed = self.bodies()
         require(set(warmed) == {("alice", tip)}, "delayed warm pass did not confirm the body")
         root = warmed["alice", tip][0]

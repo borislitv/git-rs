@@ -329,7 +329,7 @@ impl Checkpoints {
         budget: &CapacityBudget,
         control: &Control,
         observer: Option<Arc<dyn super::Observer>>,
-        reuse: bool,
+        allow_checkpoint: bool,
     ) -> Result<Self> {
         let scope = Scope {
             key: key.clone(),
@@ -347,7 +347,7 @@ impl Checkpoints {
         }
         let mut imported = None;
         let mut version = None;
-        let checkpoint = if reuse {
+        let checkpoint = if allow_checkpoint {
             optional_cache(control, || {
                 BlameArtifacts::new(&cache).get_checkpoint_verified(&key, access.clone())
             })?
@@ -378,7 +378,9 @@ impl Checkpoints {
             *work.lock().map_err(|_| invalid("blame workset poisoned"))? = candidate;
             super::observe(&observer, super::Phase::CheckpointInstalled, control)?;
         }
-        let build = if !reuse || control.remaining().as_secs() == 0 {
+        // A retry without a lookup owns no previous version. Keep its local
+        // memo usable, but never start a second checkpoint build or roll.
+        let build = if !allow_checkpoint || control.remaining().as_secs() == 0 {
             None
         } else {
             optional_cache(control, || {
@@ -458,7 +460,7 @@ impl Checkpoints {
                 .work
                 .lock()
                 .map_err(|_| invalid("blame workset poisoned"))?;
-            if batch.revision == self.saved_revision {
+            if batch.revision == self.saved_revision || !batch.can_checkpoint() {
                 return Ok(None);
             }
             Ok(Some((
