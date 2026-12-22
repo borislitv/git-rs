@@ -1,6 +1,20 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "adapterProcess": {
+      "type":"object", "additionalProperties":false, "required":["image"],
+      "properties":{
+        "image":{"type":"string","minLength":1},
+        "command":{"type":"array","items":{"type":"string"}},
+        "args":{"type":"array","items":{"type":"string"}},
+        "resources":{"type":"object"},
+        "volumeMounts":{"type":"array","items":{"type":"object","required":["name","mountPath"],
+          "additionalProperties":false,"properties":{
+            "name":{"type":"string","pattern":"^adapter-[a-z0-9-]+$"},
+            "mountPath":{"type":"string","pattern":"^/"},"readOnly":{"type":"boolean"}
+          }}}
+      }
+    },
     "intOrPercent": {"oneOf": [
       {"type": "integer", "minimum": 0},
       {"type": "string", "pattern": "^(100|[1-9]?[0-9])%$"}
@@ -139,11 +153,28 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "enabled": {"type": "boolean"},
+        "adapter": {"type":"object","additionalProperties":false,
+          "dependencies":{"init":["container"],"volumes":["container"]},
+          "properties":{
+            "container":{"$ref":"#/definitions/adapterProcess"},
+            "init":{"$ref":"#/definitions/adapterProcess"},
+            "volumes":{"type":"array","items":{"type":"object","required":["name"],
+              "additionalProperties":false,"properties":{
+                "name":{"type":"string","pattern":"^adapter-[a-z0-9-]+$"},
+                "emptyDir":{"type":"object","required":["sizeLimit"]},
+                "secret":{"type":"object","required":["secretName"]},
+                "configMap":{"type":"object","required":["name"]}
+              },"oneOf":[{"required":["emptyDir"]},{"required":["secret"]},{"required":["configMap"]}]}}
+          }},
         "hostKeysSecret": {"type": "string", "minLength": 1},
         "authorizedKeysSecret": {"type": "string", "minLength": 1},
         "authorizedKeysKey": {"type": "string", "minLength": 1},
         "resources": {"type": "object"}
       }
+    },
+    "anonymousHttp": {
+      "type":"object","additionalProperties":false,"required":["enabled","port"],
+      "properties":{"enabled":{"type":"boolean"},"port":{"type":"integer","minimum":1024,"maximum":65535}}
     },
     "http": {
       "type": "object", "additionalProperties": false,

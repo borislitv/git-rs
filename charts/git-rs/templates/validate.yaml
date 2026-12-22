@@ -57,6 +57,33 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- with .Values.ssh.adapter }}
+{{- if not (and $.Values.ssh.enabled .container) }}
+{{- fail "ssh.adapter requires ssh.enabled and a trusted container" }}
+{{- end }}
+{{- $volumes := dict }}
+{{- range .volumes }}
+{{- if hasKey $volumes .name }}{{ fail "duplicate ssh.adapter volume" }}{{ end }}
+{{- $_ := set $volumes .name true }}
+{{- end }}
+{{- range list .init .container }}
+{{- with . }}
+{{- range .volumeMounts }}
+{{- if not (hasKey $volumes .name) }}{{ fail "unknown ssh.adapter volume" }}{{ end }}
+{{- if or (eq .mountPath "/") (eq .mountPath "/run") (hasPrefix "/run/git-rs" .mountPath) }}{{ fail "reserved ssh.adapter mount path" }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.anonymousHttp.enabled }}
+{{- $port := int .Values.anonymousHttp.port }}
+{{- if or (eq $port 8081) (and .Values.ssh.enabled (or (eq $port 2222) (eq $port (int .Values.service.sshPort)))) (and .Values.http.enabled (eq $port (int .Values.http.port))) }}
+{{- fail "anonymousHttp.port must not collide with another listener or Service port" }}
+{{- end }}
+{{- if ne .Values.service.type "ClusterIP" }}
+{{- fail "anonymousHttp requires ClusterIP; route the upload-only port separately" }}
+{{- end }}
+{{- end }}
 {{- if .Values.http.enabled }}
 {{- $_ := required "http.credentialsSecret is required when HTTP is enabled" .Values.http.credentialsSecret }}
 {{- if eq (int .Values.http.port) 8081 }}

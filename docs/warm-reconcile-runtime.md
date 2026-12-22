@@ -132,7 +132,7 @@ extending time or signing incomplete work.
    ```
 
    Leave both application schemas absent. The script first creates the pre-warm v2 source
-   schema and an existing repository row, then calls `git-rs migrate`, grants the narrow warm
+   schema and an existing repository row, then migrates to v3, grants the narrow warm
    API, and reruns `migrate` to verify that it preserves both the existing repository and the
    grants. It uses the actual scoped login to list the configured slot and checks that it has
    no source table grants. The independent artifact DB is migrated with `git-rs cache-migrate`.
@@ -341,8 +341,9 @@ smaller of available parallelism, whole CPU units (minimum one), one lane per
 reduce concurrency and then window length under pressure and grow after fast batches.
 
 Upgrade the existing source schema with `git-rs migrate` and repeat `init-source`
-for the intended binding before switching the worker. The additive v2 migration
-uses the source schema lock. The old sweep is still the default. A worker polls
+for the intended binding before switching the worker. Follow the [layout 3
+upgrade](../OPERATIONS.md#source-layout-3). Direct and group grants are both
+effective; multiple grants do not duplicate heads. The old sweep is still the default. A worker polls
 the committed repository generation once per idle second and reconciles stable
 heads at `GIT_RS_WARM_INTERVAL_SECONDS`. One scheduling claim covers one repository
 for a login for up to 330 seconds, renewed before acquiring a new source hold.

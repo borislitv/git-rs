@@ -1,3 +1,5 @@
+{{- $adapter := .Values.ssh.adapter }}
+{{- $builtin := and .Values.ssh.enabled (not $adapter) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,9 +24,9 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or .Values.ssh.enabled .Values.podAnnotations }}
+      {{- if or $builtin .Values.podAnnotations }}
       annotations:
-        {{- if .Values.ssh.enabled }}
+        {{- if $builtin }}
         checksum/ssh-config: {{ include (print $.Template.BasePath "/ssh-config.yaml") . | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
@@ -75,7 +77,12 @@ spec:
               drop: [ALL]
           volumeMounts:
             - {name: bridge, mountPath: /run/git-rs}
-        {{- if .Values.ssh.enabled }}
+        {{- with $adapter.init }}
+        - name: ssh-adapter-init
+          securityContext: {{- include "ha.restricted" $ | nindent 12 }}
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if $builtin }}
         # fsGroup makes Secret files group-readable. OpenSSH requires a private
         # root-owned copy; keep that copy in RAM, inaccessible to the backend.
         - name: private-host-key
@@ -115,6 +122,10 @@ spec:
             - --http-credentials
             - /etc/git-rs/http/credentials
             {{- end }}
+            {{- if .Values.anonymousHttp.enabled }}
+            - --anonymous-http
+            - {{ printf "%s:%v" .Values.listenHost .Values.anonymousHttp.port | quote }}
+            {{- end }}
           securityContext:
             runAsUser: 10001
             runAsGroup: 10001
@@ -153,6 +164,9 @@ spec:
             {{- if .Values.http.enabled }}
             - {name: http, containerPort: {{ .Values.http.port }}}
             {{- end }}
+            {{- if .Values.anonymousHttp.enabled }}
+            - {name: http-anon, containerPort: {{ .Values.anonymousHttp.port }}}
+            {{- end }}
           startupProbe:
             httpGet: {path: /livez, port: health}
             periodSeconds: 2
@@ -177,7 +191,20 @@ spec:
             {{- if .Values.s3.caSecret }}
             - {name: s3-ca, mountPath: /etc/git-rs/s3-ca, readOnly: true}
             {{- end }}
-        {{- if .Values.ssh.enabled }}
+        {{- if $adapter.container }}
+        - name: ssh
+          securityContext: {{- include "ha.restricted" . | nindent 12 }}
+          {{- toYaml (omit $adapter.container "volumeMounts") | nindent 10 }}
+          ports:
+            - {name: ssh, containerPort: 2222}
+          readinessProbe:
+            tcpSocket: {port: ssh}
+          volumeMounts:
+            - {name: bridge, mountPath: /run/git-rs, readOnly: true}
+            {{- with $adapter.container.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- else if $builtin }}
         - name: ssh
           image: {{ include "git-rs.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -232,7 +259,10 @@ spec:
             items:
               - {key: {{ .Values.s3.caKey }}, path: ca.crt}
         {{- end }}
-        {{- if .Values.ssh.enabled }}
+        {{- with $adapter.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if $builtin }}
         - name: ssh-config
           configMap:
             name: {{ include "git-rs.fullname" . }}-ssh

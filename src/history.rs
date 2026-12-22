@@ -8,7 +8,7 @@ use crate::{
     engine::Engine,
     invalid,
     metadata::{self, Barrier, Pack, Snapshot, bytes, text},
-    object_source::{RangeStore, Source},
+    object_source::{RangeStore, Reader, Source},
     process,
     protocol::Oid,
 };
@@ -24,7 +24,7 @@ use std::{
 
 fn owner(snapshot: &Snapshot, principal: &str) -> Result<()> {
     let permission = metadata::sql(&format!(
-        "SELECT 1 FROM permissions WHERE repo_id={}::uuid AND principal={} AND role='owner';",
+        "SELECT 1 FROM permissions WHERE repo_id={}::uuid AND principal={} AND role='owner' LIMIT 1;",
         text(&snapshot.id),
         text(principal)
     ))?;
@@ -259,7 +259,12 @@ pub fn list_filtered(
     }
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire_snapshot(slug, principal, operation()?, admitted.budget())?;
+    let source = Source::acquire_snapshot(
+        slug,
+        Reader::Principal(principal),
+        operation()?,
+        admitted.budget(),
+    )?;
     let branch = branch.unwrap_or(&source.snapshot.default_ref);
     if !branch.starts_with(b"refs/heads/") {
         return Err(invalid("history requires a full branch ref"));
@@ -289,7 +294,12 @@ pub fn list_filtered(
 pub fn backup(engine: &Engine, slug: &str, principal: &str, destination: &Path) -> Result<()> {
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire_snapshot(slug, principal, operation()?, admitted.budget())?;
+    let source = Source::acquire_snapshot(
+        slug,
+        Reader::Principal(principal),
+        operation()?,
+        admitted.budget(),
+    )?;
     source.check()?;
     let job = Backup {
         file: PrivateBundle::create(destination)?,

@@ -591,7 +591,7 @@ def fault_cases(f, port, tip, tree, commands, gateway, commit_gateway):
                     report = raw_push(port, tip, [b"refs/heads/fence-old-oid"])
                     assert b"ok refs/heads/fence-old-oid" in report, report
                 elif fence == "acl":
-                    f.sql("UPDATE git_rs.permissions SET role='reader' WHERE principal='alice'")
+                    f.sql("UPDATE git_rs.acl_grants SET role='reader' WHERE principal='alice'")
                 elif fence == "epoch":
                     f.sql("UPDATE git_rs.repositories SET storage_epoch=storage_epoch+1 WHERE slug='team/project'")
                 else:
@@ -602,7 +602,7 @@ def fault_cases(f, port, tip, tree, commands, gateway, commit_gateway):
             status, report = future.result(timeout=20)
             assert b"ok refs/" not in report and authority(f) == before_release, (fence, status, report)
             if fence == "acl":
-                f.sql("UPDATE git_rs.permissions SET role='owner' WHERE principal='alice'")
+                f.sql("UPDATE git_rs.acl_grants SET role='owner' WHERE principal='alice'")
     f.results["publication_old_oid_acl_epoch_live_lease_fences"] = True
 
 
@@ -718,6 +718,9 @@ def staging_failures(f, gateway):
     slug = "team/incomplete"
     f.cli("create", slug, "alice")
     f.cli("grant", slug, "alice", "importer", "writer", "refs/tags/")
+    f.cli("access", "subject", "group", "group:stagers", "enabled")
+    f.cli("access", "member", "group:stagers", "importer", "add")
+    f.cli("access", "grant", slug, "alice", "group:stagers", "writer", "refs/heads/import/")
     repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/incomplete')"
     f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "multipart-bootstrap-v1"
     try:

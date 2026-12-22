@@ -767,7 +767,7 @@ def concurrent_reads(f, gateway, commits, writer_port):
         assert b"PACK" not in want(current)
         assert want(new_tip).startswith(b"0008NAK\nPACK")
 
-        revoke = ("DELETE FROM git_rs.permissions WHERE principal='snapshot-reader' "
+        revoke = ("DELETE FROM git_rs.acl_grants WHERE principal='snapshot-reader' "
                   "AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/snapshots')")
         gateway.arm("pause-get")
         with paused_request(lambda: f.cli("history", slug, "snapshot-reader", ok=False),
@@ -932,7 +932,7 @@ def backup_authority_test(f, gateway):
                              "--output", destination, ok=False)
         try:
             assert gateway.reached.wait(10), "backup did not reach its physical source GET"
-            f.sql("DELETE FROM git_rs.permissions WHERE principal='backup-reader'")
+            f.sql("DELETE FROM git_rs.acl_grants WHERE principal='backup-reader'")
         finally:
             gateway.reset()
         result = backup.result(timeout=15)

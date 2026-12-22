@@ -233,7 +233,7 @@ python3 examples/playground/playground.py up
 ```
 
 The next `up` applies the supported forward-only metadata migration before serving.
-Downgrading a schema-v2 database to an older schema-v1 runtime is unsupported.
+Downgrading a schema-v3 database to an older runtime is unsupported.
 This VM demo has no Kubernetes worker: `cleanup` jobs remain queued until an elected
 maintenance worker is configured separately.
 

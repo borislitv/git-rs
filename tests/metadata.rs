@@ -429,7 +429,11 @@ fn large_pack_catalog_remains_readable() {
             "1"
         );
         let slug = format!("metadata/packs-{}", git_rs::scratch::identifier().unwrap());
-        metadata::create(&slug, "alice").unwrap();
+        metadata::sql(&format!(
+            "WITH created AS (INSERT INTO repositories(id,slug) VALUES(gen_random_uuid(),{}) RETURNING id)
+             INSERT INTO permissions(repo_id,principal,role) SELECT id,'alice','owner' FROM created;",
+            metadata::text(&slug)
+        )).unwrap();
         let initial = metadata::snapshot(&slug, "alice", false).unwrap();
         // A catalog of small native packs from many prior pushes can exceed the
         // old wire cap while representing far less than the 12 GiB scratch limit.
@@ -448,7 +452,7 @@ fn large_pack_catalog_remains_readable() {
                 metadata::migrate().expect("oversized legacy data must not prevent migration");
                 assert_eq!(
                     metadata::sql("SELECT version FROM schema_version;").unwrap().trim(),
-                    "2"
+                    "3"
                 );
             }
             let snapshot = metadata::snapshot(&slug, "alice", false).unwrap();
@@ -717,22 +721,22 @@ fn migration_refreshes_historical_v2_catalog_guard_without_changing_data() {
             metadata::sql("SELECT version FROM schema_version;")
                 .unwrap()
                 .trim(),
-            "2"
+            "3"
         );
         assert_catalog_insert_guard(&snapshot.id, false);
         let before = publication_state(&snapshot.id);
         for _ in 0..2 {
-            metadata::migrate().expect("refresh an already-v2 installation");
+            metadata::migrate().expect("refresh an installation with the historical v2 guard");
             assert_eq!(
                 metadata::sql("SELECT version FROM schema_version;")
                     .unwrap()
                     .trim(),
-                "2"
+                "3"
             );
             assert_eq!(
                 publication_state(&snapshot.id),
                 before,
-                "v2 refresh must preserve all publication state"
+                "refresh must preserve all publication state"
             );
             assert_catalog_insert_guard(&snapshot.id, true);
             let after = metadata::snapshot(&slug, "alice", true).unwrap();
@@ -1356,6 +1360,61 @@ fn failed_late_catalog_query_never_returns_a_partial_snapshot() {
             .refs
             .is_empty()
     );
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn access_rechecks_membership_after_the_write_snapshot_and_fences_the_last_owner() {
+    process::Operation::new(60).enter(|| {
+        metadata::migrate().unwrap();
+        let repo = "access/private";
+        metadata::create(repo, "admin").unwrap();
+        let access = |args: &[&str]| {
+            git_rs::access::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+        };
+        access(&["subject", "group", "group:ops", "enabled"]).unwrap();
+        access(&["subject", "service", "bot", "enabled"]).unwrap();
+        access(&["member", "group:ops", "bot", "add"]).unwrap();
+        access(&["grant", repo, "admin", "group:ops", "owner", "refs/"]).unwrap();
+        access(&["grant", repo, "bot", "bot", "reader", "refs/"]).unwrap();
+        access(&["revoke", repo, "bot", "admin", "refs/"]).unwrap();
+        let remove = ["member", "group:ops", "bot", "remove"];
+        assert!(access(&remove).is_err());
+        assert!(access(&["subject", "group", "group:ops", "disabled"]).is_err());
+        assert!(access(&["subject", "service", "bot", "disabled"]).is_err());
+        access(&["grant", repo, "bot", "admin", "owner", "refs/"]).unwrap();
+        let (snapshot, lease) = metadata::leased_snapshot(repo, "bot", true).unwrap();
+        access(&remove).unwrap();
+        lease.check().unwrap();
+        assert!(metadata::snapshot(repo, "bot", false).is_ok());
+        assert!(metadata::snapshot(repo, "bot", true).is_err());
+        assert!(
+            metadata::publish(
+                &snapshot,
+                &lease,
+                &git_rs::scratch::identifier().unwrap(),
+                "bot",
+                &[catalog_update("test")],
+                &[true],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            metadata::snapshot(repo, "admin", true)
+                .unwrap()
+                .refs
+                .is_empty()
+        );
+        assert!(access(&["anonymous", repo, "bot", "on"]).is_err());
+        access(&["anonymous", repo, "admin", "on"]).unwrap();
+        for id in ["anonymous:", "group:ops", "anonymous", "git"] {
+            assert!(metadata::leased_snapshot(repo, id, false).is_err());
+        }
+        access(&["subject", "service", "bot", "disabled"]).unwrap();
+        assert!(metadata::snapshot(repo, "bot", false).is_err());
+        assert!(metadata::create("access/other", "bot").is_err());
+    });
 }
 
 #[test]

@@ -230,6 +230,7 @@ fn session_bounded(socket: &mut UnixStream, engine: &Engine) -> Result<()> {
         return Err(invalid("unsupported SSH bridge version"));
     }
     let principal = field(socket)?;
+    auth::principal(&principal)?;
     let slug = field(socket)?;
     let service = Service::parse(&field(socket)?)?;
     let protocol = field(socket)?;
@@ -258,6 +259,7 @@ fn session_bounded(socket: &mut UnixStream, engine: &Engine) -> Result<()> {
 enum HttpIdentity {
     Development(String),
     Basic(auth::HttpCredentials),
+    Anonymous,
 }
 
 fn serve(args: &[String]) -> Result<()> {
@@ -330,7 +332,16 @@ fn serve(args: &[String]) -> Result<()> {
     let development_http = args
         .iter()
         .any(|arg| arg == "--dev-http" || arg == "--dev-principal");
-    if production_http && development_http {
+    let anonymous = match args
+        .iter()
+        .filter(|arg| arg.as_str() == "--anonymous-http")
+        .count()
+    {
+        0 => None,
+        1 => Some((option(args, "--anonymous-http")?, HttpIdentity::Anonymous)),
+        _ => return Err(invalid("duplicate anonymous HTTP listener")),
+    };
+    if (production_http || anonymous.is_some()) && development_http {
         return Err(invalid(
             "production and development HTTP are mutually exclusive",
         ));
@@ -384,11 +395,12 @@ fn serve(args: &[String]) -> Result<()> {
     if let Ok(address) = option(args, "--health") {
         health(&address, engine.clone(), active.clone())?;
     }
-    if let Some((address, identity)) = http {
+    for (address, identity) in http.into_iter().chain(anonymous) {
         let http = TcpListener::bind(address)?;
         let label = match &identity {
             HttpIdentity::Development(_) => "development HTTP",
             HttpIdentity::Basic(_) => "HTTP",
+            HttpIdentity::Anonymous => "anonymous HTTP",
         };
         eprintln!("{label} {}", http.local_addr()?);
         let identity = Arc::new(identity);
@@ -412,6 +424,9 @@ fn serve(args: &[String]) -> Result<()> {
                                         }
                                         HttpIdentity::Basic(credentials) => {
                                             http::handle_authenticated(stream, &engine, credentials)
+                                        }
+                                        HttpIdentity::Anonymous => {
+                                            http::handle_anonymous(stream, &engine)
                                         }
                                     };
                                     if result.is_err() {
@@ -606,6 +621,7 @@ fn run() -> Result<()> {
         }
         Some("cache-migrate") if args.len() == 2 => git_rs::process::Operation::new(30)
             .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.migrate()),
+        Some("access") => git_rs::access::run(&args[2..]),
         Some("create") if args.len() == 4 => metadata::create(&args[2], &args[3]),
         Some("grant") if args.len() == 7 => {
             metadata::grant(&args[2], &args[3], &args[4], &args[5], args[6].as_bytes())
@@ -690,7 +706,7 @@ fn run() -> Result<()> {
             })
         }
         _ => Err(invalid(
-            "usage: git-rs serve --socket PATH [--http ADDRESS --http-credentials FILE | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | history REPO PRINCIPAL [--ref refs/heads/NAME] [--max-commits COUNT] [--path PATH] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
+            "usage: git-rs serve --socket PATH [[--http ADDRESS --http-credentials FILE] [--anonymous-http ADDRESS] | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | access COMMAND | history REPO PRINCIPAL [--ref refs/heads/NAME] [--max-commits COUNT] [--path PATH] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
         )),
     }
 }

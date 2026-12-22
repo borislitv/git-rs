@@ -10,7 +10,9 @@ GRANT EXECUTE ON FUNCTION git_rs.warm_slots(), git_rs.warm_acquire(integer,uuid,
 TO warm_fixture_a, warm_fixture_b;
 
 INSERT INTO git_rs.repositories(id,slug) VALUES ('ac000000-0000-0000-0000-000000000001','warm-example');
-INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES ('ac000000-0000-0000-0000-000000000001','warm-reader','reader');
+INSERT INTO git_rs.acl_subjects(id,kind) VALUES ('warm-reader','service'),('group:warmers','group');
+INSERT INTO git_rs.acl_members VALUES ('group:warmers','warm-reader');
+INSERT INTO git_rs.acl_grants(repo_id,principal,role) VALUES ('ac000000-0000-0000-0000-000000000001','group:warmers','reader');
 INSERT INTO git_rs.refs VALUES
     ('ac000000-0000-0000-0000-000000000001',convert_to('refs/heads/main','UTF8'),decode(repeat('11',20),'hex')),
     ('ac000000-0000-0000-0000-000000000001',convert_to('refs/heads/unconfigured','UTF8'),decode(repeat('22',20),'hex'));
@@ -81,7 +83,7 @@ DO $$ BEGIN
 END $$;
 
 RESET SESSION AUTHORIZATION;
-DELETE FROM git_rs.permissions WHERE repo_id='ac000000-0000-0000-0000-000000000001';
+DELETE FROM git_rs.acl_members WHERE group_id='group:warmers' AND principal='warm-reader';
 SET SESSION AUTHORIZATION warm_fixture_a;
 DO $$
 DECLARE hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';

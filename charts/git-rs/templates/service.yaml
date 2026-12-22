@@ -1,4 +1,4 @@
-{{- if or .Values.ssh.enabled .Values.http.enabled }}
+{{- if or .Values.ssh.enabled .Values.http.enabled .Values.anonymousHttp.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -24,5 +24,10 @@ spec:
     - name: http
       port: {{ .Values.http.port }}
       targetPort: http
+    {{- end }}
+    {{- if .Values.anonymousHttp.enabled }}
+    - name: http-anon
+      port: {{ .Values.anonymousHttp.port }}
+      targetPort: http-anon
     {{- end }}
 {{- end }}

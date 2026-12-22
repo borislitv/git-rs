@@ -338,7 +338,7 @@ pub fn request_cleanup(slug: &str, principal: &str) -> Result<Status> {
     let request = crate::scratch::identifier()?;
     let key = text(&format!("cleanup:{request}"));
     let query = format!(
-        "BEGIN; SET LOCAL synchronous_commit=on; DO $b$ DECLARE repo uuid; requested uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r JOIN permissions p ON p.repo_id=r.id WHERE r.slug={} AND p.principal={} AND p.role='owner' FOR UPDATE OF r; requested:=maintenance_enqueue(repo,'orphan_scan',{key},''::bytea,10); UPDATE maintenance_jobs SET superseded_by=requested WHERE repo_id=repo AND kind IN ('orphan_scan','retire_gc') AND state='dead' AND superseded_by IS NULL; END $b$; UPDATE maintenance_jobs j SET updated_at=j.updated_at WHERE j.job_key={key} AND j.kind='orphan_scan' AND j.repo_id=(SELECT id FROM repositories WHERE slug={}) RETURNING j.id,j.state,coalesce(j.error_code,''); COMMIT;",
+        "BEGIN; SET LOCAL synchronous_commit=on; DO $b$ DECLARE repo uuid; requested uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE r.slug={} FOR UPDATE; IF NOT EXISTS (SELECT FROM permissions WHERE repo_id=repo AND principal={} AND role='owner') THEN RAISE EXCEPTION 'owner required'; END IF; requested:=maintenance_enqueue(repo,'orphan_scan',{key},''::bytea,10); UPDATE maintenance_jobs SET superseded_by=requested WHERE repo_id=repo AND kind IN ('orphan_scan','retire_gc') AND state='dead' AND superseded_by IS NULL; END $b$; UPDATE maintenance_jobs j SET updated_at=j.updated_at WHERE j.job_key={key} AND j.kind='orphan_scan' AND j.repo_id=(SELECT id FROM repositories WHERE slug={}) RETURNING j.id,j.state,coalesce(j.error_code,''); COMMIT;",
         text(slug),
         text(principal),
         text(slug)

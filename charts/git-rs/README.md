@@ -209,7 +209,7 @@ establish HA; test partitions, primary loss, fencing and recovery before a produ
 
 ## Authenticated HTTP and Gateway API
 
-HTTP is opt-in. `http.enabled: true` requires an existing `http.credentialsSecret`;
+Authenticated HTTP is opt-in. `http.enabled: true` requires an existing `http.credentialsSecret`;
 `http.credentialsKey` defaults to `credentials`. The Secret file contains one `PRINCIPAL TOKEN`
 mapping per line. Tokens are 32–128 base64url characters; use independent high-entropy tokens
 and keep the file out of values and version control. HTTP Basic uses the principal as username
@@ -276,6 +276,23 @@ An isolated local fixture may use plaintext solely to test the authenticated bac
 not as a deployable external profile. Gateway attachment, `Accepted`/`ResolvedRefs` conditions,
 TLS trust and real native Git through Istio require runtime verification; Helm rendering proves
 none of them. The example uses reserved domains and must be configured before installation.
+
+### Anonymous clone and fetch
+
+`anonymousHttp.enabled` defaults to `false`. To allow unauthenticated Git reads
+on a separate port, configure the same serving Deployment:
+
+```yaml
+service: {type: ClusterIP}
+anonymousHttp: {enabled: true, port: 8082}
+```
+
+This adds a Service port named `http-anon`. It can coexist with SSH and Basic
+or run alone. The chart's `httpRoute` always targets Basic. Configure a separate
+HTTPS route to the anonymous port and restrict its network reachability before
+granting [anonymous access](../../OPERATIONS.md#anonymous-http-listener). No
+repository is public by default. Keep the Service internal; route only the desired
+ports. `listenHost: "[::]"` selects IPv6 for HTTP, health and built-in OpenSSH.
 
 ### Real Istio verification
 
@@ -360,6 +377,52 @@ listener uses root only for authentication/privilege separation, with `SETUID`, 
 capability-free root init container copies the host key to a root-private RAM volume so `fsGroup`
 does not make its live key group-readable. Account for this in namespace admission policy.
 
+### Trusted SSH adapter
+
+With `ssh.enabled: true`, leaving `ssh.adapter: {}` uses the built-in OpenSSH
+configuration. Set `ssh.adapter.container` to replace it with an authentication
+server you trust to assert **any** login. The built-in configuration, host-key
+copy and key map are then omitted. For example, with a site-supplied image:
+
+```yaml
+ssh:
+  enabled: true
+  adapter:
+    container:
+      image: registry.example.invalid/git-ssh:1
+      args: ["--listen=:2222", "--config=/config/server.yaml"]
+      resources:
+        requests: {cpu: 100m, memory: 64Mi}
+        limits: {cpu: "1", memory: 128Mi}
+      volumeMounts:
+        - {name: adapter-settings, mountPath: /config, readOnly: true}
+    volumes:
+      - name: adapter-settings
+        secret: {secretName: ssh-settings}
+```
+
+Pin trusted images by digest. Both `container` and optional `init` accept
+`image`, `command`, `args`, `resources` and `volumeMounts`. Use distinct
+`adapter-` volumes backed by Secret, ConfigMap or size-limited emptyDir. Neither
+inherits backend credentials. Both run as UID/GID 10001, without capabilities,
+with a read-only root filesystem. Only the server gets the read-only bridge
+mount; the server must listen on TCP 2222 for the Service and readiness probe.
+
+Authenticate the key or certificate, map it to one stable user or service ID,
+and reject unknown or ambiguous identities. Disable interactive sessions,
+forwarding and arbitrary environment variables. Pass the original command as
+`SSH_ORIGINAL_COMMAND`, optionally `GIT_PROTOCOL`, and connect session streams
+to the matching `git-rs` binary included in your image. Execute directly:
+
+```text
+git-rs ssh --socket /run/git-rs/private/ssh.sock --principal ID
+```
+
+Never evaluate the requested command with a shell. The shared SSH username and
+client-supplied fields cannot select `ID`. The private `git-rs-ssh-1` Unix socket
+accepts trusted assertions; keep it private to the pod. Configure repository
+roles through [backend administration](../../OPERATIONS.md#repository-administration).
+
 ## TLS PostgreSQL/S3 Secrets
 
 CNPG normally creates `<cluster>-app` (password) and `<cluster>-ca` (`ca.crt`) Secrets. External
@@ -409,7 +472,7 @@ migrations. Do not route client traffic until the Helm operation and migration J
 ### Separate elected maintenance
 
 Maintenance is disabled by default. First upgrade the source schema with
-`maintenance.enabled=false` and verify committed schema v2. Then apply the same
+`maintenance.enabled=false` and [verify committed schema v3](../../OPERATIONS.md#source-layout-3). Then apply the same
 image digest with `examples/maintenance.yaml` and the configured platform values.
 The post-upgrade migration hook runs after ordinary resources; do not enable
 workers in the first upgrade and wait for them to migrate their own schema.

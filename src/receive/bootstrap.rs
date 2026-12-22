@@ -22,20 +22,27 @@ pub(super) fn check_staging<'a>(
 ) -> Result<()> {
     source.check()?;
     let row = metadata::sql(&format!(
-        "SELECT encode(write_prefix,'hex') FROM permissions WHERE repo_id={}::uuid \
+        "SELECT DISTINCT encode(write_prefix,'hex') FROM permissions WHERE repo_id={}::uuid \
          AND principal={} AND role IN ('writer','maintainer','owner') \
          AND octet_length(write_prefix) <= {};",
         metadata::text(&source.snapshot.id),
         metadata::text(&source.principal),
         CommandLimits::default().max_ref_bytes,
     ))?;
-    let encoded = row
-        .strip_suffix('\n')
-        .ok_or_else(|| invalid("write denied"))?;
-    let prefix = crate::protocol::unhex(encoded.as_bytes())?;
+    let prefixes = row
+        .lines()
+        .map(|line| crate::protocol::unhex(line.as_bytes()))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    if prefixes.is_empty() {
+        return Err(invalid("write denied"));
+    }
     for name in names {
         control.check()?;
-        if !name.starts_with(&prefix) {
+        if !name
+            .iter()
+            .enumerate()
+            .any(|(i, b)| *b == b'/' && prefixes.contains(&name[..=i]))
+        {
             return Err(invalid("ref write denied"));
         }
     }

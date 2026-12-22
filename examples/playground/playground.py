@@ -351,7 +351,7 @@ def up(config):
         cli(config, "create", "demo/repo", "alice")
     elif count != "1":
         raise RuntimeError("Unexpected demo repository count")
-    owner = sql("SELECT count(*) FROM permissions p JOIN repositories r ON r.id=p.repo_id "
+    owner = sql("SELECT count(DISTINCT r.id) FROM permissions p JOIN repositories r ON r.id=p.repo_id "
                 "WHERE r.slug='demo/repo' AND p.principal='alice' AND p.role='owner';").stdout.strip()
     if owner != "1":
         raise RuntimeError("demo/repo exists without expected alice owner permission")

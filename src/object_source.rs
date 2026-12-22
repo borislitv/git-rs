@@ -35,6 +35,12 @@ pub(crate) struct WarmSource {
     pub path: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Reader<'a> {
+    Principal(&'a str),
+    Anonymous,
+}
+
 impl Source {
     pub(crate) fn acquire_warm(
         target: metadata::warm::Target<'_>,
@@ -93,7 +99,7 @@ impl Source {
     /// Current permission, storage epoch and live reader lease remain mandatory.
     pub fn acquire_snapshot(
         slug: &str,
-        principal: &str,
+        reader: Reader<'_>,
         operation: Arc<process::Operation>,
         budget: &CapacityBudget,
     ) -> Result<Arc<Self>> {
@@ -101,7 +107,13 @@ impl Source {
             crate::metrics::Metric::Phase(crate::metrics::Phase::Snapshot),
             || {
                 let metadata = budget.reservation(SOURCE_METADATA_BYTES)?;
-                let (snapshot, lease) = metadata::leased_snapshot(slug, principal, false)?;
+                let (principal, (snapshot, lease)) = match reader {
+                    Reader::Principal(id) => (id, metadata::leased_snapshot(slug, id, false)?),
+                    Reader::Anonymous => (
+                        crate::access::ANONYMOUS,
+                        metadata::anonymous_snapshot(slug)?,
+                    ),
+                };
                 Self::held(snapshot, lease, principal, false, operation, metadata)
             },
         )

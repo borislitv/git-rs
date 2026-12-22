@@ -257,7 +257,7 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
         return cluster.kubectl("exec", "deployment/postgres", "--", "psql", "-X", "-qAt", "-U", "git_rs",
             "-d", "git_rs", "-v", "ON_ERROR_STOP=1", "-c", query).stdout.decode().strip()
 
-    assert sql("SELECT version FROM git_rs.schema_version") == "2", "upgrade schema before enabling workers"
+    assert sql("SELECT version FROM git_rs.schema_version") == "3", "upgrade schema before enabling workers"
     # The preceding upgrades exercised the migration hook already. This is the
     # separate schema-first worker enablement, not another concurrent migration.
     values["migration"] = {"enabled": False}

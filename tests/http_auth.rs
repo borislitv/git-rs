@@ -173,6 +173,8 @@ fn credential_mapping_rejects_ambiguity_and_invalid_tokens_without_disclosing_th
         "alice  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         "alice aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa extra".into(),
         "alice:root aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        "anonymous: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        "group:dev aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         format!("alice {}", "a".repeat(31)),
         format!("alice {}", "a".repeat(129)),
         "alice aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+".into(),
@@ -202,6 +204,7 @@ struct Backend {
     child: Child,
     root: PathBuf,
     address: String,
+    anonymous: String,
     pg: TcpListener,
 }
 
@@ -233,6 +236,7 @@ impl Backend {
             .env("GIT_RS_OPERATION_SECONDS", "2")
             .args(["serve", "--socket"])
             .arg(root.join("ssh.sock"))
+            .args(["--anonymous-http", "127.0.0.1:0"])
             .args(["--http", "127.0.0.1:0", "--http-credentials"])
             .arg(credentials)
             .stdout(Stdio::null())
@@ -243,6 +247,7 @@ impl Backend {
             child,
             root,
             address: String::new(),
+            anonymous: String::new(),
             pg,
         };
         let stderr = backend.child.stderr.take().unwrap();
@@ -262,11 +267,15 @@ impl Backend {
             if let Some(address) = line.strip_prefix("HTTP ") {
                 backend.address = address.into();
             }
+            if let Some(address) = line.strip_prefix("anonymous HTTP ") {
+                backend.anonymous = address.into();
+            }
             if line == "SSH bridge ready" {
                 break;
             }
         }
         assert!(!backend.address.is_empty());
+        assert!(!backend.anonymous.is_empty() && backend.anonymous != backend.address);
         backend
     }
 
@@ -292,6 +301,41 @@ impl Drop for Backend {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn anonymous_listener_never_accepts_credentials_writes_or_blame() {
+    let mut backend = Backend::start();
+    backend.address = backend.anonymous.clone();
+    for (method, tail, headers) in [
+        ("GET", "info/refs?service=git-receive-pack", String::new()),
+        ("POST", "git-receive-pack", String::new()),
+        (
+            "GET",
+            "blame/1234567890abcdef1234567890abcdef12345678?path=file.txt",
+            String::new(),
+        ),
+        (
+            "GET",
+            "info/refs?service=git-upload-pack",
+            format!("Authorization: {ALICE}\r\n"),
+        ),
+        ("POST", "git-upload-pack", "Authorization: \r\n".to_owned()),
+        (
+            "POST",
+            "git-upload-pack",
+            format!("Authorization: {ALICE_WRONG}\r\n"),
+        ),
+    ] {
+        let mut response = String::new();
+        backend
+            .send(&request(method, tail, &headers))
+            .read_to_string(&mut response)
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(!response.contains("WWW-Authenticate"));
+        backend.assert_no_metadata_call();
     }
 }
 
@@ -501,6 +545,20 @@ fn startup_rejects_missing_ambiguous_or_mixed_http_configuration() {
     for args in [
         vec!["serve", "--http", "127.0.0.1:0"],
         vec!["serve", "--http-credentials", credentials.to_str().unwrap()],
+        vec![
+            "serve",
+            "--anonymous-http",
+            "127.0.0.1:0",
+            "--anonymous-http",
+            "127.0.0.1:0",
+        ],
+        vec![
+            "serve",
+            "--anonymous-http",
+            "127.0.0.1:0",
+            "--dev-principal",
+            "alice",
+        ],
         vec![
             "serve",
             "--http",

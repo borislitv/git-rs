@@ -322,7 +322,7 @@ its own schema. The numbers in PostgreSQL identify storage layouts, not releases
 
 | Schema | Current | What the earlier layouts contained |
 | --- | --- | --- |
-| `git_rs` | 2 | The published `0.1.0-rc.2` used layout 1 for refs, permissions and pack metadata. Layout 2 adds durable maintenance. Warm-reader and receive-closure objects are additions to layout 2. |
+| `git_rs` | 3 | Refs, permissions and pack metadata (1), durable maintenance (2), and direct and group grants with multiple write prefixes (3). |
 | `git_rs_cache` | 4 | Opaque payloads (1), blame builds and manifests (2), a retirement index (3), and explicit raw/zstd storage (4). |
 
 An empty cache installs layout 4 directly and registers the configured namespace.
@@ -386,24 +386,61 @@ controller-default retries active. Verify the effective proxy configuration as w
 Check the route's `Accepted` and `ResolvedRefs` status and perform an authenticated native Git smoke.
 Keep diagnostics on their separate port; they are not the HTTPRoute backend.
 
+## Anonymous HTTP listener
+
+Two independent switches are required. Start the same backend with a separate
+`--anonymous-http 0.0.0.0:8082` socket, then enable a particular repository:
+
+```sh
+git-rs access anonymous team/project alice on
+git-rs access explain team/project anonymous:
+git clone https://read.example.invalid/team/project.git
+git-rs access anonymous team/project alice off
+```
+
+Route only this listener through the intended HTTPS hostname and restrict network
+access before granting read. It accepts upload-pack discovery and RPC only. A
+private or missing repository, an Authorization header, receive-pack or a blame
+request gets an empty 404 on an otherwise valid route. Each discovery and RPC
+checks the grant independently. Do not remove credentials at the gateway or cache
+responses across ACL changes. The authenticated listener still requires Basic;
+authentication failure never falls back to anonymous. Development HTTP cannot
+run alongside either listener. `anonymous:` is reserved; a login named `git` or
+`anonymous` has no implicit permissions.
+
 ## Repository administration
 
-Run commands in a trusted backend/operator environment with the same TLS PostgreSQL connection:
+Use the source database operator environment with verified TLS. `access` is a
+trusted CLI: the operator authenticates a caller and supplies its canonical login
+as `ACTOR`. A repository change checks that this login is an effective owner.
+Directory changes can affect every repository and require the trusted operator;
+never forward end-user arguments to the CLI or give Git clients SQL credentials.
+Git transports do not expose an administration endpoint.
 
 ```sh
 git-rs migrate
+git-rs access subject user alice enabled
 git-rs create team/project alice
-git-rs grant team/project alice bob reader refs/
-git-rs grant team/project alice ci-agent writer refs/heads/builds/
-git-rs grant team/project alice maintainer-agent maintainer refs/
-git-rs grant team/project alice bob none refs/
+git-rs access subject service ci-agent enabled
+git-rs access subject group group:builders enabled
+git-rs access member group:builders ci-agent add
+git-rs access grant team/project alice group:builders writer refs/heads/builds/
+git-rs access grant team/project alice ci-agent maintainer refs/heads/builds/tmp/
+git-rs access list
+git-rs access list team/project
+git-rs access explain team/project ci-agent
+git-rs access revoke team/project alice ci-agent refs/heads/builds/tmp/
+git-rs access member group:builders ci-agent remove
+git-rs access subject service ci-agent disabled
 ```
 
-`migrate` serializes initialization with a transaction advisory lock. It accepts source
-schema v1/v2, transactionally creates/upgrades v2 and refreshes publication/maintenance
-functions without resetting durable state. It does not migrate arbitrary unreleased layouts.
-Metadata consumes a bounded driver stream rather than a second complete SQL wire image.
-Cache migrations remain separate. Follow the two-phase worker upgrade below.
+User and service IDs share a case-sensitive namespace: 1–128 ASCII letters,
+digits or `-_.@`. Map every credential for one account to the same permanent ID.
+Never reuse it for another account. Groups are `group:NAME` with the same grammar
+for `NAME`; members are individual logins, never groups. Disabling a login removes
+all effective access; disabling a group removes just that path. Re-enabling restores
+the retained assignments. Review them first. An edit that leaves an affected
+repository without an enabled owner (including through membership) rolls back.
 
 | Role | Read | Ref writes |
 | --- | --- | --- |
@@ -412,10 +449,74 @@ Cache migrations remain separate. Follow the two-phase worker upgrade below.
 | maintainer | whole repository | also non-fast-forward/delete in prefix, except protected default branch |
 | owner | whole repository | maintainer behavior plus grants and explicit truncate/cleanup |
 
-`none` revokes the grant. Prefixes start with `refs/` and end in `/`. Default branch `main` cannot
-be deleted/rewound through a push, including by an owner. Ref-prefix restrictions are write
-restrictions, not an object confidentiality boundary. Already-authorized reads are not revoked
-mid-stream; every publication rechecks current write authorization under the repository lock.
+`access grant` sets one role per registered subject and prefix. `access revoke`
+removes just that assignment. Prefixes start with `refs/`, end in `/` and must
+admit a valid Git ref. Use `refs/` for reader and owner. All roles read the entire
+repository. Each ref update needs one matching grant for that action: in the
+example, `ci-agent` can rewind only under `builds/tmp/`. One denied ref rejects
+the entire push. No role can delete or rewind `main` through push. Publication
+rechecks permissions under the repository lock. Reads recheck source authority
+at operation checkpoints; revocation cannot recall bytes already delivered.
+
+The original `git-rs grant REPO ACTOR ID ROLE PREFIX` replaces a single direct
+login grant, registering an unknown login as `legacy`. `none` removes that direct
+grant. It refuses to overwrite multiple prefixes and never revokes group access.
+
+### Atomic access updates
+
+`access list` returns subjects and memberships. `access list REPO` returns stored
+grants, including disabled subjects. `access explain REPO ID` returns every
+effective grant for one login, with the direct login or group in `subject`.
+Prefixes include `prefix_hex` for lossless inspection and `prefix` when UTF-8.
+All three return JSON with `version: 1` and a database-wide `revision`.
+
+Read the current revision, then send one JSON document on stdin. `access apply`
+edits the directory; `access apply REPO ACTOR` edits one repository. Examples
+below use illustrative revisions; read again before each write.
+
+```json
+{"version":1,"revision":7,"changes":[
+  {"op":"subject","kind":"user","subject":"bob","enabled":true},
+  {"op":"member","subject":"group:builders","principal":"bob","present":true}
+]}
+```
+
+```json
+{"version":1,"revision":8,"changes":[
+  {"op":"grant","subject":"bob","role":"reader","prefix":"refs/"},
+  {"op":"revoke","subject":"group:builders","prefix":"refs/heads/builds/"},
+  {"op":"anonymous","enabled":false}
+]}
+```
+
+Append `--dry-run` to either command to run the same checks and roll back.
+The result includes `dry_run`, the resulting revision and `changed` (one-based
+change indexes). A no-op keeps the revision. A dry run reserves nothing. On a
+stale revision (SQLSTATE `40001`) or unknown commit outcome, read back state
+and recompute the patch. Single edits do not require a revision. Changes run in
+order; create both subjects before adding membership. Batches are limited to
+1 MiB and 1–1000 distinct targets; unknown fields and duplicate targets fail.
+
+### Source layout 3
+
+1. Back up source metadata and pack objects. Record direct grants and check that
+   each repository has an owner. Drain serving, warmers, maintenance, old migration
+   hooks and administrative writers. Keep maintenance disabled through migration.
+2. Run the new `git-rs migrate` as schema owner. A transaction advisory lock
+   serializes initialization, upgrades from layout 1 or 2, and repeat refreshes of
+   layout 3. Unsupported layouts fail. The old permissions table becomes
+   `acl_grants`; `permissions` is now an effective view with potentially multiple
+   rows per login. Review any explicit SQL grants on the renamed table. Cache
+   migration remains independent.
+3. Verify `SELECT version FROM git_rs.schema_version` returns `3`. Compare
+   `access list REPO` to the recorded assignments. Migrated logins retain IDs,
+   prefixes and roles as `legacy`. Classify each once with `access subject user`
+   or `access subject service` and its desired state. The classified kind is
+   immutable. No anonymous grants are created. A historical narrow owner still
+   has repository-wide administration rights.
+4. Restart compatible replicas and warmers, verify a native clone and authorized
+   push, then enable maintenance. A failed DDL transaction can be retried after
+   correcting the cause. After commit use layout-3-compatible binaries only.
 
 ## Publication, crashes and retries
 
@@ -429,9 +530,8 @@ and ref-only pushes do not consume a catalog slot. Final DB-clock lease checks
 still apply. Compaction deletes the old catalog before inserting its replacement,
 so a catalog at exactly 4096 can still be compacted.
 
-Before refreshing the function, retire or upgrade every older binary that can run
-source `git-rs migrate`: an old migrator can otherwise reinstall the old v2
-function. Run `git-rs migrate` with the updated binary even on schema v2: it
+Retire older source migrators before upgrading. Run `git-rs migrate` with the
+updated binary even on schema v3: it
 refreshes the trigger function transactionally and is repeatable. Verify that the
 enabled `maintenance_catalog_enqueue` trigger on `git_rs.packs` calls the installed
 `git_rs.maintenance_compact_enqueue()` function, and that its definition matches
@@ -613,7 +713,7 @@ and multipart cursors survive restart and successful physical deletion.
 Upgrade in two operations:
 
 1. Keep `maintenance.enabled=false`, deploy the new source binary/chart, run the
-   serialized migration and verify committed source schema v2. Stop incompatible
+   serialized migration and verify committed source schema v3. Stop incompatible
    old maintenance processes; a schema-version check alone is not quiescence.
 2. Enable `maintenance.enabled=true` using the same image digest, separate account
    and named Lease. Both eligible standbys must become ready; exactly one locally
@@ -622,8 +722,8 @@ Upgrade in two operations:
 
 The post-upgrade migration hook runs after ordinary resources are applied; enabling
 workers before the first schema upgrade can make rollout wait on an absent schema.
-There is no v2-to-v1 downgrade/reset procedure. Preserve leadership fences and
-journals; rollback requires a schema-v2-compatible binary and drained ownership.
+There is no source downgrade/reset procedure. Preserve leadership fences and
+journals; rollback requires a schema-v3-compatible binary and drained ownership.
 
 ## Resource and service checks
 
@@ -647,7 +747,7 @@ journals; rollback requires a schema-v2-compatible binary and drained ownership.
   commit metadata up to 64 MiB per branch. History traverses at most one million commits.
 - `/livez` checks process responsiveness; `/readyz` checks a reachable writable PostgreSQL primary.
   Serving readiness does not certify the schema, S3 or replication health. Maintenance readiness
-  additionally requires an eligible Lease observation and recent schema-v2 writable-primary check;
+  additionally requires an eligible Lease observation and recent schema-v3 writable-primary check;
   `/leaderz` separately requires live local authority. Gate initial
   client exposure on successful migration and a native Git smoke test.
 - `/metrics` on the health listener exposes request/phase/stage/dependency/subprocess histograms,

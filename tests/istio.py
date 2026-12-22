@@ -140,7 +140,7 @@ def install_application(app, helm, values, values_path):
     version = app.kubectl("exec", "deployment/postgres", "--", "psql", "-X", "-qAt", "-U", "git_rs",
                          "-d", "git_rs", "-v", "ON_ERROR_STOP=1", "-c",
                          "SELECT version FROM git_rs.schema_version").stdout.strip()
-    assert version == b"2", "bootstrap schema before enabling both mesh replicas"
+    assert version == b"3", "bootstrap schema before enabling both mesh replicas"
     app.kubectl("wait", "--for=delete", "pod", "-l", "job-name=backend-migrate", "--timeout=60s")
     values["replicaCount"] = 2
     values["migration"]["enabled"] = False

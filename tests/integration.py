@@ -778,6 +778,11 @@ def exercise(f, large_mib, skip_ssh):
 
 
 def ssh_test(f, source, expected):
+    # One SSH account, one service identity, access only through membership.
+    f.cli("access", "subject", "service", "ssh-builder", "enabled")
+    f.cli("access", "subject", "group", "group:ssh", "enabled")
+    f.cli("access", "member", "group:ssh", "ssh-builder", "add")
+    f.cli("access", "grant", "team/project", "alice", "group:ssh", "writer", "refs/heads/")
     for name in ["host-key", "client-key"]:
         command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f.base / name])
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -785,7 +790,7 @@ def ssh_test(f, source, expected):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     bridge = f.base / "authorized-ssh-bridge"
-    f.write_bridge(bridge, f.socket("a"))
+    f.write_bridge(bridge, f.socket("a"), "ssh-builder")
     forced = shlex.quote(str(bridge)).replace("\\", "\\\\").replace('"', '\\"')
     (f.base / "authorized_keys").write_text(f'restrict,command="{forced}" ' + (f.base / "client-key.pub").read_text())
     config = f.base / "sshd_config"
@@ -823,8 +828,10 @@ def ssh_test(f, source, expected):
     assert after_push == before_push, "normal SSH receive must not spawn native Git"
     tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     manifest = b"0" * 40 + b" " + tip + b" refs/heads/ssh-tested\n"
-    operation = f.sql("SELECT id FROM git_rs.operations WHERE commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    operation = f.sql("SELECT id FROM git_rs.operations WHERE principal='ssh-builder' AND commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
     assert operation and len(operation.splitlines()) == 1
+    f.cli("access", "member", "group:ssh", "ssh-builder", "remove")
+    assert f.git(source, "ls-remote", remote, env=env, ok=False).returncode
     f.results["normal_ssh_rust_receive"] = {"operation_id": operation, "native_git_delta": after_push - before_push,
                                           "clone_deepen_native_fsck": True}
     f.results["ssh_authentication"] = "generated Ed25519 key, restricted forced command, strict host verification"
@@ -980,6 +987,121 @@ def history_core_test(f):
         "all_refs_bundle_native_restore": True, "no_overwrite": True, "owner_and_other_ref_fences": True}
 
 
+def access_test(f, source, oid, owner_url, helper, port):
+    """One backend: independent Basic, anonymous and trusted bridge clients."""
+    repo = "team/http-auth"
+    public = f"http://127.0.0.1:{port}/{repo}.git"
+
+    def access(*args, data=None):
+        return json.loads(f.cli("access", *args, data=data).stdout)
+
+    def reject(*args, data=None):
+        assert f.cli("access", *args, data=data, ok=False).returncode
+
+    def denied(method, route, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, f"/{repo}.git/{route}", headers=headers or {})
+            response = conn.getresponse()
+            assert response.status == 404 and not response.read() and not response.getheader("WWW-Authenticate")
+        finally:
+            conn.close()
+
+    discovery = "info/refs?service=git-upload-pack"
+    denied("GET", discovery)
+    reject("anonymous", repo, "bob", "on")
+    access("anonymous", repo, "alice", "on")
+    denied("GET", discovery, {"Authorization": "Basic invalid"})
+    denied("GET", "info/refs?service=git-receive-pack")
+    denied("POST", "git-receive-pack", {"Content-Type": "application/x-git-receive-pack-request"})
+    denied("GET", f"blame/{oid.decode()}?path=synthetic.txt")
+    assert f.git(source, "ls-remote", public.replace("http-auth", "http-private"), ok=False).returncode
+    assert f.git(source, "ls-remote", owner_url, ok=False).returncode
+    clone = f.base / "anonymous-clone"
+    f.git(source, "clone", public, clone)
+    f.git(clone, "fsck", "--strict", "--full")
+    assert f.git(clone, "rev-parse", "HEAD").stdout.strip() == oid
+    assert f.git(clone, "push", "origin", "HEAD:refs/heads/anonymous-denied", ok=False).returncode
+    access("anonymous", repo, "alice", "off")
+    denied("POST", "git-upload-pack", {"Content-Type": "application/x-git-upload-pack-request"})
+    assert f.git(clone, "fetch", ok=False).returncode
+
+    before = access("list")
+    changes = [dict(op="subject", kind=kind, subject=name, enabled=True) for kind, name in
+               [("user", "alice"), ("service", "builder"), ("group", "group:dev"), ("group", "group:ops")]]
+    changes += [dict(op="member", subject=group, principal="builder", present=True)
+                for group in ("group:dev", "group:ops")]
+    patch = dict(version=1, revision=before["revision"], changes=changes)
+    data = json.dumps(patch).encode()
+    preview = access("apply", "--dry-run", data=data)
+    assert preview["dry_run"] and preview["changed"] == list(range(1, 7))
+    assert access("list") == before
+    reject("apply", repo, "alice", data=data)
+    assert access("apply", data=data) == dict(preview, dry_run=False)
+    reject("apply", data=data)
+    patch["revision"] = preview["revision"]
+    assert access("apply", data=json.dumps(patch).encode())["changed"] == []
+    reject("subject", "user", "builder", "enabled")
+    reject("subject", "user", "alice", "disabled")
+    reject("member", "group:dev", "group:ops", "add")
+    reject("grant", repo, "alice", "anonymous:", "writer", "refs/")
+    for role, prefix in [("owner", "refs/heads/"), ("reader", "refs/tags/"), ("writer", "refs/../"),
+                         ("writer", "refs/heads/no-slash"), ("none", "refs/")]:
+        reject("grant", repo, "alice", "builder", role, prefix)
+    assignments = access("list", repo)
+    change = dict(op="grant", subject="builder", role="writer", prefix="refs/heads/one/")
+    def batch(*items):
+        return json.dumps(dict(version=1, revision=assignments["revision"], changes=items)).encode()
+    reject("apply", repo, "alice", data=batch(change, change))
+    reject("apply", repo, "alice", data=batch(change, dict(change, subject="missing")))
+    assert access("list", repo) == assignments
+
+    barrier = threading.Barrier(2)
+    def competing_grant(prefix):
+        barrier.wait(timeout=10)
+        return f.cli("access", "apply", repo, "alice", data=batch(dict(change, prefix=prefix)), ok=False)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(competing_grant, [change["prefix"], "refs/heads/two/"]))
+    loser, = [r for r in results if r.returncode]
+    assert b"SQLSTATE 40001" in loser.stderr
+    current = access("list", repo)
+    assert current["revision"] == assignments["revision"] + 1
+    winner, = [g["prefix"] for g in current["grants"] if g["subject"] == "builder"]
+    access("revoke", repo, "alice", "builder", winner)
+    assert f.cli("grant", repo, "alice", "alice", "none", "refs/", ok=False).returncode
+    access("grant", repo, "alice", "group:dev", "writer", "refs/heads/")
+    access("grant", repo, "alice", "group:ops", "maintainer", "refs/heads/tmp/")
+    access("grant", repo, "alice", "group:ops", "reader", "refs/")
+    effective = access("explain", repo, "builder")["grants"]
+    assert {(g["subject"], g["role"], g["prefix"]) for g in effective} == {
+        ("group:dev", "writer", "refs/heads/"), ("group:ops", "maintainer", "refs/heads/tmp/"),
+        ("group:ops", "reader", "refs/")}
+    bridge = f.base / "builder-bridge"
+    # Emulate only the handoff from an authenticated SSH server: the final
+    # argv field is the original command, never shell code. ssh_test covers SSH.
+    bridge.write_text('#!/bin/sh\nfor arg do SSH_ORIGINAL_COMMAND="$arg"; done\n'
+                      'export SSH_ORIGINAL_COMMAND\nexec ' + shlex.join(
+                          f.bridge_command(f.socket("authenticated-http"), "builder")) + '\n')
+    bridge.chmod(0o700)
+    remote = "git@example.invalid:team/http-auth.git"
+    env = dict(f.env, GIT_SSH_COMMAND=shlex.quote(str(bridge)), GIT_SSH_VARIANT="ssh")
+    assert oid in f.git(source, "ls-remote", remote, env=env).stdout
+    f.git(source, "push", remote, "HEAD:refs/heads/tmp/a", "HEAD:refs/heads/stable", env=env)
+    assert f.git(source, "push", "--atomic", remote, ":refs/heads/tmp/a", ":refs/heads/stable",
+                 env=env, ok=False).returncode
+    assert len(f.git(source, "ls-remote", remote, "refs/heads/tmp/a", "refs/heads/stable", env=env).stdout.splitlines()) == 2
+    f.git(source, "push", remote, ":refs/heads/tmp/a", env=env)
+    access("member", "group:dev", "builder", "remove")
+    assert f.git(source, "push", remote, "HEAD:refs/heads/new", env=env, ok=False).returncode
+    access("revoke", repo, "alice", "group:ops", "refs/heads/tmp/")
+    assert oid in f.git(source, "ls-remote", remote, env=env).stdout
+    access("subject", "service", "builder", "disabled")
+    assert f.git(source, "ls-remote", remote, env=env, ok=False).returncode
+    assert not access("explain", repo, "builder")["grants"]
+    f.git(source, "-c", helper, "push", owner_url, ":refs/heads/stable")
+    f.results["group_and_anonymous_access"] = "passed"
+
+
 def authenticated_http_test(f):
     """Exercise native Basic challenge/retry and per-request repository ACLs."""
     print("authenticated Smart HTTP identities and ACLs", flush=True)
@@ -994,6 +1116,7 @@ def authenticated_http_test(f):
     f.logs.append(log)
     process = f.spawn(["serve", "--socket", str(f.socket("authenticated-http")),
                                 "--http", "127.0.0.1:0", "--health", "127.0.0.1:0",
+                                "--anonymous-http", "127.0.0.1:0",
                                 "--http-credentials", str(server_credentials)],
                       log=log)
 
@@ -1061,6 +1184,8 @@ def authenticated_http_test(f):
     assert denied.returncode, "native Git without a credential must receive an authentication challenge"
     assert not any(token in log_path.read_text() for token in actors.values())
     f.results["authenticated_http_acl_roundtrip"] = "passed"
+    anonymous = re.search(r"^anonymous HTTP 127.0.0.1:(\d+)$", log_path.read_text(), re.MULTILINE)
+    access_test(f, source, oid, url, helpers["alice"], int(anonymous.group(1)))
     complete_blame_test(f, source, port, actors)
 
 

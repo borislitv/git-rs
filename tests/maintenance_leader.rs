@@ -24,12 +24,32 @@ fn initialize_v1() -> Result<()> {
     Ok(())
 }
 
+fn legacy_owner(slug: &str) -> Result<()> {
+    metadata::sql(&format!(
+        "WITH created AS (INSERT INTO repositories(id,slug) VALUES(gen_random_uuid(),{}) RETURNING id)
+         INSERT INTO permissions(repo_id,principal,role) SELECT id,'alice','owner' FROM created;",
+        text(slug)
+    ))?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a fresh exclusively owned PostgreSQL database"]
-fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
+fn concurrent_v2_upgrade_and_v3_refresh_preserve_source_state() -> Result<()> {
     Operation::new(30).enter(|| {
         initialize_v1()?;
-        metadata::create("migration/source", "alice")?;
+        metadata::sql(&format!(
+            "BEGIN; {} COMMIT;",
+            include_str!("../migrations/002_maintenance.sql")
+        ))?;
+        legacy_owner("migration/source")?;
+        metadata::sql(
+            "INSERT INTO permissions SELECT id,'old','writer',convert_to('refs/' || repeat('x',4000) || '/','UTF8') FROM repositories;",
+        )?;
+        assert_eq!(
+            metadata::sql("SELECT version FROM schema_version;")?.trim(),
+            "2"
+        );
         let before = metadata::snapshot("migration/source", "alice", true)?;
         let ready = Arc::new(Barrier::new(2));
         let mut upgrades = Vec::new();
@@ -47,8 +67,12 @@ fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
         }
         metadata::migrate()?;
         assert_eq!(
+            metadata::sql("SELECT kind,octet_length(write_prefix) FROM permissions JOIN acl_subjects ON principal=id WHERE principal='old';")?.trim(),
+            "legacy\t4006"
+        );
+        assert_eq!(
             metadata::sql("SELECT version FROM schema_version;")?.trim(),
-            "2"
+            "3"
         );
         assert_eq!(
             metadata::sql("SELECT count(*),min(fence) FROM maintenance_leadership;")?.trim(),
@@ -81,16 +105,24 @@ fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
                 before.refs
             )
         );
+        git_rs::access::run(&[
+            "revoke".into(),
+            "migration/source".into(),
+            "alice".into(),
+            "old".into(),
+            format!("refs/{}/", "x".repeat(4000)),
+        ])?;
+        assert!(metadata::snapshot("migration/source", "old", false).is_err());
         Ok(())
     })
 }
 
 #[test]
 #[ignore = "requires a fresh exclusively owned PostgreSQL database"]
-fn both_v1_upgrade_and_v2_refresh_replace_an_obsolete_publish_implementation() -> Result<()> {
+fn both_v1_upgrade_and_v3_refresh_replace_an_obsolete_publish_implementation() -> Result<()> {
     Operation::new(30).enter(|| {
         initialize_v1()?;
-        metadata::create("migration/publish", "alice")?;
+        legacy_owner("migration/publish")?;
         let before = metadata::snapshot("migration/publish", "alice", true)?;
         let _lease = metadata::Barrier::acquire(&before.id, false)?;
         let lease_id = metadata::sql(&format!("SELECT id FROM repository_leases WHERE repo_id={}::uuid;", text(&before.id)))?;
@@ -99,7 +131,7 @@ fn both_v1_upgrade_and_v2_refresh_replace_an_obsolete_publish_implementation() -
             "SELECT publish({}::uuid,{}::uuid,'alice','commands'::bytea,{},{}::uuid,ARRAY[convert_to('refs/heads/main','UTF8')],ARRAY[decode(repeat('00',20),'hex')],ARRAY[decode(repeat('01',20),'hex')],ARRAY[NULL::boolean]);",
             text(&before.id), text(&operation), before.storage_epoch, text(lease_id.trim())
         );
-        for previous_version in ["1", "2"] {
+        for previous_version in ["1", "3"] {
             assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), previous_version);
             metadata::sql("CREATE OR REPLACE FUNCTION publish(p_repo uuid,p_operation uuid,p_principal text,p_commands bytea,p_epoch bigint,p_lease uuid,p_names bytea[],p_old bytea[],p_new bytea[],p_fast_forward boolean[]) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN 777; END $$;")?;
             metadata::migrate()?;
@@ -131,7 +163,7 @@ fn failed_upgrade_rolls_back_every_ddl_change_and_can_be_retried() -> Result<()>
         assert_eq!(metadata::sql("SELECT marker FROM git_rs.maintenance_jobs;")?.trim(), "preserve");
         metadata::sql("DROP TABLE git_rs.maintenance_jobs;")?;
         metadata::migrate()?;
-        assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), "2");
+        assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), "3");
         Ok(())
     })
 }

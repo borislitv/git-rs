@@ -1,4 +1,4 @@
-{{- if .Values.ssh.enabled }}
+{{- if and .Values.ssh.enabled (not .Values.ssh.adapter) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,7 +8,7 @@ metadata:
 data:
   sshd_config: |
     Port 2222
-    ListenAddress 0.0.0.0
+    ListenAddress {{ ternary "::" "0.0.0.0" (eq .Values.listenHost "[::]") }}
     HostKey /etc/git-rs/host-keys/private/ssh_host_ed25519_key
     PidFile /tmp/sshd.pid
     AllowUsers git-rs

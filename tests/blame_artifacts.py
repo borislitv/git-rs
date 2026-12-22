@@ -412,6 +412,7 @@ class Fixture(OpaqueFixture):
         # operation confirmations must survive cache DDL exactly. Request leases
         # are deliberately excluded; they are ephemeral, not publication state.
         tables = ("schema_version", "repositories", "permissions", "refs", "packs",
+                  "acl_subjects", "acl_grants", "acl_members", "acl_state",
                   "operations", "ref_updates", "retired_objects", "staged_objects")
         entries = ",".join(
             f"'{table}',(SELECT coalesce(jsonb_agg(row ORDER BY row::text),'[]'::jsonb) "
@@ -425,7 +426,8 @@ class Fixture(OpaqueFixture):
         # Synthetic metadata exercises every durable source table. This is a
         # migration non-interference proof, not a real pack or attribution proof.
         self.sql("""
-            INSERT INTO git_rs.permissions
+            INSERT INTO git_rs.acl_subjects(id,kind) VALUES ('reader','user');
+            INSERT INTO git_rs.acl_grants
                 SELECT id,'reader','reader',decode('726566732f','hex') FROM git_rs.repositories;
             UPDATE git_rs.repositories SET generation=7, storage_epoch=3;
             INSERT INTO git_rs.refs

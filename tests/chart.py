@@ -66,6 +66,54 @@ def resource(documents, kind, name=None):
     return found[0]
 
 
+def access_contracts(helm):
+    image = "example.invalid/ssh-adapter@sha256:" + "a" * 64
+    process = {"image": image, "volumeMounts": [{"name": "adapter-config", "mountPath": "/config",
+                                                "readOnly": True}]}
+    adapter = {"container": process, "init": dict(process, args=["check"]),
+               "volumes": [{"name": "adapter-config", "configMap": {"name": "ssh-settings"}}]}
+    public = {"anonymousHttp": {"enabled": True}}
+    docs = render(helm, public | {"listenHost": "[::]", "ssh": {"adapter": adapter},
+                                  "http": {"enabled": True, "credentialsSecret": "http-basic"}})
+    spec = resource(docs, "Deployment")["spec"]["template"]["spec"]
+    backend, ssh = spec["containers"]
+    init = spec["initContainers"][-1]
+    assert init["name"] == "ssh-adapter-init" and init["args"] == ["check"]
+    assert ssh["name"] == "ssh" and ssh["ports"] == [{"name": "ssh", "containerPort": 2222}]
+    assert not any(d["kind"] == "ConfigMap" for d in docs)
+    assert not {"host-keys", "host-keys-source", "authorized-keys", "ssh-config"}.intersection(
+        v["name"] for v in spec["volumes"])
+    for item in (init, ssh):
+        assert item["image"] == image and "env" not in item and "envFrom" not in item
+        assert item["securityContext"] == backend["securityContext"]
+    assert init["volumeMounts"] == process["volumeMounts"]
+    assert ssh["volumeMounts"] == [{"name": "bridge", "mountPath": "/run/git-rs", "readOnly": True},
+                                   *process["volumeMounts"]]
+    assert not any(v["name"].startswith("adapter-") for v in backend["volumeMounts"])
+    assert backend["args"][-2:] == ["--anonymous-http", "[::]:8082"]
+    assert "[::]:8080" in backend["args"]
+    assert [p["port"] for p in resource(docs, "Service")["spec"]["ports"]] == [22, 8080, 8082]
+    docs = render(helm, public | {"ssh": {"enabled": False}})
+    assert resource(docs, "Service")["spec"]["ports"] == [{"name": "http-anon", "port": 8082,
+                                                         "targetPort": "http-anon"}]
+    assert not any(doc["kind"] in ("ConfigMap", "HTTPRoute") for doc in docs)
+    assert "ListenAddress ::" in resource(render(helm, {"listenHost": "[::]"}), "ConfigMap")["data"]["sshd_config"]
+    for values, error in [
+        ({"ssh": {"adapter": adapter, "enabled": False}}, "requires ssh.enabled"),
+        ({"ssh": {"adapter": {"container": process}}}, "unknown ssh.adapter volume"),
+        ({"ssh": {"adapter": dict(adapter, volumes=adapter["volumes"] * 2)}}, "duplicate ssh.adapter volume"),
+        ({"ssh": {"adapter": {"container": {"image": image, "envFrom": []}}}}, "envFrom"),
+        ({"ssh": {"adapter": {"container": {"image": image, "volumeMounts": [
+            {"name": "http-credentials", "mountPath": "/credentials"}]}}}}, "volumeMounts"),
+        (public | {"service": {"type": "LoadBalancer"}}, "requires ClusterIP"),
+        (public | {"http": {"enabled": True, "credentialsSecret": "creds", "port": 8082}}, "collide"),
+        (public | {"service": {"sshPort": 8082}}, "collide"),
+        ({"anonymousHttp": {"enabled": True, "port": 8081}}, "collide"),
+        ({"anonymousHttp": {"enabled": True, "port": 2222}}, "collide"),
+    ]:
+        render(helm, values, error=error)
+
+
 def repository_ha_contracts(helm):
     values = CHART / "examples/repository-ha.yaml"
     digest = "sha256:" + "1" * 64  # render-only: no network or image pulls
@@ -404,6 +452,7 @@ def main():
         "name": "contract-git-rs-packs", "key": "AWS_ACCESS_KEY_ID"}
     assert env["GIT_RS_S3_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "AWS_SECRET_ACCESS_KEY"
     assert "--http" not in backend["args"]
+    assert "--anonymous-http" not in backend["args"]
     assert not any(doc["kind"] == "HTTPRoute" for doc in defaults)
     assert not pod["automountServiceAccountToken"]
     assert backend["securityContext"]["runAsNonRoot"]
@@ -515,6 +564,7 @@ def main():
     scheduled = resource(backed_up, "ScheduledBackup")["spec"]
     assert scheduled["method"] == "plugin" and scheduled["cluster"]["name"] == pg["metadata"]["name"]
 
+    access_contracts(args.helm)
     maintenance_contracts(args.helm)
     repository_ha = repository_ha_contracts(args.helm)
 
@@ -592,7 +642,7 @@ def main():
     ]
     for values, message in invalid:
         render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 6} invalid profiles rejected")
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {len(invalid) + 16} invalid profiles rejected")
     if args.operator_schemas:
         validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 

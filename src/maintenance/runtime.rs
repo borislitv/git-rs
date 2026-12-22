@@ -442,7 +442,7 @@ impl Runtime {
                     .enter(|| {
                         metadata::sql("SELECT version,NOT pg_is_in_recovery() FROM schema_version;")
                     })
-                    .is_ok_and(|row| row.trim() == "2\tt");
+                    .is_ok_and(|row| row.trim() == "3\tt");
                 self.status
                     .primary(primary, self.config.leader.pg_lease_seconds);
                 if !primary {

@@ -2,7 +2,7 @@
 
 Experimental stateless Git backend in safe Rust, backed by PostgreSQL and S3-compatible storage.
 
-Ordinary Git clients connect through OpenSSH or authenticated Smart HTTP behind a TLS gateway.
+Ordinary Git clients connect through SSH or Smart HTTP behind a TLS gateway.
 Application replicas have no persistent repository
 volume: PostgreSQL stores authoritative refs/permissions and S3 stores immutable native Git
 pack/idx objects. Requests use bounded Rust-owned buffers and immutable object-store ranges. Optional
@@ -57,8 +57,9 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
   preserve leased source ownership. Source cleanup is a durable job run by a separately elected
   same-binary maintenance Deployment, never synchronous serving-path deletion.
 - Supported fetch behavior includes Git protocol v0/v1/v2, shallow clones, tags and notes.
-  Smart HTTP verifies Secret-backed credentials for each request and applies the same repository
-  permissions as SSH. An optional HTTPRoute attaches to an existing Istio Gateway API listener.
+  SSH and authenticated Smart HTTP share [user, service and group grants](OPERATIONS.md#repository-administration).
+  A separate, optional listener supports [anonymous clone and fetch](OPERATIONS.md#anonymous-http-listener)
+  only for explicitly selected repositories.
 
 ### Path history and imported repositories
 
@@ -74,6 +75,10 @@ can share signed parent and changed-path blocks across processes. The query stil
 verifies the full commit inventory; it can skip tree comparisons for known misses.
 
 ## Releases and Helm
+
+**Unreleased:** source layout 3 adds group membership, multiple write prefixes and
+`git-rs access` for operators and automation. [Migrate the source database](OPERATIONS.md#source-layout-3)
+before enabling the new runtime. Anonymous HTTP and the custom SSH adapter default to off.
 
 **0.1.9** keeps clone, fetch and history snapshots usable across concurrent
 pushes. A `large-v1` server with an explicit memory limit reserves one ordinary
@@ -159,7 +164,7 @@ and [current package billing](https://docs.github.com/en/billing/concepts/produc
 
 ## Native client usage
 
-Use the shared OpenSSH account `git-rs`; server-managed public-key mappings select each logical
+The default sidecar uses the shared OpenSSH account `git-rs`; server-managed public-key mappings select each logical
 principal. Existing OpenSSH agents and hardware-backed keys work through normal SSH authentication.
 Verify the server host key through a trusted channel before connecting.
 
@@ -294,9 +299,9 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   This is backing-capacity accounting, not a process/pod RSS or allocator-overhead guarantee.
 - Default branch `main` is protected from deletion/rewind, including owner pushes. Read access
   is repository-wide; ref write prefixes do not hide objects or branches from readers.
-- Source schema v2 adds durable maintenance fencing, jobs, result journals and permanent retired
-  identities. Upgrade it with maintenance disabled before enabling the separate worker Deployment;
-  downgrade to a schema-v1 binary is unsupported. Derived-cache migrations remain independent.
+- Source schema v3 preserves the existing grants, maintenance fences, jobs, journals and retired
+  identities. Upgrade with maintenance disabled. Downgrading the source layout is unsupported.
+  Derived-cache migrations remain independent.
 - No Git LFS service, filtered clone promises, operator-managed
   coordinated PITR, version-aware object purge or automatic serving-path garbage collection.
 - Local integration tests do not prove CNPG synchronous failover, Ceph durability or recovery

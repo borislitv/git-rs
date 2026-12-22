@@ -74,7 +74,7 @@ CREATE TABLE repository_leases (
     expires_at timestamptz NOT NULL
 );
 CREATE INDEX ON repository_leases (repo_id, expires_at);
-ELSIF NOT (SELECT count(*)=1 AND min(version) IN (1,2) FROM schema_version) THEN
+ELSIF NOT (SELECT count(*)=1 AND min(version) IN (1,2,3) FROM schema_version) THEN
     RAISE EXCEPTION 'unsupported metadata schema version';
 END IF;
 END $initialize$;
@@ -86,7 +86,7 @@ CREATE OR REPLACE FUNCTION publish(
 ) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE
     r repositories%ROWTYPE;
-    permission permissions%ROWTYPE;
+    write_role text;
     previous operations%ROWTYPE;
     current_oid bytea;
     zero_oid bytea := decode(repeat('00', 20), 'hex');
@@ -108,8 +108,6 @@ BEGIN
         UPDATE operations SET confirmations = confirmations + 1 WHERE id = p_operation;
         RETURN previous.generation;
     END IF;
-    SELECT * INTO permission FROM permissions WHERE repo_id = p_repo AND principal = p_principal;
-    IF NOT FOUND OR permission.role = 'reader' THEN RAISE EXCEPTION 'write denied'; END IF;
     IF cardinality(p_names) IS NULL OR cardinality(p_names) NOT BETWEEN 1 AND 10000
        OR cardinality(p_old) IS DISTINCT FROM cardinality(p_names)
        OR cardinality(p_new) IS DISTINCT FROM cardinality(p_names)
@@ -124,13 +122,18 @@ BEGIN
         IF p_names[i] IS NULL OR p_old[i] IS NULL OR p_new[i] IS NULL OR p_fast_forward[i] IS NULL
            OR octet_length(p_old[i])<>20 OR octet_length(p_new[i])<>20
         THEN RAISE EXCEPTION 'invalid command fields'; END IF;
-        IF substring(p_names[i] FROM 1 FOR octet_length(permission.write_prefix)) <> permission.write_prefix
-        THEN RAISE EXCEPTION 'ref write denied'; END IF;
+        -- Only a matching grant can authorize this command. In particular a
+        -- narrow maintainer grant never upgrades a broader writer grant.
+        SELECT role INTO write_role FROM permissions
+        WHERE repo_id=p_repo AND principal=p_principal AND role <> 'reader'
+          AND substring(p_names[i] FROM 1 FOR octet_length(write_prefix))=write_prefix
+        ORDER BY (role='writer') LIMIT 1;
+        IF NOT FOUND THEN RAISE EXCEPTION 'ref write denied'; END IF;
         SELECT oid INTO current_oid FROM refs WHERE repo_id = p_repo AND name = p_names[i];
         IF coalesce(current_oid, zero_oid) <> p_old[i] THEN RAISE EXCEPTION 'stale old OID'; END IF;
         IF p_names[i] = r.default_ref AND (p_new[i] = zero_oid OR p_fast_forward[i] IS NOT TRUE)
         THEN RAISE EXCEPTION 'default branch protected'; END IF;
-        IF permission.role = 'writer' AND
+        IF write_role = 'writer' AND
            (p_new[i] = zero_oid OR p_fast_forward[i] IS NOT TRUE OR
             (substring(p_names[i] FROM 1 FOR 10) = convert_to('refs/tags/', 'UTF8') AND p_old[i] <> zero_oid))
         THEN RAISE EXCEPTION 'maintainer permission required'; END IF;

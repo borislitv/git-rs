@@ -34,7 +34,8 @@ class Repository(Fixture):
             run([self.cli, "init-cache"], self.foreground, "initialize cache")
             run([self.cli, "schema-ready"], self.foreground, "read-only startup check")
         self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES('{self.repo}','{self.slug}');"
-                   f"INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES('{self.repo}','writer','owner');")
+                   "INSERT INTO git_rs.acl_subjects(id,kind) VALUES('writer','service');"
+                   f"INSERT INTO git_rs.acl_grants(repo_id,principal,role) VALUES('{self.repo}','writer','owner');")
         self.grant("alice", "reader")
         require(self.admin("SELECT count(*) FROM git_rs.warm_targets") == "0", "no path slots")
         require(self.sql(self.reader, "SELECT NOT has_table_privilege('git_rs.refs','SELECT,UPDATE') "

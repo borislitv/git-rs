@@ -170,9 +170,10 @@ impl Drop for Barrier {
 
 pub fn migrate() -> Result<()> {
     sql(&format!(
-        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} {} COMMIT;",
+        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} {} {} COMMIT;",
         include_str!("../migrations/001.sql"),
         include_str!("../migrations/002_maintenance.sql"),
+        include_str!("../migrations/003_access.sql"),
         include_str!("../migrations/current_functions.sql"),
         include_str!("../migrations/warm_reads.sql"),
         include_str!("../migrations/receive_closure.sql")
@@ -236,7 +237,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
 }
 
 pub fn source_initialized() -> Result<()> {
-    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "2" {
+    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "3" {
         return Err(invalid("source schema is not initialized for repository warming"));
     }
     Ok(())
@@ -245,38 +246,22 @@ pub fn source_initialized() -> Result<()> {
 pub fn create(slug: &str, owner: &str) -> Result<()> {
     auth::repository(slug)?;
     auth::principal(owner)?;
-    let id = scratch::identifier()?;
+    let id = text(&scratch::identifier()?);
+    let slug = text(slug);
+    let owner = text(owner);
     sql(&format!(
-        "BEGIN; INSERT INTO repositories(id,slug) VALUES({}::uuid,{}); INSERT INTO permissions(repo_id,principal,role) VALUES({}::uuid,{},'owner'); COMMIT;",
-        text(&id),
-        text(slug),
-        text(&id),
-        text(owner)
+        "BEGIN; SET LOCAL synchronous_commit=on;
+         UPDATE acl_state SET revision=revision+1;
+         INSERT INTO acl_subjects(id,kind) VALUES({owner},'legacy') ON CONFLICT DO NOTHING;
+         INSERT INTO repositories(id,slug) VALUES({id}::uuid,{slug});
+         INSERT INTO acl_grants(repo_id,principal,role) VALUES({id}::uuid,
+           (SELECT id FROM acl_subjects WHERE id={owner} AND enabled),'owner'); COMMIT;"
     ))?;
     Ok(())
 }
 
 pub fn grant(slug: &str, actor: &str, subject: &str, role: &str, prefix: &[u8]) -> Result<()> {
-    auth::repository(slug)?;
-    auth::principal(actor)?;
-    auth::principal(subject)?;
-    if !["reader", "writer", "maintainer", "owner", "none"].contains(&role)
-        || !prefix.starts_with(b"refs/")
-        || !prefix.ends_with(b"/")
-    {
-        return Err(invalid("invalid grant"));
-    }
-    sql(&format!(
-        "BEGIN; DO $body$ DECLARE r repositories%ROWTYPE; BEGIN SELECT * INTO STRICT r FROM repositories WHERE slug={} FOR UPDATE; IF NOT EXISTS(SELECT 1 FROM permissions WHERE repo_id=r.id AND principal={} AND role='owner') THEN RAISE EXCEPTION 'owner required'; END IF; DELETE FROM permissions WHERE repo_id=r.id AND principal={}; IF {} <> 'none' THEN INSERT INTO permissions VALUES(r.id,{},{},{}); END IF; UPDATE repositories SET generation=generation+1 WHERE id=r.id; END $body$; COMMIT;",
-        text(slug),
-        text(actor),
-        text(subject),
-        text(role),
-        text(subject),
-        text(role),
-        bytes(prefix)
-    ))?;
-    Ok(())
+    crate::access::replace(slug, actor, subject, role, prefix)
 }
 
 pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
@@ -295,13 +280,17 @@ pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
 
 fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>) -> String {
     let guard = lease.map(|id| format!(" AND EXISTS(SELECT 1 FROM repository_leases WHERE id={}::uuid AND repo_id=r.id AND NOT exclusive AND expires_at > clock_timestamp())", text(id))).unwrap_or_default();
-    let repo = format!(
-        "(SELECT id FROM repositories r WHERE slug={}{guard})",
-        text(slug)
-    );
+    let authorized = authorized_repository(slug, principal, write);
+    let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
+    format!(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;"
+    )
+}
+
+fn authorized_repository(slug: &str, principal: &str, write: bool) -> String {
     let role = if write { "AND p.role <> 'reader'" } else { "" };
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r JOIN permissions p ON r.id=p.repo_id WHERE r.slug={} AND p.principal={} {role}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;",
+        "r.slug={} AND EXISTS (SELECT FROM permissions p WHERE p.repo_id=r.id AND p.principal={} {role})",
         text(slug),
         text(principal)
     )
@@ -400,17 +389,31 @@ fn read_snapshot(
 /// native client connection without retaining the repository row lock during a
 /// large snapshot. A streamed hold is cleaned up if the later read/COMMIT fails.
 pub fn leased_snapshot(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
-    auth::repository(slug)?;
     auth::principal(principal)?;
+    acquire_lease(slug, principal, write)
+}
+
+pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
+    let filter = authorized_repository(auth::repository(slug)?, crate::access::ANONYMOUS, false);
+    let allowed = sql(&format!(
+        "SELECT 1 FROM repositories r WHERE {filter} AND (SELECT version FROM schema_version)=3;"
+    ))?;
+    Ok(allowed.trim() == "1")
+}
+
+pub(crate) fn anonymous_snapshot(slug: &str) -> Result<(Snapshot, Barrier)> {
+    acquire_lease(slug, crate::access::ANONYMOUS, false)
+}
+
+fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
+    auth::repository(slug)?;
     let remaining = process::remaining()?;
     let lifetime = lease_seconds(remaining)?;
     let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
     let id = scratch::identifier()?;
-    let role = if write { "AND p.role <> 'reader'" } else { "" };
+    let authorized = authorized_repository(slug, principal, write);
     let query = format!(
-        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r JOIN permissions p ON r.id=p.repo_id WHERE r.slug={} AND p.principal={} {role} FOR UPDATE OF r; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
-        text(slug),
-        text(principal),
+        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
         text(&id),
         text(slug),
         text(&id)

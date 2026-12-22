@@ -4,6 +4,7 @@ use crate::{
     engine::{Cgi, Engine},
     invalid,
     metrics::{self, Metric, Outcome, RequestTimer, Stage, Transport},
+    object_source::Reader,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -279,9 +280,16 @@ pub fn handle_authenticated(
     handle_with_auth(&mut stream, engine, Authentication::Basic(credentials))
 }
 
+/// Separate, explicitly enabled upload-pack listener. There is no fallback
+/// between an authentication failure and anonymous access in either direction.
+pub fn handle_anonymous(mut stream: TcpStream, engine: &Engine) -> Result<()> {
+    handle_with_auth(&mut stream, engine, Authentication::Anonymous)
+}
+
 enum Authentication<'a> {
     Development(&'a str),
     Basic(&'a HttpCredentials),
+    Anonymous,
 }
 
 fn handle_with_auth(
@@ -327,6 +335,22 @@ fn handle_bounded(
             }
         };
     let principal = match authentication {
+        Authentication::Anonymous => {
+            // Return the same response for missing and private repositories.
+            // The lease, snapshot and ongoing checks independently enforce ACLs.
+            if request.authorization.is_some()
+                || request.service != Service::Upload
+                || !matches!(request.action, Action::Git(_))
+                || !crate::metadata::anonymous_allowed(&request.slug)?
+            {
+                timer.outcome(Outcome::Unauthorized);
+                stream.write_all(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            crate::upload::http(engine, &request, Reader::Anonymous, &mut input, stream)?;
+            timer.outcome(Outcome::Success);
+            return Ok(());
+        }
         Authentication::Development(principal) => principal,
         Authentication::Basic(credentials) => match request.authenticate(credentials) {
             Some(principal) => principal,
@@ -355,7 +379,13 @@ fn handle_bounded(
         }
         return result;
     }
-    let result = crate::upload::http(engine, &request, principal, &mut input, stream);
+    let result = crate::upload::http(
+        engine,
+        &request,
+        Reader::Principal(principal),
+        &mut input,
+        stream,
+    );
     if result.is_ok() {
         timer.outcome(Outcome::Success);
     }

@@ -2,7 +2,7 @@ nameOverride: ""
 fullnameOverride: ""
 replicaCount: 2
 rollingUpdate: {} # Empty uses the Deployment defaults.
-listenHost: "0.0.0.0" # Use "[::]" for IPv6 HTTP and health listeners.
+listenHost: "0.0.0.0" # Use "[::]" for IPv6 HTTP, health and built-in SSH.
 image:
   repository: ghcr.io/borislitv/git-rs
   tag: "" # Defaults to Chart.appVersion.
@@ -86,6 +86,8 @@ maintenance:
 
 ssh:
   enabled: true
+  # Optional trusted replacement for OpenSSH. See README for the socket contract.
+  adapter: {}
   # Existing Secrets; private keys and identity mappings are never chart values.
   hostKeysSecret: git-rs-ssh-host-keys
   authorizedKeysSecret: git-rs-ssh-authorized-keys
@@ -99,6 +101,9 @@ ssh:
       cpu: "1"
       memory: 128Mi
 
+anonymousHttp:
+  enabled: false # Separate upload-only listener; requires an explicit repository grant.
+  port: 8082
 http:
   enabled: false
   # Existing Secret: PRINCIPAL TOKEN lines. Requires HTTPS and encrypted pod path.
