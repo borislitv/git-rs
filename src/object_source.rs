@@ -14,7 +14,7 @@ use git_rs_core::{
 };
 use std::{cell::Cell, sync::Arc};
 
-const MAX_PACKS: usize = 4096;
+pub(crate) const MAX_PACKS: usize = 4096;
 const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const SOURCE_METADATA_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK_BYTES: u64 = 4 * 1024 * 1024;

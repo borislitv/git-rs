@@ -13,7 +13,8 @@ use std::{
     time::Duration,
 };
 
-const SLOTS: usize = 256;
+const BASE_SLOTS: usize = 256;
+const FLIGHTS: usize = 256;
 const MAX_KEY: usize = 2048;
 
 pub struct CachedBytes {
@@ -48,10 +49,22 @@ struct Flight {
 }
 
 struct State {
-    entries: [Option<Entry>; SLOTS],
-    flights: [Option<Weak<Flight>>; SLOTS],
+    // Sorted, preallocated table. Hits are logarithmic even for a large catalog.
+    entries: Vec<Entry>,
+    flights: [Option<Weak<Flight>>; FLIGHTS],
     tick: u64,
     invalidation: u64,
+}
+
+impl State {
+    fn victim(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
+            .min_by_key(|(_, entry)| entry.tick)
+            .map(|(slot, _)| slot)
+    }
 }
 
 struct Loading(Arc<Flight>);
@@ -68,8 +81,12 @@ impl Drop for Loading {
 
 pub struct Cache {
     state: Mutex<State>,
+    // Only invalidators take this lock, always before the table lock. Dropping
+    // a full prefix needs no new allocation and does not block hits or fills.
+    removed: Mutex<Vec<Entry>>,
     budget: CapacityBudget,
     flight_budget: CapacityBudget,
+    slots: usize,
     max_entry: usize,
     dense_limit: usize,
 }
@@ -90,7 +107,7 @@ impl Cache {
     }
 
     pub(crate) fn fits_catalog(&self, packs: usize) -> bool {
-        self.dense_limit > 0 && packs <= SLOTS / 2
+        self.dense_limit > 0 && packs <= self.slots / 2
     }
 
     /// Keep a large immutable index eligible for single-flight across lanes
@@ -102,20 +119,42 @@ impl Cache {
         } else {
             8 << 20
         };
-        Self::new(capacity, limit)
+        // Even a tiny pack needs separate index and data entries. A scan just
+        // larger than a fixed LRU table misses on every subsequent pass. Allow
+        // one slot per 4 KiB, capped at four per supported pack (index, first
+        // and last block, and room for sparse reads). Keep flight limits fixed.
+        let slots = (capacity / 4096).clamp(BASE_SLOTS, 4 * crate::object_source::MAX_PACKS);
+        Self::with_slots(capacity, limit, slots)
     }
 
     pub fn new(capacity: usize, max_entry: usize) -> Self {
-        let flights = (capacity / 8).min(SLOTS * (std::mem::size_of::<Flight>() + MAX_KEY + 64));
+        Self::with_slots(capacity, max_entry, BASE_SLOTS)
+    }
+
+    fn with_slots(capacity: usize, max_entry: usize, slots: usize) -> Self {
+        let flights = (capacity / 8).min(FLIGHTS * (std::mem::size_of::<Flight>() + MAX_KEY + 64));
+        let mut entries = Vec::new();
+        let mut removed = Vec::new();
+        if entries.try_reserve_exact(slots).is_err() || removed.try_reserve_exact(slots).is_err() {
+            entries = Vec::with_capacity(BASE_SLOTS);
+            removed = Vec::with_capacity(BASE_SLOTS);
+        }
+        // The base table is fixed process overhead. Pay for its expansion
+        // from the configured cache budget, not the per-request CPU budget.
+        let extra = (entries.capacity() + removed.capacity() - 2 * BASE_SLOTS)
+            * std::mem::size_of::<Entry>();
+        let slots = slots.min(entries.capacity()).min(removed.capacity());
         Self {
             state: Mutex::new(State {
-                entries: std::array::from_fn(|_| None),
+                entries,
                 flights: std::array::from_fn(|_| None),
                 tick: 0,
                 invalidation: 0,
             }),
-            budget: CapacityBudget::new(capacity - flights),
+            removed: Mutex::new(removed),
+            budget: CapacityBudget::new((capacity - flights).saturating_sub(extra)),
             flight_budget: CapacityBudget::new(flights),
+            slots,
             max_entry,
             dense_limit: 0,
         }
@@ -137,24 +176,24 @@ impl Cache {
     /// still own their backing and charge; concurrent fills cannot reinstall an
     /// entry across this invalidation boundary. No I/O runs under the table lock.
     pub fn invalidate_prefix(&self, prefix: &str) {
-        let removed: [Option<Entry>; SLOTS] = {
+        let mut removed = self
+            .removed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             state.invalidation = state.invalidation.wrapping_add(1);
-            std::array::from_fn(|index| {
-                if state.entries[index]
-                    .as_ref()
-                    .is_some_and(|entry| entry.key.starts_with(prefix))
-                {
-                    state.entries[index].take()
-                } else {
-                    None
-                }
-            })
-        };
-        drop(removed);
+            let first = state
+                .entries
+                .partition_point(|entry| entry.key.as_str() < prefix);
+            let count =
+                state.entries[first..].partition_point(|entry| entry.key.starts_with(prefix));
+            removed.extend(state.entries.drain(first..first + count));
+        }
+        removed.clear();
     }
 
     fn hit(&self, key: &str, size: usize) -> Result<Option<Arc<CachedBytes>>> {
@@ -164,12 +203,11 @@ impl Cache {
             .unwrap_or_else(|poison| poison.into_inner());
         state.tick = state.tick.wrapping_add(1);
         let tick = state.tick;
-        if let Some(entry) = state
+        if let Ok(index) = state
             .entries
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.key == key)
+            .binary_search_by(|entry| entry.key.as_str().cmp(key))
         {
+            let entry = &mut state.entries[index];
             if entry.bytes.len() != size {
                 return Err(invalid("immutable source cache size changed"));
             }
@@ -186,15 +224,7 @@ impl Cache {
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let victim = state
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, entry)| entry.as_ref().map(|entry| (slot, entry)))
-                .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(slot, _)| slot);
-            victim.and_then(|slot| state.entries[slot].take())
+            state.victim().map(|slot| state.entries.remove(slot))
         };
         // Backing deallocation/admission return never occurs under the table lock.
         let evicted = removed.is_some();
@@ -318,7 +348,7 @@ impl Cache {
         let mut metadata = None;
         let overhead =
             std::mem::size_of::<CachedBytes>() + std::mem::size_of::<CapacityBuffer>() + 80;
-        for _ in 0..=SLOTS {
+        for _ in 0..=self.slots {
             check()?;
             if let Ok(reservation) = self.budget.reservation(overhead + key.len()) {
                 metadata = Some(reservation);
@@ -333,7 +363,7 @@ impl Cache {
             return Ok(None);
         };
         let mut data = None;
-        for _ in 0..=SLOTS {
+        for _ in 0..=self.slots {
             check()?;
             if let Ok(bytes) = self.budget.buffer(size) {
                 data = Some(bytes);
@@ -373,23 +403,24 @@ impl Cache {
             state.tick = state.tick.wrapping_add(1);
             let tick = state.tick;
             if state.invalidation == invalidation {
-                let slot = state.entries.iter().position(Option::is_none).or_else(|| {
-                    state
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(slot, entry)| entry.as_ref().map(|entry| (slot, entry)))
-                        .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
-                        .min_by_key(|(_, entry)| entry.tick)
-                        .map(|(slot, _)| slot)
-                });
-                slot.and_then(|slot| {
-                    state.entries[slot].replace(Entry {
-                        key: name,
-                        tick,
-                        bytes: bytes.clone(),
-                    })
-                })
+                let removed = if state.entries.len() == self.slots {
+                    state.victim().map(|slot| state.entries.remove(slot))
+                } else {
+                    None
+                };
+                if state.entries.len() < self.slots {
+                    // This flight owns the key until after insertion.
+                    let slot = state.entries.partition_point(|entry| entry.key < name);
+                    state.entries.insert(
+                        slot,
+                        Entry {
+                            key: name,
+                            tick,
+                            bytes: bytes.clone(),
+                        },
+                    );
+                }
+                removed
             } else {
                 None
             }
@@ -405,6 +436,34 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_small_pack_catalog_scans_reuse_indexes_and_ranges() -> Result<()> {
+        // A sparse read checks an index and at least one pack block per
+        // catalog entry. Evicting the next key at each step defeats the cache.
+        let cache = Cache::source(16 << 20, false);
+        for pass in 0..2 {
+            for pack in 0..512 {
+                for part in ["index", "block"] {
+                    let key = format!("source:{pack}:{part}");
+                    let value = cache.get_or_load(&key, 2048, |bytes| {
+                        assert_eq!(pass, 0, "unexpected refetch of {key}");
+                        bytes.fill(pack as u8);
+                        Ok(())
+                    })?;
+                    assert_eq!(value.unwrap()[0], pack as u8);
+                }
+            }
+        }
+        assert!(cache.allocated() <= 16 << 20);
+        cache.invalidate_prefix("source:1:");
+        cache.get_or_load("source:10:index", 2048, |_| panic!("unrelated entry"))?;
+        let fresh = cache.get_or_load("source:1:index", 2048, |_| Ok(()))?;
+        assert_eq!(fresh.unwrap()[0], 0);
+        cache.invalidate_prefix("source:");
+        assert_eq!(cache.allocated(), 0);
+        Ok(())
+    }
 
     #[test]
     fn large_index_can_be_shared_while_range_space_remains_bounded() -> Result<()> {
