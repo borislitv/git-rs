@@ -82,7 +82,8 @@ including error, cancellation and unwind. Repeated timed wakeups do not create
 additional observations. Nonwaiting cache hits/fills do not count as waits.
 
 HTTP discovery and each RPC are separate requests; one Git command can create
-multiple requests. HTTP 400/401 responses have their own outcomes. Other parsing,
+multiple requests. HTTP 400/401 responses have their own outcomes. An anonymous
+listener's empty 404 is an `error`, not a Basic `unauthorized` challenge. Other parsing,
 authorization, dependency or transport failures use `error`; this is not an HTTP
 status-code metric. Request observations include failures before repository
 selection and record unwinding as an error. Admission rejections have a separate

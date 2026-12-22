@@ -1,13 +1,17 @@
 //! Trusted operator CLI. Never expose this interface or its DB credentials
 //! through the Git transports. An actor is an assertion by the operator.
 use crate::{
-    Result, auth, invalid,
+    Result, auth, database, invalid,
     metadata::{sql, text},
+    metrics::{self, Dependency, Metric},
     protocol::{hex, unhex},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, io::Read};
+use std::{
+    collections::BTreeSet,
+    io::{BufWriter, Read, Write},
+};
 
 pub(crate) const ANONYMOUS: &str = "anonymous:";
 const MAX_PATCH: u64 = 1024 * 1024;
@@ -40,11 +44,21 @@ enum Change {
     },
     Revoke {
         subject: String,
-        prefix: String,
+        #[serde(default, deserialize_with = "provided")]
+        prefix: Option<String>,
+        #[serde(default, deserialize_with = "provided")]
+        prefix_hex: Option<String>,
     },
     Anonymous {
         enabled: bool,
     },
+}
+
+// Missing is distinct from an explicit null in the versioned patch format.
+fn provided<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 fn group(id: &str) -> Result<()> {
@@ -70,7 +84,7 @@ fn assignment(op: &str, subject: &str, role: &str, prefix: &[u8]) -> Result<Valu
         if !matches!(role, "reader" | "writer" | "maintainer" | "owner") {
             return Err(invalid("invalid grant role"));
         }
-        if matches!(role, "owner" | "reader") && prefix != b"refs/" {
+        if op == "grant" && matches!(role, "owner" | "reader") && prefix != b"refs/" {
             return Err(invalid("reader and owner require refs/"));
         }
         crate::repository::ref_name(&[prefix, b"x"].concat())?;
@@ -109,8 +123,21 @@ impl Change {
                 role,
                 prefix,
             } if repository => assignment("grant", &subject, &role, prefix.as_bytes()),
-            Self::Revoke { subject, prefix } if repository => {
-                assignment("revoke", &subject, "none", prefix.as_bytes())
+            Self::Revoke {
+                subject,
+                prefix,
+                prefix_hex,
+            } if repository => {
+                let bytes = match (prefix, prefix_hex) {
+                    (Some(name), None) => name.into_bytes(),
+                    (None, Some(encoded)) => unhex(encoded.as_bytes())?,
+                    _ => {
+                        return Err(invalid(
+                            "revoke requires exactly one of prefix or prefix_hex",
+                        ));
+                    }
+                };
+                assignment("revoke", &subject, "none", &bytes)
             }
             Self::Anonymous { enabled } if repository => Ok(json!({
                 "op":if enabled {"grant"} else {"revoke"}, "subject":ANONYMOUS,
@@ -189,23 +216,15 @@ fn patch(scope: Scope<'_>, input: impl Read, dry_run: bool) -> Result<Value> {
     execute(scope, Some(patch.revision), &changes, dry_run)
 }
 
-// One bounded row per item, not an unbounded JSON aggregate on the server.
-fn list(repo: Option<&str>, principal: Option<&str>) -> Result<Value> {
-    let mut query = String::from(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT revision FROM acl_state;",
-    );
-    let mut result = json!({"version":1});
-    if let Some(repo) = repo {
-        result["repository"] = json!(auth::repository(repo)?);
-        let slug = text(repo);
-        query.push_str(&format!(
-            "SELECT 'found' FROM repositories WHERE slug={slug};"
-        ));
+// A single read-only snapshot, streamed rather than accumulated in sql() or
+// json_agg. Leave the document incomplete on a failed read or transaction.
+fn list(repo: Option<&str>, principal: Option<&str>, output: &mut impl Write) -> Result<()> {
+    let rows = if let Some(repo) = repo {
+        let slug = text(auth::repository(repo)?);
         let (table, via, filter) = if let Some(id) = principal {
             if id != ANONYMOUS {
                 auth::principal(id)?;
             }
-            result["principal"] = json!(id);
             (
                 "permissions",
                 "via",
@@ -214,53 +233,97 @@ fn list(repo: Option<&str>, principal: Option<&str>) -> Result<Value> {
         } else {
             ("acl_grants", "g.principal", String::new())
         };
-        result["grants"] = json!([]);
-        query.push_str(&format!(
-            "SELECT 'grant',{via},role,encode(write_prefix,'hex')
-          FROM {table} g JOIN repositories r ON r.id=g.repo_id WHERE r.slug={slug}{filter}
-          ORDER BY 2,4,3;"
-        ));
+        // Historical prefixes can exceed the normal 8 KiB wire row. Keep
+        // even binary ones exact and order fragments within each assignment.
+        format!("SELECT 'revision',revision FROM acl_state WHERE EXISTS(SELECT FROM repositories WHERE slug={slug});
+            SELECT 'grant',{via},role,pos,octet_length(write_prefix),
+                   encode(substring(write_prefix FROM pos FOR 3072),'hex')
+            FROM {table} g JOIN repositories r ON r.id=g.repo_id
+            CROSS JOIN LATERAL generate_series(1,greatest(1,octet_length(write_prefix)),3072) AS chunk(pos)
+            WHERE r.slug={slug}{filter} ORDER BY {via} COLLATE \"C\",write_prefix,role,pos;")
     } else {
-        result["subjects"] = json!([]);
-        result["members"] = json!([]);
-        query.push_str(
-            "SELECT 'subject',id,kind,enabled FROM acl_subjects ORDER BY id;
-            SELECT 'member',group_id,principal FROM acl_members ORDER BY group_id,principal;",
-        );
-    }
-    query.push_str("COMMIT;");
-    let data = sql(&query)?;
-    let mut rows = data.lines();
-    result["revision"] = json!(
-        rows.next()
-            .ok_or_else(|| invalid("missing access revision"))?
-            .parse::<i64>()?
-    );
-    if repo.is_some() && rows.next() != Some("found") {
-        return Err(invalid("repository unavailable"));
-    }
-    for row in rows {
-        let (field, value) = match row.split('\t').collect::<Vec<_>>().as_slice() {
-            ["subject", id, kind, enabled] => (
-                "subjects",
-                json!({"subject":id,"kind":kind,"enabled":*enabled=="t"}),
-            ),
-            ["member", team, id] => ("members", json!({"subject":team,"principal":id})),
-            ["grant", id, role, encoded] => {
-                let mut grant = json!({"subject":id,"role":role,"prefix_hex":encoded});
-                if let Ok(prefix) = String::from_utf8(unhex(encoded.as_bytes())?) {
-                    grant["prefix"] = json!(prefix);
+        "SELECT 'revision',revision FROM acl_state;
+         SELECT 'item',json_build_object('subject',id,'kind',kind,'enabled',enabled) FROM acl_subjects ORDER BY id;
+         SELECT 'members';
+         SELECT 'item',json_build_object('subject',group_id,'principal',principal) FROM acl_members ORDER BY group_id,principal;".into()
+    };
+    let query = format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; {rows} COMMIT;");
+    let mut started = false;
+    let mut separator = "";
+    let mut prefix = Vec::new();
+    let mut offset = 0;
+    metrics::measure(Metric::Dependency(Dependency::Sql), || {
+        database::rows(&query, |row| {
+            match row.split('\t').collect::<Vec<_>>().as_slice() {
+                ["revision", revision] if !started => {
+                    write!(
+                        output,
+                        "{{\"version\":1,\"revision\":{},",
+                        revision.parse::<i64>()?
+                    )?;
+                    if let Some(repo) = repo {
+                        write!(output, "\"repository\":{},", json!(repo))?;
+                        if let Some(id) = principal {
+                            write!(output, "\"principal\":{},", json!(id))?;
+                        }
+                        output.write_all(b"\"grants\":[")?;
+                    } else {
+                        output.write_all(b"\"subjects\":[")?;
+                    }
+                    started = true;
                 }
-                ("grants", grant)
+                ["members"] if started && repo.is_none() => {
+                    output.write_all(b"],\"members\":[")?;
+                    separator = "";
+                }
+                ["item", item] if started && repo.is_none() => {
+                    write!(output, "{separator}{item}")?;
+                    separator = ",";
+                }
+                ["grant", id, role, pos, len, data] if started && repo.is_some() => {
+                    let len = len.parse::<usize>()?;
+                    if pos.parse::<usize>()? != offset + 1 {
+                        return Err(invalid("invalid prefix fragment"));
+                    }
+                    if offset == 0 {
+                        write!(
+                            output,
+                            "{separator}{{\"subject\":{},\"role\":{},\"prefix_hex\":\"",
+                            json!(id),
+                            json!(role)
+                        )?;
+                    }
+                    output.write_all(data.as_bytes())?;
+                    offset += data.len() / 2;
+                    // The optional human-readable copy is bounded independently
+                    // of both the number of grants and any oversized legacy row.
+                    if len <= MAX_PATCH as usize {
+                        prefix.extend(unhex(data.as_bytes())?);
+                    }
+                    if offset == len {
+                        output.write_all(b"\"")?;
+                        if prefix.len() == len
+                            && let Ok(name) = std::str::from_utf8(&prefix)
+                        {
+                            output.write_all(b",\"prefix\":")?;
+                            serde_json::to_writer(&mut *output, name)?;
+                        }
+                        output.write_all(b"}")?;
+                        prefix.clear();
+                        offset = 0;
+                        separator = ",";
+                    }
+                }
+                _ => return Err(invalid("invalid access response")),
             }
-            _ => return Err(invalid("invalid access response")),
-        };
-        result[field]
-            .as_array_mut()
-            .ok_or_else(|| invalid("unexpected access row"))?
-            .push(value);
+            Ok(())
+        })
+    })?;
+    if !started || offset != 0 {
+        return Err(invalid("repository or access snapshot unavailable"));
     }
-    Ok(result)
+    writeln!(output, "]}}")?;
+    Ok(())
 }
 
 fn one(scope: Scope<'_>, change: Change) -> Result<Value> {
@@ -269,11 +332,19 @@ fn one(scope: Scope<'_>, change: Change) -> Result<Value> {
 
 /// Print exactly one JSON document on success. Batch edits use stdin only.
 pub fn run(args: &[String]) -> Result<()> {
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    run_with_io(args, std::io::stdin().lock(), &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+
+/// Trusted operator entry point with caller-provided patch and result streams.
+pub fn run_with_io(args: &[String], input: impl Read, mut output: impl Write) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let result = match args.as_slice() {
-        ["list"] => list(None, None),
-        ["list", repo] => list(Some(repo), None),
-        ["explain", repo, id] => list(Some(repo), Some(id)),
+        ["list"] => return list(None, None, &mut output),
+        ["list", repo] => return list(Some(repo), None, &mut output),
+        ["explain", repo, id] => return list(Some(repo), Some(id), &mut output),
         ["subject", kind, id, state @ ("enabled" | "disabled")] => one(
             None,
             Change::Subject {
@@ -302,7 +373,8 @@ pub fn run(args: &[String]) -> Result<()> {
             Some((repo, actor)),
             Change::Revoke {
                 subject: (*id).into(),
-                prefix: (*prefix).into(),
+                prefix: Some((*prefix).into()),
+                prefix_hex: None,
             },
         ),
         ["anonymous", repo, actor, state @ ("on" | "off")] => one(
@@ -311,22 +383,22 @@ pub fn run(args: &[String]) -> Result<()> {
                 enabled: *state == "on",
             },
         ),
-        ["apply"] | ["apply", "--dry-run"] => patch(None, std::io::stdin().lock(), args.len() == 2),
+        ["apply"] | ["apply", "--dry-run"] => patch(None, input, args.len() == 2),
+        ["apply", "--repo", repo, "--actor", actor]
+        | ["apply", "--repo", repo, "--actor", actor, "--dry-run"] => {
+            patch(Some((repo, actor)), input, args.len() == 6)
+        }
         ["apply", repo, actor] | ["apply", repo, actor, "--dry-run"]
             if *actor != "--dry-run" && *repo != "--dry-run" =>
         {
-            patch(
-                Some((repo, actor)),
-                std::io::stdin().lock(),
-                args.len() == 4,
-            )
+            patch(Some((repo, actor)), input, args.len() == 4)
         }
         _ => {
             return Err(invalid(
-                "usage: git-rs access list [REPO] | explain REPO ID | subject KIND ID enabled|disabled | member group:NAME ID add|remove | grant REPO ACTOR ID ROLE PREFIX | revoke REPO ACTOR ID PREFIX | anonymous REPO ACTOR on|off | apply [REPO ACTOR] [--dry-run]",
+                "usage: git-rs access list [REPO] | explain REPO ID | subject KIND ID enabled|disabled | member group:NAME ID add|remove | grant REPO ACTOR ID ROLE PREFIX | revoke REPO ACTOR ID PREFIX | anonymous REPO ACTOR on|off | apply [REPO ACTOR | --repo REPO --actor ACTOR] [--dry-run]",
             ));
         }
     }?;
-    println!("{result}");
+    writeln!(output, "{result}")?;
     Ok(())
 }

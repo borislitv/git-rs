@@ -777,6 +777,15 @@ def exercise(f, large_mib, skip_ssh):
     f.stop_daemons()
 
 
+def serial_ssh(f, daemon, source, env, *args, ok=True):
+    # The terminal frame reaches the client before the backend drops the
+    # completed job and source hold. Don't mistake busy admission for an ACL
+    # denial, or race another operation on the one-slot test server.
+    wait_for(lambda: metric_value(f.health(daemon, "/metrics")[1], "git_rs_active_requests") == 0,
+             "SSH request cleanup")
+    return f.git(source, *args, env=env, ok=ok)
+
+
 def ssh_test(f, source, expected):
     # One SSH account, one service identity, access only through membership.
     f.cli("access", "subject", "service", "ssh-builder", "enabled")
@@ -815,13 +824,13 @@ def ssh_test(f, source, expected):
     known.write_text(f"[127.0.0.1]:{port} {host_key[0]} {host_key[1]}\n")
     env = dict(f.env, GIT_SSH_COMMAND=f"ssh -p {port} -i {f.base}/client-key -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known}")
     remote = f"{user}@127.0.0.1:team/project.git"
-    assert f.git(source, "ls-remote", remote, env=env).stdout == expected
+    assert serial_ssh(f, "a", source, env, "ls-remote", remote).stdout == expected
     before_push = metric_value(f.health("a", "/metrics")[1], 'git_rs_subprocess_duration_seconds_count{program="git"}')
-    f.git(source, "push", remote, "HEAD:refs/heads/ssh-tested", env=env)
+    serial_ssh(f, "a", source, env, "push", remote, "HEAD:refs/heads/ssh-tested")
     clone = f.base / "ssh-clone"
-    f.git(source, "clone", "--depth=1", remote, clone, env=env)
+    serial_ssh(f, "a", source, env, "clone", "--depth=1", remote, clone)
     assert f.git(clone, "rev-list", "--count", "HEAD").stdout.strip() == b"1"
-    f.git(clone, "fetch", "--unshallow", env=env)
+    serial_ssh(f, "a", clone, env, "fetch", "--unshallow")
     f.git(clone, "fsck", "--strict", "--full")
     assert f.git(clone, "rev-list", "--topo-order", "HEAD").stdout == f.git(source, "rev-list", "--topo-order", "HEAD").stdout
     after_push = metric_value(f.health("a", "/metrics")[1], 'git_rs_subprocess_duration_seconds_count{program="git"}')
@@ -831,7 +840,7 @@ def ssh_test(f, source, expected):
     operation = f.sql("SELECT id FROM git_rs.operations WHERE principal='ssh-builder' AND commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
     assert operation and len(operation.splitlines()) == 1
     f.cli("access", "member", "group:ssh", "ssh-builder", "remove")
-    assert f.git(source, "ls-remote", remote, env=env, ok=False).returncode
+    assert serial_ssh(f, "a", source, env, "ls-remote", remote, ok=False).returncode
     f.results["normal_ssh_rust_receive"] = {"operation_id": operation, "native_git_delta": after_push - before_push,
                                           "clone_deepen_native_fsck": True}
     f.results["ssh_authentication"] = "generated Ed25519 key, restricted forced command, strict host verification"
@@ -1008,7 +1017,14 @@ def access_test(f, source, oid, owner_url, helper, port):
             conn.close()
 
     discovery = "info/refs?service=git-upload-pack"
+    def outcomes():
+        status, body = f.health("authenticated-http", "/metrics")
+        assert status == 200
+        return tuple(metric_value(body, f'git_rs_requests_total{{transport="http",outcome="{name}"}}')
+                     for name in ("error", "unauthorized"))
+    errors, challenges = outcomes()
     denied("GET", discovery)
+    wait_for(lambda: outcomes() == (errors + 1, challenges), "anonymous denial without Basic challenge")
     reject("anonymous", repo, "bob", "on")
     access("anonymous", repo, "alice", "on")
     denied("GET", discovery, {"Authorization": "Basic invalid"})
@@ -1053,6 +1069,10 @@ def access_test(f, source, oid, owner_url, helper, port):
     def batch(*items):
         return json.dumps(dict(version=1, revision=assignments["revision"], changes=items)).encode()
     reject("apply", repo, "alice", data=batch(change, change))
+    revoke = dict(op="revoke", subject="builder", prefix_hex=change["prefix"].encode().hex())
+    reject("apply", repo, "alice", data=batch(change, revoke))
+    reject("apply", repo, "alice", data=batch(dict(revoke, prefix=change["prefix"])))
+    reject("apply", repo, "alice", data=batch(dict(revoke, prefix_hex="7g")))
     reject("apply", repo, "alice", data=batch(change, dict(change, subject="missing")))
     assert access("list", repo) == assignments
 
@@ -1085,20 +1105,38 @@ def access_test(f, source, oid, owner_url, helper, port):
     bridge.chmod(0o700)
     remote = "git@example.invalid:team/http-auth.git"
     env = dict(f.env, GIT_SSH_COMMAND=shlex.quote(str(bridge)), GIT_SSH_VARIANT="ssh")
-    assert oid in f.git(source, "ls-remote", remote, env=env).stdout
-    f.git(source, "push", remote, "HEAD:refs/heads/tmp/a", "HEAD:refs/heads/stable", env=env)
-    assert f.git(source, "push", "--atomic", remote, ":refs/heads/tmp/a", ":refs/heads/stable",
-                 env=env, ok=False).returncode
-    assert len(f.git(source, "ls-remote", remote, "refs/heads/tmp/a", "refs/heads/stable", env=env).stdout.splitlines()) == 2
-    f.git(source, "push", remote, ":refs/heads/tmp/a", env=env)
+    def ssh(*args, ok=True):
+        return serial_ssh(f, "authenticated-http", source, env, *args, ok=ok)
+
+    assert oid in ssh("ls-remote", remote).stdout
+    ssh("push", remote, "HEAD:refs/heads/tmp/a", "HEAD:refs/heads/stable")
+    assert ssh("push", "--atomic", remote, ":refs/heads/tmp/a", ":refs/heads/stable", ok=False).returncode
+    assert len(ssh("ls-remote", remote, "refs/heads/tmp/a", "refs/heads/stable").stdout.splitlines()) == 2
+    ssh("push", remote, ":refs/heads/tmp/a")
     access("member", "group:dev", "builder", "remove")
-    assert f.git(source, "push", remote, "HEAD:refs/heads/new", env=env, ok=False).returncode
+    assert ssh("push", remote, "HEAD:refs/heads/new", ok=False).returncode
     access("revoke", repo, "alice", "group:ops", "refs/heads/tmp/")
-    assert oid in f.git(source, "ls-remote", remote, env=env).stdout
+    assert oid in ssh("ls-remote", remote).stdout
     access("subject", "service", "builder", "disabled")
-    assert f.git(source, "ls-remote", remote, env=env, ok=False).returncode
+    assert ssh("ls-remote", remote, ok=False).returncode
     assert not access("explain", repo, "builder")["grants"]
     f.git(source, "-c", helper, "push", owner_url, ":refs/heads/stable")
+    # --dry-run is a legal repository and login. Ambiguous invocations must
+    # not accidentally write; named arguments support both.
+    flag = "--dry-run"
+    f.cli("create", flag, flag)
+    assignments = access("list", flag)
+    data = batch(dict(op="anonymous", enabled=True))
+    reject("apply", flag, flag, data=data)
+    assert access("apply", "--repo", flag, "--actor", flag, flag, data=data)["dry_run"]
+    assert access("list", flag) == assignments
+    assert not access("apply", "--repo", flag, "--actor", flag, data=data)["dry_run"]
+    access("anonymous", flag, flag, "off")
+    f.cli("grant", flag, flag, "narrow", "owner", "refs/heads/builds/")
+    narrow = access("list", flag)
+    f.cli("grant", flag, flag, "narrow", "owner", "refs/heads/builds/")
+    assert access("list", flag) == narrow
+    assert access("explain", flag, "narrow")["grants"][0]["prefix"] == "refs/heads/builds/"
     f.results["group_and_anonymous_access"] = "passed"
 
 

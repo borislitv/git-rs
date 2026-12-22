@@ -236,12 +236,11 @@ It neither creates permissions nor changes which principals can use signed resul
 The source object reader must independently be able to read each included repository's
 pack prefix. A narrowly scoped reader key does not gain access through SQL discovery.
 
-**Upgrade:** stop the old worker, run `git-rs migrate` as the source owner to install the
-additive schema-2 functions, then repeat `init-source` with the intended login, selector
-and principal before starting the new worker. This also installs the new function grants
-for a dedicated login. An existing `schema-ready` check alone does not do this. Old
-single-index workers see no heads for a `*` binding. Rebind to an exact slug before
-returning to one of those workers.
+**Upgrade:** follow the [source layout 3 procedure](../OPERATIONS.md#source-layout-3).
+Drain serving, maintenance, workers and other source writers before migrating.
+After `git-rs migrate`, repeat `init-source` with the intended login, selector
+and principal before starting the compatible worker. This also installs the new
+function grants for a dedicated login. `schema-ready` alone does not do this.
 
 Each sweep discovers readable repositories with `refs/heads/*` in pages of 128 UUIDs.
 Each repository has a separate head listing and a separate census, even for identical

@@ -29,6 +29,8 @@ class Adaptive(Repository):
     def migration(self):
         # A previous installation has the discovery view and binding, but
         # no dispatch functions. Only operate on the marked synthetic fixture.
+        schema = 'SELECT version FROM git_rs.schema_version'
+        require(self.admin(schema) == '3', 'expected a populated v3 source')
         before = self.source_state()
         self.admin('DROP FUNCTION git_rs.warm_pending(),git_rs.warm_claim(uuid),'
                    'git_rs.warm_renew(uuid,uuid),git_rs.warm_finish(uuid,uuid,integer);'
@@ -38,7 +40,8 @@ class Adaptive(Repository):
         init = [self.cli, 'init-source', self.login, self.slug, 'alice']
         run(init, self.source, 'explicit upgrade required', failure=b'migrate')
         for _ in range(2):
-            run([self.cli, 'migrate'], self.source, 'upgrade populated v2')
+            run([self.cli, 'migrate'], self.source, 'refresh populated v3 dispatch functions')
+            require(self.admin(schema) == '3', 'refresh changed the source layout')
             run(init, self.source, 'bind dedicated login')
         require(before == self.source_state(), 'migration changed source')
         require(self.sql(self.reader, "SELECT NOT has_table_privilege('git_rs.warm_progress',"
@@ -243,7 +246,7 @@ class Adaptive(Repository):
             self.native('push', '--quiet', remote, f'HEAD:{BRANCH}')
             self.migration()
             self.queue()
-            print('Populated v2 migration twice, stale claim fencing, rollback and ACL passed', flush=True)
+            print('Populated v3 refresh twice, stale claim fencing, rollback and ACL passed', flush=True)
             with self.worker('interrupted.log') as child:
                 def saved():
                     require(child.poll() is None, 'worker exited early')

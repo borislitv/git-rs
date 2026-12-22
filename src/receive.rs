@@ -686,6 +686,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                                 .iter()
                                 .map(|cmd| cmd.name.as_slice()),
                             &prepared.control,
+                            &prepared.capacity,
                         )?;
                         staged.complete(hash, index.as_slice(), &prepared.control)
                     }

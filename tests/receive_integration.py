@@ -813,8 +813,42 @@ def staging_failures(f, gateway):
         assert len(failed_indexes) == 8
         assert all(f.s3("HEAD", key, ok=False).stdout == b"404" for key in failed_indexes)
         gateway.reset()
+        # A second ref requires membership; unrelated short, valid grants
+        # exceed 16 MiB if fetched in hex. Neither check may load that catalog.
+        f.cli("access", "grant", slug, "alice", "group:stagers", "writer", "refs/tags/group/")
+        f.sql(f"INSERT INTO git_rs.acl_grants SELECT {repo},'group:stagers','writer',"
+              "convert_to('refs/heads/' || repeat(repeat('x',240)||'/',4) || i || '/','UTF8') "
+              "FROM generate_series(1,9000) i;")
+        # Replace the broad direct grant so the two ref names are independent.
+        name = b"refs/tags/direct/new-\xff"
+        grouped = b"refs/tags/group/second"
+        f.cli("grant", slug, "alice", "importer", "writer", "refs/tags/direct/")
+        f.cli("access", "member", "group:stagers", "importer", "remove")
+        batch = pkt(zero + b" " + tip + b" " + name + b"\0report-status") + pkt(zero + b" " + tip + b" " + grouped)
+        _, denied = post(port, batch + b"0000" + pack, slug=slug)
+        assert b"ok refs/" not in denied
+        unpublished(8)
+        f.cli("access", "member", "group:stagers", "importer", "add")
+        # Lose only the second grant between staging and index publication.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            gateway.arm("pause-first-get")
+            writer = pool.submit(raw_push, port, tip, [name, grouped], pack=pack, slug=slug)
+            try:
+                assert gateway.reached.wait(10)
+                f.cli("access", "member", "group:stagers", "importer", "remove")
+            finally:
+                gateway.reset()
+            denied = writer.result(timeout=15)
+            assert b"ng " + grouped in denied and b"ok refs/" not in denied
+            unpublished(9)
+            indexes = f.sql(f"SELECT object_key FROM git_rs.staged_objects WHERE repo_id={repo} "
+                            "AND object_key LIKE '%.idx'").splitlines()
+            new_index, = set(indexes) - set(failed_indexes)
+            assert f.s3("HEAD", new_index, ok=False).stdout == b"404"
+        f.cli("access", "member", "group:stagers", "importer", "add")
         before = gateway.pack_gets
-        assert b"ok " + name in raw_push(port, large_tip, [name], pack=large_pack, slug=slug)
+        accepted = raw_push(port, large_tip, [name, grouped], pack=large_pack, slug=slug)
+        assert all(b"ok " + ref in accepted for ref in (name, grouped))
         idle()
         # Five parts for the pack checksum and five for final readback. Only
         # the two conflicting pages need reloading for each decode pass
@@ -830,8 +864,14 @@ def staging_failures(f, gateway):
         f.git(oracle, "index-pack", "--strict", path)
         idx = f.sql(f"SELECT idx_key FROM git_rs.packs WHERE repo_id={repo}")
         assert f.s3("GET", idx).stdout == path.with_suffix(".idx").read_bytes()
-        assert f.sql(f"SELECT encode(name,'hex'),encode(oid,'hex') FROM git_rs.refs WHERE repo_id={repo}") == name.hex() + "|" + large_tip.decode()
+        rows = f.sql(f"SELECT encode(name,'hex'),encode(oid,'hex') FROM git_rs.refs WHERE repo_id={repo}")
+        assert set(rows.splitlines()) == {ref.hex() + "|" + large_tip.decode() for ref in (name, grouped)}
         assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "1"
+        changes = f.sql(f"SELECT ordinal,encode(name,'hex'),old_oid IS NULL,encode(new_oid,'hex') "
+                        f"FROM git_rs.ref_updates JOIN git_rs.operations ON operation_id=id WHERE repo_id={repo} "
+                        "ORDER BY ordinal")
+        assert changes.splitlines() == [f"{n}|{ref.hex()}|t|{large_tip.decode()}"
+                                        for n, ref in enumerate((name, grouped), 1)]
         f.results["staging_failure_isolation"] = "passed"
     finally:
         gateway.reset()

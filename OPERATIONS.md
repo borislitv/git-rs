@@ -455,23 +455,32 @@ admit a valid Git ref. Use `refs/` for reader and owner. All roles read the enti
 repository. Each ref update needs one matching grant for that action: in the
 example, `ci-agent` can rewind only under `builds/tmp/`. One denied ref rejects
 the entire push. No role can delete or rewind `main` through push. Publication
-rechecks permissions under the repository lock. Reads recheck source authority
-at operation checkpoints; revocation cannot recall bytes already delivered.
+rechecks permissions under the repository lock. Each upload-pack discovery and
+RPC acquires and checks its own source snapshot. Revocation blocks subsequent
+requests; an already authorized transfer can finish.
 
 The original `git-rs grant REPO ACTOR ID ROLE PREFIX` replaces a single direct
 login grant, registering an unknown login as `legacy`. `none` removes that direct
 grant. It refuses to overwrite multiple prefixes and never revokes group access.
+This compatibility command also accepts valid narrower reader and owner prefixes.
+They limit owner writes, never reading or administration. Use `access grant`
+for new policies. Invalid or overlong historical prefixes can be revoked, but
+cannot be newly granted.
 
 ### Atomic access updates
 
 `access list` returns subjects and memberships. `access list REPO` returns stored
 grants, including disabled subjects. `access explain REPO ID` returns every
 effective grant for one login, with the direct login or group in `subject`.
-Prefixes include `prefix_hex` for lossless inspection and `prefix` when UTF-8.
-All three return JSON with `version: 1` and a database-wide `revision`.
+Prefixes include `prefix_hex` for lossless inspection and `prefix` when UTF-8
+and at most 1 MiB. All three stream one consistent JSON document with `version: 1`
+and a database-wide `revision`. Consume it only after a successful exit.
 
 Read the current revision, then send one JSON document on stdin. `access apply`
-edits the directory; `access apply REPO ACTOR` edits one repository. Examples
+edits the directory; `access apply REPO ACTOR` edits one repository. Use
+`access apply --repo REPO --actor ACTOR` for literal names such as `--dry-run`.
+In a `revoke` change supply either `prefix` or the lowercase `prefix_hex`
+returned by `list` (including for non-UTF-8 names), never both. Examples
 below use illustrative revisions; read again before each write.
 
 ```json
@@ -513,7 +522,8 @@ order; create both subjects before adding membership. Batches are limited to
    prefixes and roles as `legacy`. Classify each once with `access subject user`
    or `access subject service` and its desired state. The classified kind is
    immutable. No anonymous grants are created. A historical narrow owner still
-   has repository-wide administration rights.
+   has repository-wide administration rights. Repeat `init-source` for each
+   dedicated warmer login with its intended selector and principal.
 4. Restart compatible replicas and warmers, verify a native clone and authorized
    push, then enable maintenance. A failed DDL transaction can be retried after
    correcting the cause. After commit use layout-3-compatible binaries only.
@@ -739,9 +749,11 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
 - Absolute transport deadlines cover headers, SSH handshake and blocked response writes; the
   operation budget is not reset after parsing. Health has a separate eight-request admission cap
   and one-second absolute connection budget, so a single trickling client cannot starve probes.
-- Data-plane bounds include 4096 refs/packs, 1 MiB ref names, 128 MiB aggregate indexes,
-  an individual source pack up to 12 GiB and incoming pack/body up to 4 GiB. An incoming
-  wire bound is not a promise that its expanded objects fit the shared 1 GiB CPU-job budget.
+- Upload, receive and backup support up to 10,000 refs (1,024 bytes each), 4,096 packs,
+  128 MiB of aggregate indexes and individual source packs up to 12 GiB. The baseline
+  incoming pack/body limit is 4 GiB; expanded objects still have to fit the shared
+  1 GiB CPU-job budget. The [bootstrap profiles](docs/large-receive.md) have separate
+  wire and memory limits and require an empty repository.
   Chart defaults are provisional, not a guarantee that worst-case concurrent work fits.
 - Receive accepts at most 10,000 commands; truncation N is `1..10000` with retained
   commit metadata up to 64 MiB per branch. History traverses at most one million commits.

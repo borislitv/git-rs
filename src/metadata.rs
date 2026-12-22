@@ -653,7 +653,7 @@ fn append_bytes(output: &mut String, value: &[u8]) -> std::fmt::Result {
     write!(output, "decode('{}','hex')", hex(value))
 }
 
-fn append_bytea_array<'a>(
+pub(crate) fn append_bytea_array<'a>(
     output: &mut String,
     values: impl Iterator<Item = &'a [u8]>,
 ) -> std::fmt::Result {

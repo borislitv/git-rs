@@ -343,7 +343,8 @@ fn handle_bounded(
                 || !matches!(request.action, Action::Git(_))
                 || !crate::metadata::anonymous_allowed(&request.slug)?
             {
-                timer.outcome(Outcome::Unauthorized);
+                // Reserve Unauthorized for a Basic challenge (HTTP 401).
+                timer.outcome(Outcome::Error);
                 stream.write_all(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
                 return Ok(());
             }
