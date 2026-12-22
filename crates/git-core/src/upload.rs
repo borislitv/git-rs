@@ -501,6 +501,11 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
 
     fn authorize(&self, request: &Request) -> Result<()> {
         if request.wants.as_slice().is_empty() {
+            // A v2 --negotiate-only round requests ACKs, never a pack. Its
+            // haves still pass through common() against the visible graph.
+            if request.wait_for_done && !request.done && !request.haves.as_slice().is_empty() {
+                return Ok(());
+            }
             return Err(invalid("fetch requires at least one want"));
         }
         for id in request.wants.as_slice() {
@@ -648,6 +653,7 @@ struct Request {
     since: Option<i64>,
     relative: bool,
     include_tag: bool,
+    wait_for_done: bool,
     done: bool,
     sideband: usize,
     ack: Ack,
@@ -666,6 +672,7 @@ impl Request {
             since: None,
             relative: false,
             include_tag: false,
+            wait_for_done: false,
             done: false,
             sideband: 0,
             ack: Ack::Single,
@@ -725,7 +732,8 @@ impl Request {
                 b"deepen-relative" if !self.relative => self.relative = true,
                 b"include-tag" if v2 && !self.include_tag => self.include_tag = true,
                 b"done" if v2 && !self.done => self.done = true,
-                b"thin-pack" | b"ofs-delta" | b"no-progress" | b"wait-for-done" if v2 => {}
+                b"wait-for-done" if v2 && !self.wait_for_done => self.wait_for_done = true,
+                b"thin-pack" | b"ofs-delta" | b"no-progress" if v2 => {}
                 _ => return Err(invalid("unsupported or misplaced upload argument")),
             }
         }

@@ -184,7 +184,9 @@ logging threads. Queue overflow drops records and increments
 `git_rs_service_logs_dropped_total`; request/dependency metrics remain available.
 The queue and its single sink worker are process-owned, not request-owned.
 Its shutdown guard uses the same bounded flushing policy as timing logs below.
-Startup status and CLI errors retain their ordinary synchronous stderr behavior.
+Warmer and administrative commands use the same queue for cleanup diagnostics
+(`lease_release_failed`, `backup_cleanup_failed`). Normal CLI errors retain
+their explanatory messages.
 
 ## Opt-in correlated timing logs
 

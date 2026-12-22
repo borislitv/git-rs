@@ -111,6 +111,38 @@ fn large_metadata_messages_preserve_native_summary_and_complete_reencoding() {
 }
 
 #[test]
+fn completed_blame_does_not_retain_the_discarded_message_body() {
+    let mut fixture = Fixture::new();
+    let mut held = Vec::new();
+    for tail in [0, 1024 * 1024] {
+        let mut message = b"Subject\n\n".to_vec();
+        message.resize(message.len() + tail, b'x');
+        let id = fixture.commit(&[(b"file", b"line\n", "100644")], &[], 1, &message, None);
+        let budget = CapacityBudget::new(16 * 1024 * 1024);
+        let ctl = control();
+        let blame = fixture
+            .session(budget.clone(), ctl.clone())
+            .blame_complete(
+                BlameRequest {
+                    commit: &id,
+                    path: b"file",
+                },
+                &BlameOptions::default(),
+            )
+            .unwrap();
+        held.push(budget.used());
+        let body = Porcelain::encode_complete(&blame, &ctl, &budget, 1024).unwrap();
+        assert_eq!(
+            body.chunks().flatten().copied().collect::<Vec<_>>(),
+            fixture.native(id, b"file")
+        );
+        drop((body, blame));
+        assert_eq!(budget.used(), 0);
+    }
+    assert_eq!(held[0], held[1]);
+}
+
+#[test]
 fn large_metadata_headers_count_continuations_and_the_separator_at_64_kib() {
     let mut fixture = Fixture::new();
     let blob = fixture.insert(gix_object::Kind::Blob, b"line\n");

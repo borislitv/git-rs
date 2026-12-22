@@ -860,6 +860,9 @@ def ssh_test(f, source, expected):
     after_push = metric_value(f.health("a", "/metrics")[1], 'git_rs_subprocess_duration_seconds_count{program="git"}')
     assert after_push == before_push, "normal SSH receive must not spawn native Git"
     tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    common = serial_ssh(f, "a", clone, env, "-c", "protocol.version=2", "fetch", "--negotiate-only",
+                        "--negotiation-tip=HEAD", "origin")
+    assert tip in common.stdout.splitlines()
     manifest = b"0" * 40 + b" " + tip + b" refs/heads/ssh-tested\n"
     operation = f.sql("SELECT id FROM git_rs.operations WHERE principal='ssh-builder' AND commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
     assert operation and len(operation.splitlines()) == 1
@@ -1045,6 +1048,8 @@ def upload_core_test(f, skip_ssh):
         allowed = upload_want(port, protocol, tip)
         if protocol == "2":
             assert allowed.startswith(pkt(b"packfile\n")) and b"\x01PACK" in allowed and allowed.endswith(b"0000")
+            common = f.git(clone, "-c", "protocol.version=2", "fetch", "--negotiate-only", "--negotiation-tip=HEAD", "origin")
+            assert tip in common.stdout.splitlines()
         else:
             assert allowed.startswith(pkt(b"NAK\n") + b"PACK")
         assert upload_want(port, protocol, hidden) == b"", (protocol, "unexpected hidden want output")

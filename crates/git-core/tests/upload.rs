@@ -163,6 +163,46 @@ fn packet(line: &str) -> Vec<u8> {
 }
 
 #[test]
+fn v2_negotiation_only_acknowledges_visible_haves_without_authorizing_a_pack() -> Result<()> {
+    let mut f = Fixture::new(Version::V2);
+    let hidden = "a".repeat(40);
+    let round = |arguments: &[&str]| {
+        let mut input = packet("command=fetch\n");
+        input.extend(b"0001");
+        for line in arguments {
+            input.extend(packet(&format!("{line}\n")));
+        }
+        input.extend(b"0000");
+        Cursor::new(input)
+    };
+    let known = format!("have {}", f.middle);
+    let unknown = format!("have {hidden}");
+    for (have, ack) in [
+        (&known, format!("ACK {}\n", f.middle)),
+        (&unknown, "NAK\n".into()),
+    ] {
+        let mut input = round(&["wait-for-done", &unknown, have]);
+        let mut out = Vec::new();
+        f.upload.run(&mut input, &mut out, true)?;
+        assert_eq!(
+            out,
+            [packet("acknowledgments\n"), packet(&ack), b"0000".to_vec()].concat()
+        );
+    }
+    for mut input in [
+        round(&[&known]),
+        round(&["wait-for-done", &known, "done"]),
+        round(&["wait-for-done", &known, &format!("want {hidden}")]),
+    ] {
+        let mut out = Vec::new();
+        assert!(f.upload.run(&mut input, &mut out, true).is_err());
+        assert!(out.is_empty());
+    }
+    f.assert_released();
+    Ok(())
+}
+
+#[test]
 fn unshallow_sends_the_missing_parent_even_when_the_wanted_merge_is_shallow() -> Result<()> {
     for version in [Version::V0, Version::V1, Version::V2] {
         let mut f = Fixture::graph(version, true);

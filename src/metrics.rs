@@ -34,6 +34,7 @@ pub enum ServiceEvent {
     HookSocketCleanupFailed,
     ServingSocketCleanupFailed,
     LeaseReleaseFailed,
+    BackupCleanupFailed,
     ScratchCleanupFailed,
     MultipartAbortUnconfirmed,
     TerminalFailure,
@@ -53,6 +54,7 @@ impl ServiceEvent {
                 b"git_rs_error event=serving_socket_cleanup_failed\n"
             }
             Self::LeaseReleaseFailed => b"git_rs_error event=lease_release_failed\n",
+            Self::BackupCleanupFailed => b"git_rs_error event=backup_cleanup_failed\n",
             Self::ScratchCleanupFailed => b"git_rs_error event=scratch_cleanup_failed\n",
             Self::MultipartAbortUnconfirmed => b"git_rs_error event=multipart_abort_unconfirmed\n",
             Self::TerminalFailure => b"git_rs_error event=terminal_failure\n",

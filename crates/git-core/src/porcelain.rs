@@ -799,18 +799,16 @@ pub(crate) fn commit_metadata<P: VerifiedObjectProvider>(
         .as_ref()
         .map_or(original, CapacityBuffer::as_slice);
     let parsed = headers(bytes, &session.control)?;
-    let mut output = FlatWriter::new(
-        bytes
-            .len()
-            .checked_add(512)
-            .ok_or(CapacityError::Exhausted)?,
-        &session.capacity,
-        &session.control,
-    )?;
+    let summary = subject(parsed.message, &session.control)?;
+    // The result may live for every attributed commit at once. These slices
+    // are disjoint; reserve only the retained fields and formatting overhead.
+    let fields = parsed.author.unwrap_or_default().len()
+        + parsed.committer.unwrap_or_default().len()
+        + summary.len();
+    let mut output = FlatWriter::new(fields + 512, &session.capacity, &session.control)?;
     signature(&mut output, b"author", parsed.author)?;
     signature(&mut output, b"committer", parsed.committer)?;
     output.write(b"summary ")?;
-    let summary = subject(parsed.message, &session.control)?;
     if summary.is_empty() {
         output.write(b"(")?;
         write_oid(&mut output, id)?;

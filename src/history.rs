@@ -8,6 +8,7 @@ use crate::{
     engine::Engine,
     invalid,
     metadata::{self, Barrier, Pack, Snapshot, bytes, text},
+    metrics,
     object_source::{RangeStore, Reader, Source},
     process,
     protocol::Oid,
@@ -80,7 +81,7 @@ impl Drop for PrivateBundle {
         if let Err(error) = fs::remove_file(&self.temporary)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("backup temporary cleanup failed: {error}");
+            metrics::service_event(metrics::ServiceEvent::BackupCleanupFailed);
         }
     }
 }
