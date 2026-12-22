@@ -151,6 +151,9 @@ def repository_ha_contracts(helm):
     serve = resource(docs, "Deployment", "git-rs")["spec"]
     worker = resource(docs, "Deployment", "git-rs-warmer")["spec"]
     assert serve["replicas"] == 3 and worker["replicas"] == 1 and worker["strategy"] == {"type": "Recreate"}
+    assert serve["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+    anti = serve["template"]["spec"]["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert anti[0]["topologyKey"] == "kubernetes.io/hostname"
     assert len(workloads) == 3
     bootstrap = resource(docs, "Job")
     assert "helm.sh/hook" not in bootstrap["metadata"].get("annotations", {})
@@ -185,6 +188,30 @@ def repository_ha_contracts(helm):
             assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
         assert env["GIT_RS_CACHE_PERSISTENT"] == "1"
         assert not {"GIT_RS_CACHE_TTL_SECONDS", "GIT_RS_CACHE_NAMESPACE_BYTES", "GIT_RS_CACHE_NAMESPACE_ROWS"} & env.keys()
+    # A YAML-looking release name, resource name and Secret fields must stay strings.
+    scalars = render(helm, profile | {
+        "fullnameOverride": "null", "maintenance": {"enabled": True, "leaseName": "false",
+                                                  "serviceAccount": {"name": "yes"}},
+        "http": {"credentialsSecret": "no", "credentialsKey": "123"},
+        "postgresql": {"passwordSecret": "off", "passwordKey": "456"},
+    }, file=values, release="true")
+    instance = "app.kubernetes.io/instance"
+    assert resource(scalars, "Service", "null")["spec"]["selector"][instance] == "true"
+    assert resource(scalars, "HTTPRoute", "null")["spec"]["rules"][0]["backendRefs"][0]["name"] == "null"
+    for name in ("null", "null-maintenance", "null-warmer"):
+        deploy = resource(scalars, "Deployment", name)["spec"]
+        assert deploy["selector"]["matchLabels"][instance] == deploy["template"]["metadata"]["labels"][instance] == "true"
+    assert resource(scalars, "Lease")["metadata"]["name"] == "false"
+    assert resource(scalars, "RoleBinding")["subjects"][0]["name"] == "yes"
+    pod = resource(scalars, "Deployment", "null")["spec"]["template"]["spec"]
+    credentials = next(v["secret"] for v in pod["volumes"] if v["name"] == "http-credentials")
+    assert credentials["secretName"] == "no" and credentials["items"][0]["key"] == "123"
+    pg_env = resource(scalars, "Job")["spec"]["template"]["spec"]["initContainers"][0]["env"]
+    assert next(e for e in pg_env if e["name"] == "PGPASSWORD")["valueFrom"]["secretKeyRef"] == {
+        "name": "off", "key": "456"}
+    principal = "A_.@-" + "x" * 123
+    boundary = render(helm, profile | {"repositoryWarmer": {"principal": principal}}, file=values)
+    assert resource(boundary, "Job")["spec"]["template"]["spec"]["initContainers"][0]["args"][-1] == principal
     render(helm, file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
@@ -194,7 +221,7 @@ def repository_ha_contracts(helm):
         package, = Path(dist).glob("git-rs-*.tgz")
         no_route = {"httpRoute": {"enabled": False}, "listenHost": "[::]",
                     "pgClusters": {"git-source": {"backup": {"enabled": False}}},
-                     "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+                     "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": 1},
                      "repositoryWarmer": {"segmentEdges": 32}}
         packaged = render(helm, no_route, file=values, chart=package)
         warmer, = resource(packaged, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]["containers"]
@@ -310,6 +337,9 @@ def repository_ha_contracts(helm):
                               ({"haCache": {"namespaceBytes": 8388608}}, "haCache.persistent conflicts"),
                               ({"haCache": {"ttlSeconds": 1}}, "haCache.persistent conflicts"),
                               ({"haCache": {"namespaceRows": 16}}, "haCache.persistent conflicts"),
+                              ({"repositoryWarmer": {"principal": ""}}, "set repositoryWarmer.principal"),
+                              ({"repositoryWarmer": {"principal": "Alice Smith"}}, "principal"),
+                              ({"repositoryWarmer": {"principal": principal + "x"}}, "principal"),
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
@@ -338,6 +368,12 @@ def maintenance_contracts(helm):
     assert len(pod["containers"]) == 1
     assert backend["image"] == serving_pod["spec"]["containers"][0]["image"]
     assert backend["args"] == ["maintenance", "--scratch", "/scratch/private", "--health", "0.0.0.0:8081"]
+    ipv6 = render(helm, {"maintenance": {"enabled": True}, "listenHost": "[::]"})
+    for name in ("contract-git-rs", "contract-git-rs-maintenance"):
+        container = resource(ipv6, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+        assert container["args"][container["args"].index("--health") + 1] == "[::]:8081"
+        for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+            assert container[probe]["httpGet"]["port"] == "health"
     assert backend["securityContext"]["readOnlyRootFilesystem"]
     assert backend["securityContext"]["capabilities"]["drop"] == ["ALL"]
     assert backend["readinessProbe"]["httpGet"]["path"] == "/readyz"
@@ -471,6 +507,11 @@ def main():
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == "Prune=false,Delete=false"
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["namespace"] == "git-test"
+    no_argo = render(args.helm, {"objectBucket": {"annotations": {"argocd.argoproj.io/sync-options": None}}})
+    assert resource(no_argo, "ObjectBucketClaim")["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}
+    for limit in ("maxSurge", "maxUnavailable"):
+        partial = render(args.helm, {"rollingUpdate": {limit: 0}})
+        assert resource(partial, "Deployment")["spec"]["strategy"]["rollingUpdate"] == {limit: 0}
     assert "AuthorizedKeysFile none" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
     assert "AuthorizedKeysCommandUser git-rs" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
     assert resource(defaults, "Job")["metadata"]["annotations"]["helm.sh/hook"] == "post-install,post-upgrade"
@@ -583,6 +624,10 @@ def main():
         (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cpu": {"waiters": 1}}, "large-bootstrap-v1 requires"),
         ({"replicaCount": 0}, "replicaCount"),
+        ({"rollingUpdate": {"maxSurge": 0, "maxUnavailable": 0}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": "0%", "maxUnavailable": 0}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": 0, "maxUnavailable": "0%"}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": "0%", "maxUnavailable": "0%"}}, "rollingUpdate"),
         ({"operationSeconds": 0}, "operationSeconds"),
         ({"operationSeconds": 3601}, "operationSeconds"),
         ({"packThreads": 0}, "packThreads"),
@@ -642,7 +687,7 @@ def main():
     ]
     for values, message in invalid:
         render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {len(invalid) + 16} invalid profiles rejected")
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {len(invalid)} invalid profiles rejected in the final matrix")
     if args.operator_schemas:
         validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 

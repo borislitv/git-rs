@@ -22,7 +22,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "git-rs.maintenanceServiceAccount" . }}
+      serviceAccountName: {{ include "git-rs.maintenanceServiceAccount" . | quote }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.maintenance.terminationGracePeriodSeconds }}
       securityContext:
@@ -39,7 +39,7 @@ spec:
         - name: maintenance
           image: {{ include "git-rs.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [maintenance, --scratch, /scratch/private, --health, "0.0.0.0:8081"]
+          args: [maintenance, --scratch, /scratch/private, --health, {{ printf "%s:8081" .Values.listenHost | quote }}]
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -113,13 +113,13 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 64Mi}
         - name: pg-ca
           secret:
-            secretName: {{ include "git-rs.pgCASecret" . }}
-            items: [{key: {{ .Values.postgresql.serverCAKey }}, path: ca.crt}]
+            secretName: {{ include "git-rs.pgCASecret" . | quote }}
+            items: [{key: {{ .Values.postgresql.serverCAKey | quote }}, path: ca.crt}]
         {{- if .Values.s3.caSecret }}
         - name: s3-ca
           secret:
-            secretName: {{ .Values.s3.caSecret }}
-            items: [{key: {{ .Values.s3.caKey }}, path: ca.crt}]
+            secretName: {{ .Values.s3.caSecret | quote }}
+            items: [{key: {{ .Values.s3.caKey | quote }}, path: ca.crt}]
         {{- end }}
       {{- with .Values.maintenance.nodeSelector }}
       nodeSelector:

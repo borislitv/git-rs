@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "git-rs.fullname" . }}
+  name: {{ include "git-rs.fullname" . | quote }}
   labels:
     {{- include "git-rs.labels" . | nindent 4 }}
   {{- with .Values.service.annotations }}

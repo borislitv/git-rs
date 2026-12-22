@@ -2,10 +2,12 @@
 apiVersion: objectbucket.io/v1alpha1
 kind: ObjectBucketClaim
 metadata:
-  name: {{ include "git-rs.bucketClaim" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "git-rs.bucketClaim" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   annotations:
-    {{- toYaml .Values.objectBucket.annotations | nindent 4 }}
+    {{- with .Values.objectBucket.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
     helm.sh/resource-policy: keep
 spec:
   storageClassName: {{ .Values.objectBucket.storageClassName | quote }}

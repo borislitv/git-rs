@@ -64,6 +64,10 @@ three instances of `git-source` and three of `git-cache` (required host anti-aff
 request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance requests
 2 CPU/4 GiB and has limits of 8 CPU/16 GiB.
 
+Serving replicas require three distinct hostnames. The example uses `maxSurge: 0`
+and `maxUnavailable: 1` so a rollout can free one of those hosts before scheduling
+its replacement. A zero-unavailable rollout needs room on a fourth eligible host.
+
 1. Copy the example values; set real endpoint, CA, Gateway, classes, bucket names, repository
    slug and Git principal. Provide distinct, stable installation UUIDs for `haCache.namespace`
    and `haCache.owner`. Provision the namespace, operators and HTTPS/mTLS path. The pack bucket
@@ -89,9 +93,28 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    ```
 
    One normal Job initializes empty source and cache schemas, registers the cache namespace and
-   binds the dedicated worker login. `serve` starts after `schema-ready` succeeds. There is no
-   post-install hook waiting on a pod that itself needs migrations. On an existing older database
-   run the appropriate explicit migrations with compatible writers quiesced before upgrading.
+   binds the dedicated worker login. There is no post-install hook waiting on a pod that itself
+   needs migrations. On an existing older database run the appropriate explicit migrations
+   with compatible writers quiesced before upgrading.
+
+   With `repositoryWarmer.enabled`, **every new serving pod** runs `schema-ready` before
+   `serve`, even after bootstrap has completed. Both PostgreSQL primaries must be reachable.
+   The source schema must support warming; the cache layout, active namespace, owner, role
+   and quota or persistent policy must match. A cache outage therefore blocks replacements
+   and a full cold start. Avoid recycling serving pods during an outage. Their readiness
+   probe checks the source primary; it does not repeat the startup checks or wait for
+   cached results. Keep a restored or rebuilt cache isolated from live consumers until
+   it is initialized or migrated and `schema-ready` passes with the serving configuration.
+
+   If bootstrap fails, inspect the Job and its pod logs and fix the cause first. The same
+   pod template produces the same Job name. If the Job still exists with condition
+   `Failed=True`, confirm the namespace and Helm release ownership. Set `job` to that failed
+   Job's exact `<name>-init-<hash>` name, run the following command and repeat the Helm command
+   above. Do not delete a running or successful Job.
+
+   ```bash
+   kubectl -n git-prod delete job "${job:?set the failed bootstrap Job name}" --cascade=foreground --wait=true
+   ```
 4. Create the actual repository and grant the configured Git principal at least read access
    through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
    for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
@@ -214,8 +237,10 @@ Authenticated HTTP is opt-in. `http.enabled: true` requires an existing `http.cr
 mapping per line. Tokens are 32–128 base64url characters; use independent high-entropy tokens
 and keep the file out of values and version control. HTTP Basic uses the principal as username
 and token as password. Authorization is checked on every request, not taken from identity headers.
-The chart mounts the Secret read-only at `/etc/git-rs/http/credentials` (directory projection,
-not subPath, so rotation propagates). `http.port` defaults to 8080 and controls both Service and
+The chart mounts the Secret read-only at `/etc/git-rs/http/credentials`. Kubernetes updates
+the projected file, but `serve` loads it only at startup. After changing the Secret, restart
+the serving Deployment and wait for the rollout to finish. Old replicas retain the previous
+mapping until they stop. `http.port` defaults to 8080 and controls both Service and
 backend listener; 8081 is reserved for health and metrics. HTTP does not disable SSH.
 
 The internal `health` port also serves Prometheus metrics at `/metrics`; see
@@ -293,6 +318,8 @@ HTTPS route to the anonymous port and restrict its network reachability before
 granting [anonymous access](../../OPERATIONS.md#anonymous-http-listener). No
 repository is public by default. Keep the Service internal; route only the desired
 ports. `listenHost: "[::]"` selects IPv6 for HTTP, health and built-in OpenSSH.
+In particular, the built-in SSH listener now follows `listenHost`; a separate
+IPv4 listener is not implied by `[::]`. Use the default `0.0.0.0` for IPv4.
 
 ### Real Istio verification
 
@@ -402,7 +429,9 @@ ssh:
 ```
 
 Pin trusted images by digest. Both `container` and optional `init` accept
-`image`, `command`, `args`, `resources` and `volumeMounts`. Use distinct
+`image`, `command`, `args`, `resources` and `volumeMounts`. Specify requests
+and limits on each adapter process; `ssh.resources` applies only to built-in
+OpenSSH. Use distinct
 `adapter-` volumes backed by Secret, ConfigMap or size-limited emptyDir. Neither
 inherits backend credentials. Both run as UID/GID 10001, without capabilities,
 with a read-only root filesystem. Only the server gets the read-only bridge
@@ -523,8 +552,9 @@ to bind HTTP and kubelet probes on IPv6. `rollingUpdate` and `podLabels` configu
 the serving Deployment without changing which pods the Service selects.
 Changing host keys requires a controlled pod rollout because the init container makes a private
 copy. Identity-map Secrets are read by the authorization helper on authentication; Secret projection
-updates follow Kubernetes propagation delays. Rotate database/S3 credentials with a controlled
-rollout because they are process environment values.
+updates follow Kubernetes propagation delays. Rotate HTTP credentials with a serving rollout
+because `serve` reads them once. Rotate database/S3 credentials with a controlled rollout
+because they are process environment values.
 
 See [operations and recovery](../../OPERATIONS.md)
 for backup/truncation semantics, resource limits and unverified production properties.

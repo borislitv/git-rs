@@ -55,7 +55,7 @@
 {{- define "ha.signerVolumes" -}}
 - name: signer-source
   secret:
-    secretName: {{ .Values.haCache.signingSecret }}
+    secretName: {{ .Values.haCache.signingSecret | quote }}
     defaultMode: 0440
     items: [{key: key, path: key}]
 - name: signer-file
@@ -76,8 +76,8 @@
 {{- define "ha.sourceCA" -}}
 - name: pg-ca
   secret:
-    secretName: {{ include "git-rs.pgCASecret" . }}
-    items: [{key: {{ .Values.postgresql.serverCAKey }}, path: ca.crt}]
+    secretName: {{ include "git-rs.pgCASecret" . | toYaml }}
+    items: [{key: {{ .Values.postgresql.serverCAKey | toYaml }}, path: ca.crt}]
 {{- end -}}
 
 {{- define "ha.restricted" -}}

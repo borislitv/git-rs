@@ -23,7 +23,7 @@ spec:
   strategy: {type: Recreate}
   selector:
     matchLabels: &warmerLabels
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/instance: {{ .Release.Name | toYaml }}
       app.kubernetes.io/name: git-rs-warmer
       app.kubernetes.io/component: warmer
   template:
@@ -76,6 +76,6 @@ spec:
         {{- include "ha.sourceCA" . | nindent 8 }}
         {{- if .Values.s3.caSecret }}
         - name: s3-ca
-          secret: {secretName: {{ .Values.s3.caSecret }}, items: [{key: {{ .Values.s3.caKey }}, path: ca.crt}]}
+          secret: {secretName: {{ .Values.s3.caSecret | quote }}, items: [{key: {{ .Values.s3.caKey | quote }}, path: ca.crt}]}
         {{- end }}
 {{- end }}

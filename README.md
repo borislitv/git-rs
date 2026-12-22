@@ -153,8 +153,10 @@ HTTPS remains the default.
 
 Pull requests run focused HTTP/S3 and Helm checks. Tags run those checks, build the exact runtime
 image and exercise a synthetic authenticated native push and clone at `/` with PostgreSQL and S3.
-The release workflow publishes both GHCR packages and creates a draft GitHub Release; it publishes
-the release only after anonymous pulls succeed. The full runtime qualification stays available
+The release workflow creates or resumes a single draft for the verified tag before pushing
+either GHCR package. It publishes the draft with the current checksums and notes only after
+anonymous pulls succeed. Leave the draft and tag under the workflow's sole control until it
+finishes; GitHub Releases and GHCR do not share an atomic update. The full runtime qualification stays available
 via **Run workflow** in the CI workflow (`gh workflow run ci.yaml --ref <branch>`); it does not
 run on each push or tag. First-time GHCR
 packages may require their owner to select **public** visibility in package settings and rerun the
@@ -237,7 +239,8 @@ A package manifest binds inputs; release qualification evidence is separate.
 
 ## Developer build and verification
 
-Requires Linux, Rust **1.99+**, Python **3.13+** and OpenSSL development headers/pkg-config for builds/checks.
+Requires Linux, Rust **1.99+**, Python **3.13+** with `venv` and OpenSSL development headers/pkg-config for builds/checks.
+`make check` imports PyYAML for the Kubernetes controller contracts.
 External compatibility fixtures use Git **2.56.0** and OpenSSH server/client in the
 separate `test` image. The production runtime does not install native Git or GNU timeout.
 Bounded-memory Rust tests also require util-linux **`/usr/bin/prlimit`**.
@@ -249,6 +252,9 @@ from security freshness; scheduled rebuilds are still necessary.
 ```sh
 cargo fetch --locked
 cargo build --release --offline --locked
+python3 -m venv .local/check-python
+. .local/check-python/bin/activate
+python3 -m pip install PyYAML==6.0.3
 make check
 docker build --build-arg "VCS_REF=$(git rev-parse HEAD)" --target release -t git-rs:dev .
 ```
@@ -262,7 +268,7 @@ independent systemd bounds, serial SQL contracts, Kubernetes 1.37 and exact clea
 
 ```sh
 make bench                 # release-mode RAM-cache microbenchmark
-python3 -m pip install PyYAML==6.0.3 jsonschema==4.26.0
+python3 -m pip install jsonschema==4.26.0  # same virtual environment as make check
 make chart                 # Helm 4.3.1 and 3.22.1 compatibility in CI
 python3 tests/chart.py --operator-schemas  # opt-in network check of public pinned CRD schemas
 ```

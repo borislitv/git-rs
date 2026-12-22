@@ -16,7 +16,7 @@ spec:
         {{- toYaml . | nindent 8 }}
     {{- end }}
     spec:
-      serviceAccountName: {{ include "git-rs.serviceAccount" . }}
+      serviceAccountName: {{ include "git-rs.serviceAccount" . | quote }}
       automountServiceAccountToken: false
       restartPolicy: OnFailure
       {{- with .Values.imagePullSecrets }}
@@ -43,7 +43,7 @@ spec:
       volumes:
         - name: pg-ca
           secret:
-            secretName: {{ include "git-rs.pgCASecret" . }}
+            secretName: {{ include "git-rs.pgCASecret" . | quote }}
             items:
-              - {key: {{ .Values.postgresql.serverCAKey }}, path: ca.crt}
+              - {key: {{ .Values.postgresql.serverCAKey | quote }}, path: ca.crt}
 {{- end }}

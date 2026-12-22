@@ -365,8 +365,8 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
     if codec_dependency is not None:
         if git(codec_dependency, "rev-parse", "HEAD") != CODEC_REV or git(codec_dependency, "remote", "get-url", "origin").removesuffix(".git") != CODEC_REPOSITORY:
             raise ValueError("external codec checkout is not the qualified owned revision")
-        if git(codec_dependency, "status", "--porcelain", "--untracked-files=no"):
-            raise ValueError("external codec checkout has modified tracked files")
+        if git(codec_dependency, "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError("external codec checkout has modified or untracked source files")
         manifest = tomllib.loads((codec_dependency / "Cargo.toml").read_text())
         if manifest["package"]["license"] != codec["license"] or any(not (codec_dependency / notice).is_file() for notice in codec["notices_in_source"]):
             raise ValueError("external codec license/notice differs")

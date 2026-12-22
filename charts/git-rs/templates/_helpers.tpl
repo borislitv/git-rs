@@ -6,7 +6,7 @@
 
 {{- define "git-rs.selectorLabels" -}}
 app.kubernetes.io/name: git-rs
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | toYaml }}
 {{- end -}}
 
 {{- define "git-rs.labels" -}}
@@ -34,7 +34,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "git-rs.maintenanceSelectorLabels" -}}
 app.kubernetes.io/name: git-rs-maintenance
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | toYaml }}
 app.kubernetes.io/component: maintenance
 {{- end -}}
 
@@ -104,8 +104,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: PGPASSWORD
   valueFrom:
     secretKeyRef:
-      name: {{ include "git-rs.pgPasswordSecret" . }}
-      key: {{ .Values.postgresql.passwordKey }}
+      name: {{ include "git-rs.pgPasswordSecret" . | toYaml }}
+      key: {{ .Values.postgresql.passwordKey | toYaml }}
 - name: PGSSLMODE
   value: verify-full
 - name: PGTARGETSESSIONATTRS
@@ -127,7 +127,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   {{- if .Values.objectBucket.enabled }}
   valueFrom:
     configMapKeyRef:
-      name: {{ include "git-rs.bucketClaim" . }}
+      name: {{ include "git-rs.bucketClaim" . | quote }}
       key: BUCKET_NAME
   {{- else }}
   value: {{ required "s3.bucket is required without a bucket claim" .Values.s3.bucket | quote }}
@@ -139,13 +139,13 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: GIT_RS_S3_ACCESS_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ required "s3.credentialsSecret is required without a bucket claim" $credentials }}
-      key: {{ .Values.s3.accessKeyKey }}
+      name: {{ required "s3.credentialsSecret is required without a bucket claim" $credentials | quote }}
+      key: {{ .Values.s3.accessKeyKey | quote }}
 - name: GIT_RS_S3_SECRET_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ $credentials }}
-      key: {{ .Values.s3.secretKeyKey }}
+      name: {{ $credentials | quote }}
+      key: {{ .Values.s3.secretKeyKey | quote }}
 {{- if .Values.s3.caSecret }}
 - name: SSL_CERT_FILE
   value: /etc/git-rs/s3-ca/ca.crt

@@ -1,11 +1,73 @@
 #!/usr/bin/env python3
-"""Write public release checksums and immutable OCI references after publication."""
+"""Guard a tagged draft and write public checksums and immutable OCI references."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tomllib
+
+
+def draft_id(repository, tag, commit):
+    # Match the exact remote ref, peeling annotated tags to the smoke-tested commit.
+    ref = f"refs/tags/{tag}"
+    peeled = ref + "^{}"
+    lines = subprocess.check_output(["git", "ls-remote", "--exit-code", "origin", ref, peeled],
+                                    text=True, timeout=30).splitlines()
+    refs = {name: oid for oid, name in (line.split("\t") for line in lines)}
+    if (len(refs) != len(lines) or set(refs) not in ({ref}, {ref, peeled})
+            or not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in refs.values())
+            or refs.get(peeled, refs[ref]) != commit):
+        raise SystemExit("Release tag does not resolve to the verified commit")
+
+    # The authenticated list includes drafts. A failed request (even on a later
+    # page) or malformed response must never be treated as an absent release.
+    pages = json.loads(subprocess.check_output([
+        "gh", "api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100"], timeout=60))
+    if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+        raise SystemExit("Invalid release inventory")
+    found = None
+    for page in pages:
+        for release in page:
+            if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
+                raise SystemExit("Missing release tag")
+            if release["tag_name"] != tag:
+                continue
+            if (found is not None or release.get("draft") is not True or release.get("published_at", "") is not None
+                    or type(release.get("id")) is not int or release["id"] <= 0):
+                raise SystemExit("Refusing a published or ambiguous release")
+            found = str(release["id"])
+    return found
+
+
+def draft(args):
+    parser = argparse.ArgumentParser(prog="release_metadata.py draft")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare", action="store_true")
+    mode.add_argument("--require", metavar="ID")
+    mode.add_argument("--publish", metavar="ID")
+    options = parser.parse_args(args)
+    repository, tag, commit = (os.environ[key] for key in ("GITHUB_REPOSITORY", "GITHUB_REF_NAME", "GITHUB_SHA"))
+    current = draft_id(repository, tag, commit)
+    if options.prepare and current is None:
+        flags = ["--prerelease"] if "-" in tag else []
+        subprocess.run(["gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--draft", *flags,
+                        "--title", f"git-rs {tag[1:]}", "--notes", "Publication in progress."],
+                       stdout=subprocess.DEVNULL, check=True, timeout=60)
+        current = draft_id(repository, tag, commit)
+    if current is None or (not options.prepare and current != (options.require or options.publish)):
+        raise SystemExit("Expected the same unpublished draft")
+    if options.prepare:
+        print(current)
+    elif options.publish is not None:
+        # A retry can have a different OCI digest. Publish this attempt's notes
+        # and the draft flag in a single update to the checked release ID.
+        payload = {"draft": False, "body": Path("dist/NOTES.md").read_text()}
+        subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{repository}/releases/{current}",
+                        "--input", "-", "--silent"], input=json.dumps(payload), text=True, check=True, timeout=60)
 
 
 def main():
@@ -66,6 +128,11 @@ def main():
         "and an ObjectBucketClaim for existing Ceph. "
         "The HA profile bootstraps separate source/cache databases and continuously warms hot paths. "
         "The chart selects this release's runtime by digest.\n\n"
+        "**Upgrade:** This build requires source layout 3. Drain old serving, maintenance and warming "
+        "processes, run `git-rs migrate` as the source owner and refresh any dedicated warmer bindings "
+        f"[before restarting](https://github.com/{args.repository}/blob/{args.commit}/OPERATIONS.md#source-layout-3). "
+        "Existing assignments are preserved. Group grants and explicit anonymous HTTP reads are managed "
+        "with `git-rs access`. The anonymous listener and custom SSH adapter are opt-in.\n\n"
         f"- Image: `{image}@{args.image_digest}` (Linux amd64; tag `{version}`).\n"
         f"- Optional Git extension: `{client.name}` (Ubuntu 24.04 amd64, OpenSSL 3). "
         f"[Installation and usage](https://github.com/{args.repository}/blob/{args.commit}/docs/rblame.md).\n"
@@ -84,4 +151,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["draft"]:
+        draft(sys.argv[2:])
+    else:
+        main()

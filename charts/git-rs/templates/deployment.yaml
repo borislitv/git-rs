@@ -3,7 +3,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "git-rs.fullname" . }}
+  name: {{ include "git-rs.fullname" . | quote }}
   labels:
     {{- include "git-rs.labels" . | nindent 4 }}
 spec:
@@ -34,7 +34,7 @@ spec:
         {{- end }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "git-rs.serviceAccount" . }}
+      serviceAccountName: {{ include "git-rs.serviceAccount" . | quote }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
@@ -238,10 +238,10 @@ spec:
         {{- if .Values.http.enabled }}
         - name: http-credentials
           secret:
-            secretName: {{ .Values.http.credentialsSecret }}
+            secretName: {{ .Values.http.credentialsSecret | quote }}
             defaultMode: 0440
             items:
-              - {key: {{ .Values.http.credentialsKey }}, path: credentials}
+              - {key: {{ .Values.http.credentialsKey | quote }}, path: credentials}
         {{- end }}
         - name: bridge
           emptyDir: {medium: Memory, sizeLimit: 8Mi}
@@ -249,15 +249,15 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 128Mi}
         - name: pg-ca
           secret:
-            secretName: {{ include "git-rs.pgCASecret" . }}
+            secretName: {{ include "git-rs.pgCASecret" . | quote }}
             items:
-              - {key: {{ .Values.postgresql.serverCAKey }}, path: ca.crt}
+              - {key: {{ .Values.postgresql.serverCAKey | quote }}, path: ca.crt}
         {{- if .Values.s3.caSecret }}
         - name: s3-ca
           secret:
-            secretName: {{ .Values.s3.caSecret }}
+            secretName: {{ .Values.s3.caSecret | quote }}
             items:
-              - {key: {{ .Values.s3.caKey }}, path: ca.crt}
+              - {key: {{ .Values.s3.caKey | quote }}, path: ca.crt}
         {{- end }}
         {{- with $adapter.volumes }}
         {{- toYaml . | nindent 8 }}
@@ -270,14 +270,14 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 8Mi}
         - name: host-keys-source
           secret:
-            secretName: {{ .Values.ssh.hostKeysSecret }}
+            secretName: {{ .Values.ssh.hostKeysSecret | quote }}
             defaultMode: 0400
         - name: authorized-keys
           secret:
-            secretName: {{ .Values.ssh.authorizedKeysSecret }}
+            secretName: {{ .Values.ssh.authorizedKeysSecret | quote }}
             defaultMode: 0444
             items:
-              - {key: {{ .Values.ssh.authorizedKeysKey }}, path: principals}
+              - {key: {{ .Values.ssh.authorizedKeysKey | quote }}, path: principals}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
