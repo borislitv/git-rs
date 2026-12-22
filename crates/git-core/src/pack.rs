@@ -52,6 +52,16 @@ pub(crate) struct DecodePlan {
 }
 
 impl DecodePlan {
+    // Replacing a physical base by an equal OID must not make any descendant
+    // more expensive. Workspace is derived from max_object and instructions.
+    fn can_replace(self, previous: Self) -> bool {
+        self.header == previous.header
+            && self.depth <= previous.depth
+            && self.expanded <= previous.expanded
+            && self.max_object <= previous.max_object
+            && self.instructions <= previous.instructions
+    }
+
     pub(crate) fn validate(self, limits: ReadLimits) -> Result<()> {
         self.check(limits, true)
     }

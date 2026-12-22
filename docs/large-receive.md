@@ -135,9 +135,16 @@ remain subject to the existing checks.
 
 Other packs and older imports have no marker by default. They retain the
 ordinary bounded walk; schema migration alone does not certify an existing pack.
-Retirement removes the marker; another storage epoch or validator version cannot
-reuse it. Keep the baseline guards unchanged even when published closure can
-reduce the amount of work. This is source metadata, not a derived cache or a
+Retirement removes the marker. A stale epoch or validator never proves closure.
+Under an exclusive barrier, orphan cleanup and compaction carry forward only
+the exact, still-live publication into the new epoch. Compaction retains that
+immutable bootstrap pack and combines the other packs; the replacement receives
+no proof. Its journal covers the entire resulting catalog. Objects already
+present in the retained pack are omitted from the replacement. If changing
+the selected copy would require an out-of-budget decode or increase the cost
+of a shared base across retained packs, the swap fails closed.
+Keep the baseline guards unchanged even when published closure can reduce the
+amount of work. This is source metadata, not a derived cache or a
 dependency on a blame warmer.
 
 ### Re-importing older repositories

@@ -948,12 +948,7 @@ impl<S: PackSource> RangePackSet<S> {
                             PlanUse::AuthenticatedCopy,
                             &mut [],
                         )?;
-                        if first.header != base.plan.header
-                            || first.depth > base.plan.depth
-                            || first.expanded > base.plan.expanded
-                            || first.max_object > base.plan.max_object
-                            || first.instructions > base.plan.instructions
-                        {
+                        if !first.can_replace(base.plan) {
                             return Ok(None);
                         }
                     }
@@ -973,11 +968,23 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     pub fn locate(&self, id: &oid, control: &Control) -> Result<Option<PackLocation>> {
+        self.locate_in(id, control, 0..self.source.pack_count())
+    }
+
+    fn locate_in(
+        &self,
+        id: &oid,
+        control: &Control,
+        packs: impl IntoIterator<Item = usize>,
+    ) -> Result<Option<PackLocation>> {
         control.check()?;
         if id.kind() != self.identity.object_hash {
             return Err(invalid("range-backed object hash format mismatch"));
         }
-        for pack in 0..self.source.pack_count() {
+        for pack in packs {
+            if pack >= self.source.pack_count() {
+                return Err(invalid("pack ordinal outside held catalog"));
+            }
             self.index(pack, control)?;
             let indexes = self.indexes.borrow();
             let index = indexes[pack].as_ref().expect("index was acquired");
@@ -1623,9 +1630,22 @@ impl<S: PackSource> RangePackSet<S> {
     pub fn for_each_object(
         &self,
         control: &Control,
+        visit: impl FnMut(ObjectId) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_object_in(control, |_| true, visit)
+    }
+
+    pub(crate) fn for_each_object_in(
+        &self,
+        control: &Control,
+        include: impl Fn(usize) -> bool,
         mut visit: impl FnMut(ObjectId) -> Result<()>,
     ) -> Result<()> {
         for pack in 0..self.source.pack_count() {
+            control.check()?;
+            if !include(pack) {
+                continue;
+            }
             self.index(pack, control)?;
             let count = self.indexes.borrow()[pack]
                 .as_ref()
@@ -1649,6 +1669,86 @@ impl<S: PackSource> RangePackSet<S> {
 }
 
 impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
+    /// Only self-contained full/OFS bootstraps may be retained. Do not copy
+    /// their OIDs into a replacement: its hash may sort on either side of the
+    /// bootstrap, changing which physical base a new REF delta resolves to.
+    pub(crate) fn retained_copy(
+        &self,
+        id: &oid,
+        retained: &std::collections::BTreeSet<usize>,
+    ) -> Result<bool> {
+        if retained.is_empty() {
+            return Ok(false);
+        }
+        let Some(location) =
+            self.provider
+                .locate_in(id, &self.control, retained.iter().copied())?
+        else {
+            return Ok(false);
+        };
+        self.provider
+            .authenticate_pack(location.pack, &self.control)?;
+        // If dropping a duplicate changes the selected representation, an
+        // authenticated transfer-only chain cannot replace a readable object.
+        if let Some(previous) = self
+            .provider
+            .locate_in(id, &self.control, 0..location.pack)?
+        {
+            let next = self.provider.prepare(
+                location,
+                &self.control,
+                self.limits,
+                &mut [None; 65],
+                0,
+                PlanUse::Decode,
+                &mut [],
+            )?;
+            // A transfer-only descendant in another retained OFS pack may
+            // rely on the current winner when exported as REF. The new winner
+            // must still fit every substitution that was possible before.
+            if retained.len() > 1
+                && self
+                    .provider
+                    .locate_in(
+                        id,
+                        &self.control,
+                        retained.range(location.pack + 1..).copied(),
+                    )?
+                    .is_some()
+            {
+                let old = self.provider.prepare(
+                    previous,
+                    &self.control,
+                    self.limits,
+                    &mut [None; 65],
+                    0,
+                    PlanUse::AuthenticatedCopy,
+                    &mut [],
+                )?;
+                if !next.can_replace(old) {
+                    return Err(invalid("retained duplicate would increase delta cost"));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Search only the supplied held ordinals. A duplicate in an unrelated
+    /// pack must not hide a proven copy or inherit its proof.
+    pub fn in_authenticated_packs(
+        &self,
+        id: &oid,
+        packs: impl IntoIterator<Item = usize>,
+    ) -> Result<bool> {
+        let Some(location) = self.provider.locate_in(id, &self.control, packs)? else {
+            return Ok(false);
+        };
+        self.provider
+            .authenticate_pack(location.pack, &self.control)?;
+        self.control.check()?;
+        Ok(true)
+    }
+
     /// Check membership in a selected catalog pack after authenticating both
     /// the index lookup and the complete immutable pack. The selection must
     /// come from the held catalog; this alone says nothing about graph closure.

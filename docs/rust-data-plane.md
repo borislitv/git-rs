@@ -59,8 +59,9 @@ subject to the full decode checks.
 object identity. The root `Source`/`RangeStore` adapter preserves source authority,
 budget identity and reader pins through byte paths and cross-pack delta resolution.
 An absent physical empty tree stays absent. Typed object selection distinguishes
-commit reachability from complete tree/blob/tag closure. Compaction enumerates the
-complete catalog, including physically present unreachable objects.
+commit reachability from complete tree/blob/tag closure. Compaction preserves the
+complete catalog, including unreachable objects: it retains a proven bootstrap
+pack in place and enumerates every object in the packs being replaced.
 
 `CpuExecutor` has a fixed worker count, bounded queue and request-local `Control`.
 Dropping a completion `Ticket` does not cancel independently owned work; explicit

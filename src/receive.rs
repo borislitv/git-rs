@@ -514,7 +514,7 @@ impl PriorClosure for ReceiveHistory<'_> {
             return Ok(false);
         }
         self.old
-            .in_authenticated_pack(id, |pack| self.packs.contains(&pack))
+            .in_authenticated_packs(id, self.packs.iter().copied())
     }
 }
 

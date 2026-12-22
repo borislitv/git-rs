@@ -633,6 +633,74 @@ impl git_rs_core::pack::ranges::PackSource for TestCatalog {
 }
 
 #[test]
+fn retained_pack_membership_survives_a_duplicate_in_the_compacted_subset() -> CoreResult<()> {
+    let dir = Directory::new();
+    let [a, b, c] = [blob(b"a"), blob(b"b"), blob(b"c")];
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let source = TestCatalog::from_files(&[
+        dir.write("incremental", &[(a, full_blob(b"a")), (b, full_blob(b"b"))]),
+        dir.write("retained", &[(a, full_blob(b"a")), (c, full_blob(b"c"))]),
+    ])?
+    .open(
+        &control,
+        &budget,
+        ReadLimits::default(),
+        ReadLimits::default(),
+        DecoderOptions::default(),
+    )?;
+    assert_eq!(source.pack_location(&a)?.unwrap().pack, 0);
+    assert!(source.in_authenticated_packs(&a, [1])?);
+    assert!(!source.in_authenticated_packs(&b, [1])?);
+    assert!(source.in_authenticated_packs(&a, [2]).is_err());
+    let selected = source.catalog_objects_except(&[1].into())?;
+    assert_eq!(selected.iter().collect::<Vec<_>>(), [b]);
+    Ok(())
+}
+
+#[test]
+fn compaction_cannot_rebind_a_delta_to_a_retained_duplicate() -> CoreResult<()> {
+    let dir = Directory::new();
+    let [a, b, c] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
+    let full = full_hello();
+    let delta = ofs_delta(full.len(), 5, 6);
+    let retained = dir.write("retained", &[(a, full), (b, delta)]);
+    let full = full_blob(b"hello!");
+    let delta = ofs_delta(full.len(), 6, 7);
+    let replaced = dir.write("replaced", &[(b, full), (c, delta)]);
+    let limits = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let open = |catalog: TestCatalog| {
+        catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+    };
+    let source = open(TestCatalog::from_files(&[replaced, retained.clone()])?)?;
+    let selected = source.catalog_objects_except(&[1].into())?;
+    let mut pack = Vec::new();
+    let mut index = Vec::new();
+    source
+        .write_pack(&selected, &mut pack, Default::default())?
+        .write_index(&mut index)?;
+    // The retained encoding of B would exceed the depth limit under REF(B).
+    // Check both possible post-swap catalog orders and all physical IDs.
+    for pos in [0, 1] {
+        let mut catalog = TestCatalog::from_files(std::slice::from_ref(&retained))?;
+        catalog.0.insert(pos, (pack.clone(), index.clone()));
+        let restored = open(catalog)?;
+        for id in [a, b, c] {
+            assert_eq!(
+                restored.verified_object(&id)?.unwrap().as_slice(),
+                source.verified_object(&id)?.unwrap().as_slice()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<()> {
     fn shorten(distance: usize, size: u8) -> Vec<u8> {
         let mut entry = vec![0x64, u8::try_from(distance).unwrap()];
@@ -715,6 +783,9 @@ fn duplicate_delta_does_not_increase_compacted_expansion() -> CoreResult<()> {
     let other_y = replace_fifth_byte(x.len(), b'Y');
     let first = dir.write("first", &[(blob(b"abcdX"), x), (shared, other_y)]);
     let second = dir.write("second", &[(blob(b"abcd"), full), (shared, y), (target, z)]);
+    let winner = dir.write("winner", &[(shared, full_blob(b"abcdY"))]);
+    let unrelated = dir.write("unrelated", &[(blob(b"xyz"), full_blob(b"xyz"))]);
+    let catalog = TestCatalog::from_files(&[winner, first.clone(), second.clone(), unrelated])?;
     // Both chains need 22 bytes of workspace. The source expands to 26
     // (4+6+5+6+5); using the first Y instead would require 27 after compaction.
     let limits = ReadLimits {
@@ -723,6 +794,18 @@ fn duplicate_delta_does_not_increase_compacted_expansion() -> CoreResult<()> {
     };
     let budget = CapacityBudget::new(8 << 20);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
+    // At 25 bytes Z can only be transferred as a delta. Dropping the full
+    // Y would leave two retained copies: the first fits decoding on its own,
+    // but is more expensive than the physical base of Z in the second pack.
+    let tight = ReadLimits {
+        max_decode_bytes: 25,
+        ..limits
+    };
+    let before = catalog.open(&control, &budget, tight, tight, DecoderOptions::default())?;
+    let transfer = before.select_objects([shared, target], None, &[])?;
+    before.write_pack(&transfer, &mut Vec::new(), Default::default())?;
+    assert!(before.catalog_objects_except(&[1, 2].into()).is_err());
+    drop((before, transfer));
     let open = |catalog: TestCatalog| {
         catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
     };
@@ -826,7 +909,43 @@ fn duplicate_delta_with_the_same_chain_preserves_transfer_only_reuse() -> CoreRe
         Ok(output)
     };
     let expected = write(std::slice::from_ref(&long))?;
-    assert_eq!(write(&[short, long])?, expected);
+    assert_eq!(write(&[short, long.clone()])?, expected);
+    let duplicate = dir.write("full", &[(c, full_blob(b"hello!!"))]);
+    for (paths, retained) in [
+        ([long.clone(), duplicate.clone()], 0),
+        ([duplicate, long], 1),
+    ] {
+        let source = TestCatalog::from_files(&paths)?.open(
+            &control,
+            &budget,
+            limits,
+            limits,
+            DecoderOptions::default(),
+        )?;
+        let selection = source.catalog_objects_except(&[retained].into());
+        if retained == 0 {
+            // C is already transfer-only. No second encoding is needed.
+            let mut output = Vec::new();
+            let selected = selection?;
+            assert!(selected.is_empty());
+            let mut index = Vec::new();
+            source
+                .write_pack(&selected, &mut output, Default::default())?
+                .write_index(&mut index)?;
+            let restored = TestCatalog(vec![(output, index)]).open(
+                &control,
+                &budget,
+                limits,
+                limits,
+                DecoderOptions::default(),
+            )?;
+            assert!(restored.catalog_objects()?.is_empty());
+        } else {
+            // The currently selected full C must not become transfer-only.
+            assert!(selection.is_err());
+            assert_eq!(source.verified_object(&c)?.unwrap().as_slice(), b"hello!!");
+        }
+    }
     assert_eq!(budget.used(), 0);
     Ok(())
 }

@@ -639,12 +639,9 @@ pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize
         .map(|(ordinal, pack)| (pack.pack_key.as_str(), ordinal))
         .collect();
     let rows = sql(&format!(
-        "SELECT p.pack_key,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size \
-         FROM receive_closed_packs c JOIN packs p ON p.pack_key=c.pack_key \
-         JOIN operations o ON o.id=p.operation_id AND o.repo_id=p.repo_id AND o.generation=p.generation \
-         WHERE p.repo_id={}::uuid AND c.storage_epoch={} AND c.validator={RECEIVE_CLOSURE_VALIDATOR} \
-           AND (c.operation_id,c.native_hash,c.idx_key,c.pack_digest,c.idx_digest,c.pack_size,c.idx_size) \
-             = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size);",
+        "SELECT pack_key,native_hash,idx_key,pack_digest,idx_digest,pack_size,idx_size \
+         FROM receive_closed_catalog WHERE repo_id={}::uuid AND storage_epoch={} \
+           AND validator={RECEIVE_CLOSURE_VALIDATOR};",
         text(&snapshot.id),
         snapshot.storage_epoch,
     ))?;

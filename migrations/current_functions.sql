@@ -341,7 +341,7 @@ CREATE OR REPLACE FUNCTION maintenance_swap(p_owner text,p_campaign uuid,p_fence
     p_barrier uuid,p_generation bigint,p_epoch bigint,p_input bytea,p_output bytea,
     p_hash text,p_pack text,p_idx text,p_pack_digest text,p_idx_digest text,p_pack_size bigint,p_idx_size bigint)
 RETURNS TABLE(generation bigint,epoch bigint) LANGUAGE plpgsql AS $$
-DECLARE j maintenance_jobs%ROWTYPE; r repositories%ROWTYPE; output bytea;
+DECLARE j maintenance_jobs%ROWTYPE; r repositories%ROWTYPE; retained text[];
 BEGIN
     j:=maintenance_assert_job(p_owner,p_campaign,p_fence,p_job,p_token,p_attempt);
     IF j.kind<>'compact' OR j.payload_version<>1 THEN RAISE EXCEPTION 'invalid compaction job'; END IF;
@@ -350,9 +350,7 @@ BEGIN
        OR maintenance_catalog_manifest(r.id) IS DISTINCT FROM p_input THEN RAISE EXCEPTION 'compaction input changed'; END IF;
     IF NOT EXISTS(SELECT 1 FROM repository_leases WHERE id=p_barrier AND repo_id=r.id
         AND exclusive AND expires_at>clock_timestamp()) THEN RAISE EXCEPTION 'compaction barrier expired'; END IF;
-    output:=sha256(convert_to('git-rs/catalog/v1','UTF8')||decode('00','hex')||int8send(1::bigint)
-        ||maintenance_manifest_entry(p_hash,p_pack,p_idx,p_pack_digest,p_idx_digest,p_pack_size,p_idx_size));
-    IF p_output IS NULL OR output IS DISTINCT FROM p_output
+    IF p_output IS NULL
        OR p_pack IS NULL OR p_idx IS NULL OR p_pack=p_idx
        OR p_pack_size IS NULL OR p_idx_size IS NULL OR p_pack_size<=0 OR p_idx_size<=0
        OR (SELECT count(*) FROM staged_objects WHERE repo_id=r.id AND operation_id=p_token
@@ -361,13 +359,25 @@ BEGIN
     THEN RAISE EXCEPTION 'compaction output intent invalid'; END IF;
     UPDATE repositories SET generation=repositories.generation+1,storage_epoch=storage_epoch+1
         WHERE id=r.id RETURNING * INTO r;
+    -- Keep the original warning-free bootstrap intact. Rebind only exact live
+    -- proofs under the exclusive barrier, never certify the worker's new pack.
+    WITH kept AS (
+        UPDATE receive_closed_packs c SET storage_epoch=r.storage_epoch
+        FROM receive_closed_catalog v
+        WHERE v.repo_id=r.id AND v.storage_epoch=p_epoch AND v.validator=1 AND c.pack_key=v.pack_key
+        RETURNING c.pack_key
+    ) SELECT ARRAY(SELECT pack_key FROM kept) INTO retained;
     INSERT INTO retired_objects(repo_id,object_key,retired_epoch,retirement_operation,reason)
-        SELECT repo_id,pack_key,r.storage_epoch,p_token,'compaction' FROM packs WHERE repo_id=r.id
-        UNION ALL SELECT repo_id,idx_key,r.storage_epoch,p_token,'compaction' FROM packs WHERE repo_id=r.id
+        SELECT p.repo_id,k.object_key,r.storage_epoch,p_token,'compaction'
+        FROM packs p CROSS JOIN LATERAL (VALUES(p.pack_key),(p.idx_key)) k(object_key)
+        WHERE p.repo_id=r.id AND p.pack_key<>ALL(retained)
         ON CONFLICT(object_key) DO NOTHING;
-    DELETE FROM packs WHERE repo_id=r.id;
+    DELETE FROM packs WHERE repo_id=r.id AND pack_key<>ALL(retained);
     INSERT INTO packs(repo_id,operation_id,native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size,generation)
         VALUES(r.id,p_token,p_hash,p_pack,p_idx,p_pack_digest,p_idx_digest,p_pack_size,p_idx_size,r.generation);
+    IF maintenance_catalog_manifest(r.id) IS DISTINCT FROM p_output THEN
+        RAISE EXCEPTION 'compaction output manifest mismatch';
+    END IF;
     INSERT INTO maintenance_operations(operation_id,job_id,claim_generation,leader_fence,input_generation,input_epoch,
         input_manifest,output_manifest,result_generation,result_epoch)
         VALUES(p_token,p_job,p_attempt,p_fence,p_generation,p_epoch,p_input,p_output,r.generation,r.storage_epoch);
@@ -400,6 +410,13 @@ BEGIN
     IF cardinality(keys)>0 THEN
         UPDATE repositories SET generation=repositories.generation+1,storage_epoch=storage_epoch+1
             WHERE id=r.id RETURNING * INTO r;
+        -- Only private intents are retired; every live catalog byte is unchanged.
+        -- An out-of-epoch row must never become eligible by reaching its epoch.
+        DELETE FROM receive_closed_packs c USING packs p
+        WHERE p.repo_id=r.id AND p.pack_key=c.pack_key AND c.storage_epoch<>p_epoch;
+        UPDATE receive_closed_packs c SET storage_epoch=r.storage_epoch
+        FROM receive_closed_catalog v
+        WHERE v.repo_id=r.id AND v.storage_epoch=p_epoch AND v.validator=1 AND c.pack_key=v.pack_key;
         INSERT INTO retired_objects(repo_id,object_key,retired_epoch,retirement_operation,reason)
             SELECT r.id,key,r.storage_epoch,p_token,'orphan-intent' FROM unnest(keys) key
             ON CONFLICT(object_key) DO NOTHING;
