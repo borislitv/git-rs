@@ -46,8 +46,9 @@ def command(args, *, env=None, cwd=None, data=None, ok=True):
     return result
 
 
-def wait_for(check, description):
-    deadline = time.monotonic() + 30
+def wait_for(check, description, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if check():
             return
@@ -69,6 +70,30 @@ def metric_value(body, series):
     values = [float(line[len(prefix):]) for line in body.splitlines() if line.startswith(prefix)]
     assert len(values) == 1, f"expected exactly one metric series: {series}"
     return values[0]
+
+
+def correlated_transports(logs):
+    completed = set()
+    for path in logs:
+        # A PID and operation counter are local to one backend's PID namespace.
+        stages, successes = {}, []
+        for line in path.read_text().splitlines():
+            if not line.startswith("git_rs_timing "):
+                continue
+            assert re.fullmatch(
+                r"git_rs_timing level=debug pid=\d+ operation=\d+ kind=[a-z_]+ name=[a-z0-9_]+ "
+                r"elapsed_ms=\d+\.\d{3} duration_ms=\d+\.\d{3} outcome=[a-z_]+", line), line
+            row = dict(field.split("=", 1) for field in line.split()[1:])
+            key = row["pid"], row["operation"]
+            if row["kind"] == "stage":
+                stages.setdefault(key, set()).add(row["name"])
+            elif row["kind"] == "request" and row["outcome"] == "success":
+                assert row["operation"] != "0"
+                successes.append((key, row["name"]))
+        for key, transport in successes:
+            if {"lease_commit", "catalog_read", "lease_release"} <= stages.get(key, set()):
+                completed.add(transport)
+    return completed
 
 
 def health_framing_test(f, name):
@@ -147,8 +172,14 @@ class Relay(socketserver.BaseRequestHandler):
                         target.sendall(data)
 
 
+def require_assertions():
+    if not __debug__:
+        raise RuntimeError("integration fixtures require Python assertions; disable -O/PYTHONOPTIMIZE")
+
+
 class Fixture:
     def __init__(self, base, binary, *, runtime_image=None, runtime_fixture_image=None, revision=None):
+        require_assertions()
         self.base, self.binary = Path(base).resolve(), str(binary)
         self.containers, self.processes, self.logs = [], [], []
         self.daemons, self.health_ports = {}, {}
@@ -397,16 +428,20 @@ class Fixture:
         for name in list(self.daemons):
             self.stop(name)
 
-    def record_memory(self, max_bytes=64 * 1024 * 1024):
-        peaks = []
-        for process in self.daemons.values():
+    def record_memory(self, max_bytes=64 * 1024 * 1024, *, phase, required=()):
+        peaks = {}
+        for name, process in self.daemons.items():
             if process.poll() is None:
                 status = self.process_status(process)
-                peaks.append(int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) * 1024)
-        if peaks:
-            self.results["maximum_rust_daemon_hwm_bytes"] = max(peaks)
+                peaks[name] = int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) * 1024
+        self.results.setdefault("rust_daemon_hwm_by_phase", {})[phase] = {
+            "peaks_bytes": peaks, "limit_bytes": max_bytes}
+        assert peaks and set(required) <= peaks.keys(), (phase, required, peaks)
+        peak = max(peaks.values())
+        if peak > self.results.get("maximum_rust_daemon_hwm_bytes", -1):
+            self.results["maximum_rust_daemon_hwm_bytes"] = peak
             self.results["rust_daemon_hwm_limit_bytes"] = max_bytes
-            assert max(peaks) < max_bytes, peaks
+        assert peak < max_bytes, (phase, peaks)
 
     def close(self):
         if sys.exception() is not None:
@@ -505,8 +540,9 @@ def strict_ingestion_test(f, source, port, url):
     """Native Git must validate every incoming object, including unreachable ones."""
     tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
-    blob = command(["git", "-C", source, "hash-object", "-w", "--stdin"], env=f.env,
-                   data=b"native object type boundary\n").stdout.strip()
+    # The incoming pack contains only the commit. Its wrong-kind tree target
+    # must already exist on the server, or this is another missing-edge case.
+    blob = f.git(source, "rev-parse", "HEAD:hello.txt").stdout.strip()
     identity = b"Fixture <fixture@example.invalid> 1577836800 +0000\n"
     good = (b"tree " + tree + b"\nparent " + tip + b"\nauthor " + identity
             + b"committer " + identity + b"\nvalid cross-pack commit\n")
@@ -725,28 +761,17 @@ def exercise(f, large_mib, skip_ssh):
     assert all(metric_value(body, "git_rs_timing_logs_dropped_total") == 0 for body in scrapes)
     if f.env.get("GIT_RS_DEBUG_TIMINGS") == "1":
         def correlated_requests():
-            records = []
-            for name in ["a", "b"]:
-                for line in (f.base / f"{name}.log").read_text().splitlines():
-                    if line.startswith("git_rs_timing "):
-                        assert re.fullmatch(
-                            r"git_rs_timing level=debug pid=\d+ operation=\d+ kind=[a-z_]+ name=[a-z0-9_]+ "
-                            r"elapsed_ms=\d+\.\d{3} duration_ms=\d+\.\d{3} outcome=[a-z_]+", line), line
-                        records.append(dict(field.split("=", 1) for field in line.split()[1:]))
-            completed = set()
-            for request in records:
-                if request["kind"] != "request" or request["outcome"] != "success":
-                    continue
-                assert request["operation"] != "0"
-                stages = {row["name"] for row in records if row["kind"] == "stage"
-                          and (row["pid"], row["operation"]) == (request["pid"], request["operation"])}
-                if {"lease_commit", "catalog_read", "lease_release"} <= stages:
-                    completed.add(request["name"])
+            completed = correlated_transports([f.base / "a.log", f.base / "b.log"])
             return {"http"} <= completed and (skip_ssh or "ssh" in completed)
         wait_for(correlated_requests, "correlated Rust request/source/cleanup timings")
         f.results["correlated_rust_timing_logs"] = "passed"
     if not skip_ssh:
         assert metric_value(scrapes[0], 'git_rs_requests_total{transport="ssh",outcome="success"}') > 0
+    # Sample the original owners before exit: /proc and the name 'a' will
+    # refer to a different generation after the restart.
+    slots = sum(f.results["shared_cpu_capacity"].values())
+    limit = 64 * 1024 * 1024 + slots * 1024 * 1024 * 1024
+    f.record_memory(limit, phase="warm", required=("a", "b"))
     for process in [first, second]:
         process.kill()
         process.wait()
@@ -768,8 +793,7 @@ def exercise(f, large_mib, skip_ssh):
     # now owns those buffers in this process. Bound its baseline plus the four
     # configured 1 GiB CpuJobs reservations; the independent cgroup additionally
     # bounds the combined parent/children/services under the qualification cap.
-    slots = sum(f.results["shared_cpu_capacity"].values())
-    f.record_memory(max_bytes=64 * 1024 * 1024 + slots * 1024 * 1024 * 1024)
+    f.record_memory(limit, phase="cold", required=("a",))
     assert all(balancer.counts), balancer.counts
     f.results["balanced_connections"] = balancer.counts
     f.assert_no_repository_bridge()
@@ -893,6 +917,22 @@ def truncate_test(f, source, port, mib):
     f.results["truncate"] = {"old_pack_bytes": old_size, "new_pack_bytes": new_size, "remaining_commits": 2, "native_backup_commits": 5}
 
 
+def assert_published_commit(f, source, slug, ref, oid):
+    # A successful ref-only update would not prove that the extra physical
+    # commit survived. Inspect the published pair from this exact operation.
+    rows = f.sql("SELECT p.pack_key,p.idx_key FROM git_rs.packs p "
+                 "JOIN git_rs.repositories r ON r.id=p.repo_id "
+                 "JOIN git_rs.ref_updates u ON u.operation_id=p.operation_id "
+                 f"WHERE r.slug='{slug}' AND u.name=convert_to('{ref}','UTF8')").splitlines()
+    assert len(rows) == 1, (slug, ref, rows)
+    pack, index = rows[0].split("|")
+    path = f.base / ("physical-" + oid.decode() + ".idx")
+    path.with_suffix(".pack").write_bytes(f.s3("GET", pack).stdout)
+    path.write_bytes(f.s3("GET", index).stdout)
+    manifest = f.git(source, "verify-pack", "-v", path).stdout
+    assert any(line.split()[:2] == [oid, b"commit"] for line in manifest.splitlines()), (oid, manifest)
+
+
 def seed_transport_history(f):
     """Publish a merge, tags, notes and a pack containing an unreachable commit."""
     f.cli("migrate")
@@ -924,26 +964,80 @@ def seed_transport_history(f):
                      env=env, data=b"unadvertised physical commit\n").stdout.strip()
     pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env, data=hidden + b"\n").stdout
     assert b"ok refs/heads/carrier" in raw_push(port, tip, [b"refs/heads/carrier"], pack=pack)
+    assert_published_commit(f, source, "team/project", "refs/heads/carrier", hidden)
     return source, port, url, hidden
+
+
+def upload_want(port, protocol, oid):
+    # Native Git may reject an unadvertised OID locally. Force a real stateless
+    # fetch on the same listener, varying only the OID between the two probes.
+    want = pkt(b"want " + oid + b"\n")
+    done = pkt(b"done\n")
+    if protocol == "2":
+        body = pkt(b"command=fetch\n") + b"0001" + want + done + b"0000"
+    else:
+        body = want + b"0000" + done
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("POST", "/team/project.git/git-upload-pack", body, {
+            "Content-Type": "application/x-git-upload-pack-request", "Git-Protocol": "version=" + protocol})
+        response = connection.getresponse()
+        assert response.status == 200 and response.getheader("Content-Type") == "application/x-git-upload-pack-result"
+        return response.read()
+    finally:
+        connection.close()
+
+
+def check_negotiation(trace, protocol, tip):
+    # Inspect incoming packets, not the client's requested version. Git v0
+    # starts directly with HEAD; v1 and v2 have explicit version packets.
+    versions = set(re.findall(rb"packet:\s+\S+< version (\d+)\s*$", trace, re.MULTILINE))
+    if protocol == "0":
+        assert not versions and re.search(rb"packet:\s+\S+< " + tip + rb" HEAD\b", trace), trace[-2000:]
+    else:
+        assert versions == {protocol.encode()}, (protocol, versions, trace[-2000:])
 
 
 def upload_core_test(f, skip_ssh):
     """Native clients cover the direct server's advertised transport inventory."""
-    source, _, url, hidden = seed_transport_history(f)
+    source, port, url, hidden = seed_transport_history(f)
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
     expected = f.git(source, "rev-list", "--topo-order", "main").stdout
+    tags = f.git(source, "show-ref", "--tags", "--dereference").stdout
+    # One native oracle for the merge DAG, shared by all three HTTP versions.
+    native = f.base / "upload-native"
+    f.git(f.base, "clone", "--no-local", "--depth=1", source, native)
+    f.git(native, "fetch", "--deepen=2")
+    deepened = set(f.git(native, "rev-list", "HEAD").stdout.splitlines())
+    boundary = set((native / ".git/shallow").read_bytes().splitlines())
+    assert boundary and len(deepened) > 1
+    def negotiated(path, protocol, *args):
+        result = f.git(path, "-c", "protocol.version=" + protocol, *args, env=dict(f.env, GIT_TRACE_PACKET="1"))
+        check_negotiation(result.stderr, protocol, tip)
+
     for protocol in ("0", "1", "2"):
         clone = f.base / ("upload-v" + protocol)
-        f.git(source, "-c", "protocol.version=" + protocol, "clone", "--depth=1", url, clone)
+        negotiated(source, protocol, "clone", "--depth=1", url, clone)
         assert f.git(clone, "rev-list", "--count", "HEAD").stdout.strip() == b"1"
-        f.git(clone, "-c", "protocol.version=" + protocol, "fetch", "--deepen=2")
-        assert int(f.git(clone, "rev-list", "--count", "HEAD").stdout) > 1
-        f.git(clone, "-c", "protocol.version=" + protocol, "fetch", "--unshallow", "--tags")
+        assert (clone / ".git/shallow").read_bytes().splitlines() == [tip]
+        negotiated(clone, protocol, "fetch", "--deepen=2")
+        assert set(f.git(clone, "rev-list", "HEAD").stdout.splitlines()) == deepened
+        assert set((clone / ".git/shallow").read_bytes().splitlines()) == boundary
+        negotiated(clone, protocol, "fetch", "--unshallow", "--tags")
+        assert f.git(clone, "rev-parse", "--is-shallow-repository").stdout.strip() == b"false"
+        assert f.git(clone, "show-ref", "--tags", "--dereference").stdout == tags
         assert f.git(clone, "rev-list", "--topo-order", "HEAD").stdout == expected
         assert f.git(clone, "rev-parse", "HEAD^{tree}").stdout.strip() == tree
         assert f.git(clone, "cat-file", "-e", hidden.decode(), ok=False).returncode
         assert f.git(clone, "-c", "protocol.version=" + protocol, "fetch", url, hidden.decode(), ok=False).returncode
         assert f.git(clone, "cat-file", "-e", hidden.decode(), ok=False).returncode
+        allowed = upload_want(port, protocol, tip)
+        if protocol == "2":
+            assert allowed.startswith(pkt(b"packfile\n")) and b"\x01PACK" in allowed and allowed.endswith(b"0000")
+        else:
+            assert allowed.startswith(pkt(b"NAK\n") + b"PACK")
+        assert upload_want(port, protocol, hidden) == b"", (protocol, "unexpected hidden want output")
         f.git(clone, "fsck", "--strict", "--full")
     if not skip_ssh:
         ssh_test(f, source, f.git(source, "ls-remote", url).stdout)
@@ -1317,6 +1411,7 @@ def complete_blame_test(f, source, port, actors):
     report = raw_push(port, old_oid, [b"refs/heads/blame-reachability"], pack=pack,
                       slug="team/http-auth", headers=authorization("alice"))
     assert b"ok refs/heads/blame-reachability" in report, report
+    assert_published_commit(f, source, "team/http-auth", "refs/heads/blame-reachability", unreachable)
     import_historical_blame_fixture(f, source, old_oid, oid)
     before = f.sql(f"SELECT generation,(SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}),"
                    f"(SELECT count(*) FROM git_rs.packs WHERE repo_id={repo}) FROM git_rs.repositories WHERE id={repo}")
@@ -1352,7 +1447,13 @@ def complete_blame_test(f, source, port, actors):
         assert calls == 0, ("real blame must not execute native Git", calls)
         annotation_calls.append(calls)
     blob = f.git(source, "rev-parse", "HEAD:" + os.fsdecode(path)).stdout.strip()
-    for commit, filename in [(unreachable, path), (blob, path), (b"f" * 40, path),
+    original = b"synthetic.txt"
+    assert f.git(source, "rev-parse", old_oid.decode() + ":synthetic.txt").stdout == f.git(
+        source, "rev-parse", unreachable.decode() + ":synthetic.txt").stdout
+    before_calls = native_calls()
+    assert request(old_oid, original) == (200, f.oracle(source, old_oid, original), "no-store")
+    assert native_calls() == before_calls, "reachable control must not invoke native Git"
+    for commit, filename in [(unreachable, original), (unreachable, path), (blob, path), (b"f" * 40, path),
                              (oid, b"missing.txt"), (oid, b"folder")]:
         status, payload, _ = request(commit, filename)
         assert status == 404 and payload == b"", (
@@ -1463,11 +1564,20 @@ def blame_blocked_output_test(f, oid, *, slug="team/http-auth"):
             assert (reply.status, reply.read()) == (404, b""), "blocked output must not prevent healthy parallel work"
         finally:
             healthy.close()
-        # Stop reading only after response writes are observable. The small receive
-        # window then applies real TCP backpressure until the absolute deadline.
+        # Only the complete 200 enters blame_send. A 404 that only finishes
+        # after the blocked write stopped would not prove parallel progress.
+        sends = 'git_rs_stage_duration_seconds_count{stage="blame_send"}'
+        def sent():
+            return metric_value(f.health("blame-blocked-output", "/metrics")[1], sends)
+        assert sent() == 0, "blocked writer already stopped before the parallel response"
+        wait_for(lambda: sent() == 1, "blocked blame send stopped", deadline=request_started + 4)
+        elapsed = time.monotonic() - request_started
+        observation["send_stopped_after_seconds"] = elapsed
+        assert 1.5 <= elapsed <= 4, ("blocked send missed its 2s deadline", observation)
         wait_for(lambda: metric_value(f.health("blame-blocked-output", "/metrics")[1],
                                       "git_rs_active_requests") == 0, "blocked blame deadline")
         metrics = f.health("blame-blocked-output", "/metrics")[1]
+        assert metric_value(metrics, 'git_rs_stage_errors_total{stage="blame_send"}') == 1
         assert metric_value(metrics, 'git_rs_requests_total{transport="http",outcome="error"}') == 2, (
             "blocked write and healthy parallel 404 must both be counted as errors")
         assert metric_value(metrics, 'git_rs_requests_total{transport="http",outcome="success"}') == 0
@@ -1894,10 +2004,11 @@ def long_operation_test(f, seconds=180):
     f.results["long_rust_publication"] = {"budget_seconds": seconds, "elapsed_seconds": round(elapsed, 3),
                                              "refs": len(names), "native_clone_fsck": "passed",
                                               "cpu_workers": 1, "native_server_subprocesses": 0}
-    f.record_memory()
+    f.record_memory(phase="long-operation", required=("long-operation",))
 
 
 def main():
+    require_assertions()
     from blame_concurrency import exercise as blame_concurrency_test
 
     parser = argparse.ArgumentParser()
@@ -1998,7 +2109,7 @@ def main():
                     long_operation_test(fixture)
             if not (args.upload_core_only or args.history_core_only):
                 blame_concurrency_test(fixture)
-            print(json.dumps({"status": "passed", **fixture.results}, indent=2))
+            fixture.results["status"] = "passed"
         except Exception as error:
             if fixture:
                 fixture.results["error"] = repr(error)
@@ -2011,6 +2122,7 @@ def main():
                     fixture.close()
                 finally:
                     (Path(directory) / "report.json").write_text(json.dumps(fixture.results, indent=2) + "\n")
+    print(json.dumps(fixture.results, indent=2))
 
 
 if __name__ == "__main__":

@@ -112,6 +112,22 @@ class CacheGateTests(unittest.TestCase):
                          "assert os.environ['DOCKER_HOST'] == 'unix:///var/run/docker.sock'\n")
         self.invoke(io.StringIO(), "--preloaded-images")
 
+    def test_only_a_confirmed_not_found_proves_cache_object_deletion(self):
+        from derived_cache import Fixture
+
+        fixture = object.__new__(Fixture)
+        fixture.endpoint = "http://127.0.0.1:1"
+        for code, status in ((22, b"404"), (0, b"200"), (22, b"403"), (22, b"503"), (28, b"404"), (7, b"000")):
+            reply = SimpleNamespace(returncode=code, stdout=status)
+            with self.subTest(code=code, status=status), patch("derived_cache.run", return_value=reply) as curl:
+                if (code, status) == (22, b"404"):
+                    self.assertIs(fixture.object_request("GET", "derived-test", "retired", ok=False), reply)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "missing S3 object"):
+                        fixture.object_request("GET", "derived-test", "retired", ok=False)
+                self.assertIn("--fail", curl.call_args.args[0])
+                self.assertIn("%{http_code}", curl.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

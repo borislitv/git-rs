@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import random
 import re
+import select
 import signal
 import socket
 import socketserver
@@ -18,7 +19,7 @@ import time
 import uuid
 import zlib
 
-from integration import Fixture, command, metric_value, pkt, raw_push, wait_for
+from integration import Fixture, command, metric_value, pkt, raw_push, require_assertions, wait_for
 
 
 def packets(data):
@@ -53,9 +54,11 @@ def post(port, body, headers=None, *, slug="team/project"):
         conn.request("POST", f"/{slug}.git/git-receive-pack", body,
                      {"Content-Type": "application/x-git-receive-pack-request", **(headers or {})})
         response = conn.getresponse()
-        return response.status, response.read()
     except (http.client.RemoteDisconnected, ConnectionResetError):
         return 0, b""
+    else:
+        # A reset while reading a response must not erase an observed 200.
+        return response.status, response.read()
     finally:
         conn.close()
 
@@ -143,9 +146,11 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
     f.results["exact_ordered_byte_preserved_sql_manifest_and_status"] = True
     pack_cases(f, port, tip)
 
-    def rejected(label, body, headers=None):
+    def rejected(label, body, headers=None, *, before_status=False):
         before = state(f)
         status, report = post(port, body, headers)
+        if before_status:
+            assert status == 0, (label, "expected rejection before HTTP success", status, report)
         assert b"ok refs/" not in report, (label, status, report)
         assert state(f) == before, (label, "partial publication or staged upload")
         f.results.setdefault("rejected_cases", []).append(label)
@@ -156,10 +161,13 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
         return pkt(zero + b" " + target + b" " + name + b"\0report-status side-band-64k") + b"0000"
     identity = b"Fixture <fixture@example.invalid> 1577836800 +0000\n"
     good = b"tree " + tree + b"\nparent " + tip + b"\nauthor " + identity + b"committer " + identity + b"\ngood\n"
+    blob = bytes.fromhex(f.git(source, "rev-parse", "HEAD:file").stdout.decode().strip())
+    control = pack_objects([(2, b"100644 bad-name\0" + blob)])
+    assert b"ok refs/heads/tree-control" in raw_push(port, tip, [b"refs/heads/tree-control"], pack=control)
     for label, kind, data in [
         ("unreachable-commit", 1, good.replace(b"author " + identity, b"author invalid\n")),
         ("unreachable-tag", 4, b"object " + tip + b"\ntype invalid\ntag bad\n\nbad\n"),
-        ("unreachable-tree", 2, b"100644 bad/name\0" + bytes.fromhex(tip.decode())),
+        ("unreachable-tree", 2, b"100644 bad/name\0" + blob),
         ("missing-typed-parent", 1, good.replace(b"parent " + tip, b"parent " + b"f" * 40)),
         ("wrong-tree-kind", 1, good.replace(b"tree " + tree, b"tree " + tip)),
     ]:
@@ -232,10 +240,16 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
             peer.sendall(("POST /team/project.git/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n"
                           "Content-Type: application/x-git-receive-pack-request\r\n" + headers + "\r\n").encode() + body)
             peer.shutdown(socket.SHUT_WR)
-            try:
-                reply = peer.recv(4096)
-            except ConnectionResetError:
-                reply = b""
+            if label in ("duplicate-cl", "cl-and-te"):
+                with closing(http.client.HTTPResponse(peer)) as response:
+                    response.begin()
+                    assert response.status == 400, (label, response.status)
+                    reply = response.read(4096)
+            else:
+                try:
+                    reply = peer.recv(4096)
+                except ConnectionResetError:
+                    reply = b""
             assert b"ok refs/" not in reply, (label, reply)
         wait_for(lambda: f.sql("SELECT count(*) FROM git_rs.repository_leases") == "0", label + " cleanup")
         assert state(f) == before, label
@@ -256,8 +270,8 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
         before = state(f)
         assert post(port, body, headers) == (200, b"")
         assert state(f) == before, "HTTP typed no-op must not create a publication transaction"
-    rejected("noop-trailing-payload", b"0000unexpected")
-    rejected("noop-truncated-gzip", gzip.compress(b"0000")[:-1], {"Content-Encoding": "gzip"})
+    rejected("noop-trailing-payload", b"0000unexpected", before_status=True)
+    rejected("noop-truncated-gzip", gzip.compress(b"0000")[:-1], {"Content-Encoding": "gzip"}, before_status=True)
     f.results["typed_http_noop_completion_no_publication"] = True
     fault_cases(f, port, tip, tree, commands, gateway, commit_gateway)
     raw_ssh_case(f, tip)
@@ -372,35 +386,56 @@ def pack_cases(f, port, tip):
 
 
 def deadline_cases(f, port, tip, metrics):
-    # Keep both peers open. Only the server's absolute deadline can terminate the
-    # stalled framing/pack reads; neither case can borrow client EOF as its stop.
+    # Keep both peers open. Feed a valid request prefix for ten seconds, then
+    # go quiet: a fresh 15-second idle timeout would now finish much too late.
+    pack = pack_objects([(3, b"synthetic partial pack")])
+    commands = pkt(b"0" * 40 + b" " + tip + b" refs/heads/stalled\0report-status") + b"0000"
+    leases = "SELECT id FROM git_rs.repository_leases"
     for transport in ("http", "ssh"):
         before = state(f)
         if transport == "http":
-            peer = socket.create_connection(("127.0.0.1", port), 10)
-            peer.sendall(b"POST /team/project.git/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n"
-                         b"Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 1000\r\n\r\n")
+            address = ("127.0.0.1", port)
+            prefix = ("POST /team/project.git/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n"
+                      "Content-Type: application/x-git-receive-pack-request\r\n"
+                      f"Content-Length: {len(commands) + len(pack)}\r\n\r\n").encode()
+            tail = commands + pack
+            peer = socket.socket()
         else:
+            address = str(f.socket("receive"))
+            prefix = b"".join(pkt(field) for field in
+                              (b"git-rs-ssh-1", b"alice", b"team/project", b"git-receive-pack", b""))
+            prefix += commands + pack[:12]
+            tail = pack[12:]
             peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with peer:
             peer.settimeout(10)
-            peer.connect(str(f.socket("receive")))
-            peer.sendall(b"".join(pkt(field) for field in
-                         (b"git-rs-ssh-1", b"alice", b"team/project", b"git-receive-pack", b"")))
-            peer.sendall(pkt(b"0" * 40 + b" " + tip + b" refs/heads/stalled\0report-status") +
-                         b"0000PACK" + struct.pack(">II", 2, 1))
-        try:
+            peer.connect(address)
+            started = time.monotonic()
+            peer.sendall(prefix)
             wait_for(lambda: metric_value(metrics(), "git_rs_fixture_receive_admitted") == 1,
                      transport + " admitted source owner")
             wait_for(lambda: f.sql("SELECT count(*) FROM git_rs.repository_leases") == "1",
                      transport + " live source hold")
+            owner, = f.sql(leases).splitlines()
             assert state(f) == before
             # A second real request uses the remaining shared slot and completes.
             report = raw_push(port, tip, [b"refs/heads/foreign-" + transport.encode()])
             assert b"ok refs/heads/foreign-" + transport.encode() in report, report
+            assert owner in f.sql(leases).splitlines(), (transport, "no overlap with foreign publication")
             foreign = state(f)
-            peer.settimeout(20)
             output = bytearray()
+            sent = 0
             while True:
+                elapsed = time.monotonic() - started
+                assert elapsed < 18, (transport, "missed 15s operation deadline", elapsed)
+                if sent < 10 and elapsed >= sent + 1:
+                    assert elapsed < 12, (transport, "late fixture input", elapsed)
+                    peer.sendall(tail[sent:sent + 1])
+                    sent += 1
+                    continue
+                next_event = sent + 1 if sent < 10 else 18
+                if not select.select([peer], [], [], next_event - elapsed)[0]:
+                    continue
                 try:
                     data = peer.recv(4096)
                 except ConnectionResetError:
@@ -408,13 +443,14 @@ def deadline_cases(f, port, tip, metrics):
                 if not data:
                     break
                 output.extend(data)
+            elapsed = time.monotonic() - started
+            assert sent == 10 and 12 <= elapsed <= 18, (transport, sent, elapsed)
             assert b"ok refs/heads/stalled" not in output
             wait_for(lambda: metric_value(metrics(), "git_rs_fixture_receive_admitted") == 0,
                      transport + " actual stop and admission cleanup")
             assert f.sql("SELECT count(*) FROM git_rs.repository_leases") == "0"
             assert state(f) == foreign, "deadline must not publish late or remove foreign work"
-        finally:
-            peer.close()
+            f.results.setdefault("receive_deadline_seconds", {})[transport] = elapsed
     f.results["http_ssh_absolute_deadline_and_foreign_work"] = True
 
 
@@ -441,12 +477,16 @@ def raw_ssh_case(f, tip):
     for record in records:
         if record is None:
             break
+    else:
+        raise AssertionError("missing SSH advertisement flush")
     nested = bytearray()
     for record in records:
         if record is None:
             break
         assert record[:1] == b"\x01", record
         nested.extend(record[1:])
+    else:
+        raise AssertionError("missing outer SSH report-status flush")
     assert list(records) == [], "unexpected bytes after outer report-status flush"
     assert list(packets(nested)) == [b"unpack ok\n", b"ok refs/heads/ssh-raw\n", None]
     assert f.sql("SELECT count(*) FROM git_rs.refs WHERE name=convert_to('refs/heads/ssh-raw','UTF8')") == "1"
@@ -471,9 +511,9 @@ def output_backpressure_case(f, port, tip, metrics):
         assert metric_value(metrics(), "git_rs_fixture_receive_admitted") == 1
         assert f.sql("SELECT count(*) FROM git_rs.repository_leases") == "1"
         wait_for(lambda: metric_value(metrics(), "git_rs_fixture_receive_admitted") == 0,
-                 "absolute output deadline releases actual source and admission")
+                 "absolute output deadline releases actual source and admission", deadline=started + 18)
         elapsed = time.monotonic() - started
-        assert elapsed >= 12, ("advertisement did not actually encounter output backpressure", elapsed)
+        assert 12 <= elapsed <= 18, ("backpressured advertisement missed its 15s deadline", elapsed)
         assert f.sql("SELECT count(*) FROM git_rs.repository_leases") == "0"
         f.results["real_http_output_backpressure_seconds"] = elapsed
     finally:
@@ -662,6 +702,8 @@ def bootstrap_publication(f, commit_gateway, gateway):
             assert not f.git(source, "ls-remote", "--refs", url).stdout
             if mode in ("corrupt-get", "short-get"):
                 assert gateway.pack_gets > 0, "multipart did not read back the completed pack"
+                injected = gateway.observed_keys(mode, "GET")
+                assert injected, (mode, "no injected pack response")
             else:
                 assert gateway.reached.is_set(), (mode, "multipart did not reach its fault boundary")
         finally:
@@ -669,6 +711,8 @@ def bootstrap_publication(f, commit_gateway, gateway):
         new_intents = staged() - prior_intents
         assert len(new_intents) == 2 and prior_intents <= staged(), (mode, new_intents)
         assert sorted(row.rsplit(".", 1)[1] for row in new_intents) == ["idx|planned", "pack|planned"]
+        if mode in ("corrupt-get", "short-get"):
+            assert any(key + "|planned" in new_intents for key in injected), (mode, injected, new_intents)
         if mode in ("unknown-pack-complete", "corrupt-get"):
             failed_pack = next(row.removesuffix("|planned") for row in new_intents if row.endswith(".pack|planned"))
             assert f.s3("HEAD", failed_pack).stdout == b"200", "completed pack lost its reconciliation intent"
@@ -1031,6 +1075,7 @@ def large_bootstrap(f, helper):
 
 
 def run(args):
+    require_assertions()
     assert args.provision and args.fixture_dir
     assert args.receive_fixture_binary or args.runtime_fixture_image, "a prebuilt receive fixture is required"
     base = args.fixture_dir

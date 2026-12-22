@@ -263,11 +263,22 @@ fn null_limits_cannot_disable_bounded_scans_or_change_a_live_tuple() -> Result<(
         rejected(&format!("SELECT maintenance_heartbeat({tuple},NULL);"));
         rejected(&format!("SELECT maintenance_finish({tuple},NULL,NULL,NULL,0);"));
         rejected(&format!("SELECT maintenance_finish({tuple},'retry',NULL,NULL,NULL);"));
-        // Reject NULL before LIMIT can become unbounded, including before the
-        // otherwise valid job tries to inspect its repository or source barrier.
-        rejected(&format!("SELECT * FROM maintenance_inspect({tuple},NULL,0,0,decode(repeat('00',32),'hex'),NULL);"));
+        // Isolate the batch guard: a missing barrier and a stale manifest
+        // would both produce the same P0001 even with no LIMIT validation.
+        let barrier = metadata::Barrier::acquire(&leader.repo, true)?;
+        let repo = text(&leader.repo);
+        let inspect = |batch: &str| {
+            format!(
+                "SELECT * FROM maintenance_inspect({tuple},
+                    (SELECT id FROM repository_leases WHERE repo_id={repo}::uuid AND exclusive),
+                    0,0,maintenance_catalog_manifest({repo}::uuid),{batch});"
+            )
+        };
+        rejected(&inspect("NULL"));
         assert_eq!(state()?, before, "invalid bounds cannot renew or finish the live job");
         assert_eq!(metadata::sql(&format!("SELECT count(*) FROM maintenance_job_results WHERE job_id={}::uuid;", text(&job)))?.trim(), "0");
+        assert_eq!(metadata::sql(&inspect("1"))?.trim(), "0\t0");
+        barrier.check()?;
         leader.finish(&job, &token, 1, "succeeded")?;
         Ok(())
     })

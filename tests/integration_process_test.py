@@ -8,10 +8,36 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from integration import Fixture, process_owned
+from integration import Fixture, check_negotiation, correlated_transports, main, process_owned
 
 
 class ProcessOwnershipTests(unittest.TestCase):
+    def test_equal_container_pids_do_not_join_unrelated_timing_records(self):
+        def row(kind, name):
+            return (f"git_rs_timing level=debug pid=7 operation=1 kind={kind} name={name} "
+                    "elapsed_ms=1.000 duration_ms=0.010 outcome=success\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a.log", Path(directory) / "b.log"
+            partial = row("stage", "lease_commit") + row("stage", "catalog_read") + row("request", "http")
+            a.write_text(partial)
+            b.write_text(row("stage", "lease_release"))
+            self.assertEqual(correlated_transports([a, b]), set())
+            a.write_text(partial + row("stage", "lease_release"))
+            self.assertEqual(correlated_transports([a, b]), {"http"})
+
+    def test_native_packet_trace_must_show_the_negotiated_version(self):
+        tip = b"1" * 40
+        v0 = b"packet:          git< " + tip + b" HEAD\\0multi_ack\n"
+        check_negotiation(v0, "0", tip)
+        for protocol in ("1", "2"):
+            trace = b"packet:    fetch< version " + protocol.encode() + b"\n"
+            check_negotiation(trace, protocol, tip)
+            with self.assertRaises(AssertionError):
+                check_negotiation(v0 + trace.replace(b"<", b">"), protocol, tip)
+            with self.assertRaises(AssertionError):
+                check_negotiation(trace + v0, "0", tip)
+
     def test_disappearance_before_or_during_read_is_not_owned(self):
         for error in (FileNotFoundError(errno.ENOENT, "gone"),
                       ProcessLookupError(errno.ESRCH, "exited during read")):
@@ -38,6 +64,51 @@ class FixtureCleanupTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.fixture = Fixture(Path(temporary.name), "/unused/git-rs")
+
+    def test_hwm_preserves_the_peak_and_limit_across_restarts(self):
+        fixture = self.fixture
+        warm, cold = Mock(), Mock()
+        warm.poll.return_value = cold.poll.return_value = None
+        fixture.process_status = Mock(side_effect=["VmHWM: 81920 kB", "VmHWM: 4096 kB", "VmHWM: 71680 kB"])
+        fixture.daemons["a"] = warm
+        fixture.record_memory(128 << 20, phase="warm", required=("a",))
+        fixture.daemons["a"] = cold
+        fixture.record_memory(phase="cold", required=("a",))
+        self.assertEqual(fixture.results["maximum_rust_daemon_hwm_bytes"], 80 << 20)
+        self.assertEqual(fixture.results["rust_daemon_hwm_limit_bytes"], 128 << 20)
+        phases = fixture.results["rust_daemon_hwm_by_phase"]
+        self.assertEqual(phases["warm"]["peaks_bytes"]["a"], 80 << 20)
+        self.assertEqual(phases["cold"]["peaks_bytes"]["a"], 4 << 20)
+        with self.assertRaises(AssertionError):
+            fixture.record_memory(phase="over-limit", required=("a",))
+        cold.poll.return_value = 1
+        with self.assertRaises(AssertionError):
+            fixture.record_memory(phase="lost", required=("a",))
+
+    def test_integration_only_prints_the_final_report_after_cleanup(self):
+        fixture = self.fixture
+        fixture.runtime = object()
+        fixture.setup = Mock()
+        for failed in (False, True):
+            directory = fixture.base / ("failed" if failed else "passed")
+            args = ["integration.py", "--fixture-dir", str(directory), "--upload-core-only",
+                    "--runtime-image", "runtime", "--runtime-fixture-image", "fixture", "--revision", "synthetic"]
+            with (patch("integration.ROOT", fixture.base), patch("integration.Fixture", return_value=fixture),
+                  patch("integration.upload_core_test"), patch("sys.argv", args), patch("builtins.print") as output):
+                if failed:
+                    process = Mock()
+                    process.poll.side_effect = OSError("synthetic cleanup error")
+                    fixture.processes = [process]
+                    with self.assertRaisesRegex(OSError, "synthetic cleanup error"):
+                        main()
+                    output.assert_not_called()
+                else:
+                    main()
+                    output.assert_called_once()
+                    self.assertEqual(json.loads(output.call_args.args[0]), fixture.results)
+                saved = json.loads((directory / "report.json").read_text())
+                self.assertEqual(saved, fixture.results)
+                self.assertEqual(saved["status"], "failed" if failed else "passed")
 
     def test_relabelled_container_is_not_removed_or_reported_as_clean(self):
         fixture = self.fixture

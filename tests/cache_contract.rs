@@ -581,6 +581,22 @@ fn retirement_preserves_an_admitted_reader_and_expired_hold_cannot_consume() {
 #[test]
 #[ignore = "requires an owned PostgreSQL cache fixture; tests/derived_cache.py provisions it"]
 fn cancelled_waiter_keeps_actual_work_admitted_and_second_waiter_receives_result() {
+    struct Waiter {
+        source: Arc<Authority>,
+        checks: AtomicUsize,
+        joined: mpsc::Sender<()>,
+    }
+    impl Access for Waiter {
+        fn check(&self, key: &ArtifactKey) -> Result<()> {
+            self.source.check(key)?;
+            // The first check precedes admission; the next is in the wait loop.
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.joined.send(())?;
+            }
+            Ok(())
+        }
+    }
+
     let c = config();
     let cache = Operation::new(15).enter(|| cache(&c));
     let coordinator = Arc::new(Coordinator::new(cache, 1).unwrap());
@@ -639,10 +655,15 @@ fn cancelled_waiter_keeps_actual_work_admitted_and_second_waiter_receives_result
             !rejected_called.load(Ordering::Acquire),
             "overloaded work must not start"
         );
+        let (joined, attached) = mpsc::channel();
         let second = {
             let coordinator = coordinator.clone();
             let key = key.clone();
-            let access = access.clone();
+            let access = Arc::new(Waiter {
+                source: access.clone(),
+                checks: AtomicUsize::new(0),
+                joined,
+            });
             scope.spawn(move || {
                 Operation::new(15).enter(|| {
                     coordinator.get_or_compute(key, access, |_| {
@@ -651,11 +672,12 @@ fn cancelled_waiter_keeps_actual_work_admitted_and_second_waiter_receives_result
                 })
             })
         };
+        let joined = attached.recv_timeout(Duration::from_secs(5));
         release.send(()).unwrap();
-        second
-            .join()
-            .unwrap()
-            .unwrap()
+        joined.expect("second waiter did not attach while the job was running");
+        let payload = second.join().unwrap().unwrap();
+        assert!(payload.identity().is_none(), "unexpected storage hit");
+        payload
             .with_bytes(|bytes| {
                 assert_eq!(bytes, b"shared answer");
                 Ok(())

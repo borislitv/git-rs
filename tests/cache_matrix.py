@@ -121,13 +121,13 @@ def native(f, directory, arguments, seconds):
         child.communicate(timeout=5)
         raise
     require(child.returncode == 0, "mixed native client failed: " + repr(stderr[-1024:]))
-    return {"seconds_budget": seconds, "stdout_bytes": len(stdout)}
+    return stdout
 
 
-def sql(f, query, environment=None):
+def sql(f, query, environment=None, *, timeout=4):
     environment = dict(environment or f.env, PGOPTIONS="-c statement_timeout=2000")
     result = subprocess.run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1"], input=query.encode(),
-                            env=environment, capture_output=True, timeout=4)
+                            env=environment, capture_output=True, timeout=timeout)
     require(result.returncode == 0, "matrix monitoring SQL failed")
     require(len(result.stdout) <= 1024 * 1024, "matrix SQL observation exceeded its bound")
     return result.stdout.decode().strip()
@@ -249,9 +249,16 @@ class Replica:
 
     def fence(self, seconds):
         lsn = sql(self.f, "SELECT pg_current_wal_lsn()")
+        query = ("SELECT count(*) FROM pg_stat_replication WHERE application_name='matrix-standby' "
+                 f"AND state='streaming' AND replay_lsn>='{lsn}'::pg_lsn")
         started = time.monotonic()
-        until(lambda: sql(self.f, "SELECT count(*) FROM pg_stat_replication WHERE application_name='matrix-standby' "
-                         f"AND state='streaming' AND replay_lsn>='{lsn}'::pg_lsn") == "1", "final replay fence", seconds)
+
+        def replayed():
+            remaining = started + seconds - time.monotonic()
+            require(remaining > 0, "final replay fence deadline expired")
+            return sql(self.f, query, timeout=min(4, remaining)) == "1"
+
+        until(replayed, "final replay fence", seconds)
         return time.monotonic() - started
 
 
@@ -347,7 +354,10 @@ def seed(f, settings):
     f.git(directory, "commit", "-qm", "Synthetic rename", env=environment)
     f.git(directory, "tag", "-a", "synthetic-tag", "-m", "Synthetic annotated tag", env=environment)
     tip = f.git(directory, "rev-parse", "HEAD").stdout.strip().decode()
-    return directory, commits, tip
+    # Keep one new commit out of every initial push, without changing the blame inputs.
+    mixed_tip = f.git(directory, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "Mixed receive",
+                      env=environment).stdout.strip().decode()
+    return directory, commits, tip, mixed_tip
 
 
 def storage(f, database):
@@ -369,6 +379,8 @@ def storage(f, database):
 def compaction_state(f):
     return json.loads(sql(f, "SELECT json_build_object('generation',r.generation,'epoch',r.storage_epoch,"
         "'packs',(SELECT count(*) FROM git_rs.packs WHERE repo_id=r.id),"
+        "'mixed_oid',(SELECT encode(oid,'hex') FROM git_rs.refs WHERE repo_id=r.id "
+        "AND name=convert_to('refs/heads/mixed','UTF8')),"
         "'operations',(SELECT coalesce(json_agg(json_build_object('operation',o.operation_id,'job',o.job_id,"
         "'attempt',o.claim_generation,'current_attempt',j.claim_generation,'state',j.state,"
         "'input_generation',o.input_generation,'input_epoch',o.input_epoch,"
@@ -390,6 +402,15 @@ def require_compaction(before, after):
             "mixed compaction did not confirm the post-receive catalog")
 
 
+def require_transfers(mixed):
+    before, received = mixed["before"], mixed["received"]
+    require(mixed["fetched"] == mixed["tip"], "mixed fetch returned a different commit")
+    require(mixed["pushed"] != mixed["tip"] and before["mixed_oid"] is None
+            and received["mixed_oid"] == mixed["pushed"] == mixed["after"]["mixed_oid"]
+            and received["packs"] == before["packs"] + 1 and not received["operations"],
+            "mixed receive did not publish and preserve a new packed commit")
+
+
 def drop_database(f, database, admin):
     # Do not force-disconnect a pool whose actual process has not stopped.
     until(lambda: sql(f, f"SELECT count(*) FROM pg_stat_activity WHERE datname='{database}'", admin) == "0",
@@ -408,7 +429,8 @@ class Matrix:
             "wal": "whole disposable primary WAL during foreground/probes/mixed source work, not cache-only attribution",
             "replica": "real physical streaming replay and final fence; not failover durability",
             "credentials": "distinct synthetic PG role/database and S3 bucket; one synthetic S3 account",
-            "aggregate": "outer supervisor: <=4 GiB, <=2 CPUs, <=256 tasks, no extra swap"})
+            "aggregate": "see the same invocation's supervisor report.json: envelope.profile and envelope.actual_limits",
+            "invocation_id": os.environ.get("INVOCATION_ID")})
 
     def prepare(self, publisher, *arguments):
         process = self.f.daemons[publisher]
@@ -487,10 +509,14 @@ class Matrix:
             actions += [lambda name=name: f.stop(name) for name in (first, second) if name in f.daemons]
             cleanup_all(actions, row.setdefault("contention_cleanup", {}))
 
-    def mixed(self, row, target, name, port, mutable, tip, fetch_url, publisher):
+    def mixed(self, row, target, name, port, mutable, tip, mixed_tip, fetch_url, publisher):
         require(urlsplit(fetch_url).netloc != urlsplit(publisher).netloc,
                 "mixed upload and receive require separate foreground admission owners")
         f = self.f
+        seconds = self.limits["request_seconds"]
+        receiver = f.base / ("mixed-fetch-" + row["id"])
+        receiver.mkdir()
+        native(f, receiver, ["init", "--bare", "-q"], seconds)
         gateway = FaultGateway(f.env["GIT_RS_S3_ENDPOINT"])
         active = None
         try:
@@ -502,19 +528,25 @@ class Matrix:
                     "mixed worker has no live compaction on the mutable repository")
             before = compaction_state(f)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                push = pool.submit(native, f, mutable, ["push", publisher + "/matrix/mutable.git", tip + ":refs/heads/mixed"], self.limits["request_seconds"])
-                fetch = pool.submit(native, f, mutable, ["fetch", fetch_url, "main"], self.limits["request_seconds"])
+                push = pool.submit(native, f, mutable, ["push", publisher + "/matrix/mutable.git",
+                                                        mixed_tip + ":refs/heads/mixed"], seconds)
+                fetch = pool.submit(native, f, receiver, ["fetch", fetch_url, "main"], seconds)
                 self.fetch(name, port, target, row, "mixed")
                 push.result(timeout=10)
                 fetch.result(timeout=10)
+            received = compaction_state(f)
+            require(not gateway.finished.is_set(), "maintenance GET ended before mixed publication was observed")
             gateway.reset()
+            fetched = native(f, receiver, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], seconds).strip().decode()
+
             def published():
                 state = compaction_state(f)
                 return state if state["operations"] else None
             after = until(published, "mixed physical compaction after concurrent publication", 20)
             require_compaction(before, after)
             row["mixed"] = {"receive": True, "fetch": True, "blame": True, "compaction": True,
-                             "before": before, "after": after,
+                             "tip": tip, "fetched": fetched, "pushed": mixed_tip,
+                             "before": before, "received": received, "after": after,
                              "overlap": "live maintenance claim/source GET held during foreground operations on separate repositories"}
         finally:
             gateway.reset()
@@ -524,7 +556,7 @@ class Matrix:
             finally:
                 gateway.close()
 
-    def cell(self, ordinal, repetition, placement, profile, seed, commits, tip, expected, replica):
+    def cell(self, ordinal, repetition, placement, profile, seed, commits, tip, mixed_tip, expected, replica):
         f = self.f
         previous = dict(f.env)
         source_db, cache_db, role = ("matrix_" + uuid.uuid4().hex for _ in range(3))
@@ -624,7 +656,7 @@ class Matrix:
                         self.fetch(second + "-outage", outage, target, row, "cache-outage")
                     f.stop(second + "-outage")
                     sql(f, f"GRANT CONNECT ON DATABASE {cache_db} TO {role}", admin)
-                self.mixed(row, targets[0], first, port, seed, tip,
+                self.mixed(row, targets[0], first, port, seed, tip, mixed_tip,
                            f"http://127.0.0.1:{read_port}/matrix/history.git", publisher)
                 until(lambda: len(probe.samples) >= self.limits["minimum_source_samples"] or probe.errors,
                       "minimum actual source sample inventory", 5)
@@ -675,6 +707,8 @@ class Matrix:
         require(not row["source_probe_errors"] and row["source_sample_count"] >= self.limits["minimum_source_samples"],
                 "incomplete source observations")
         require(row["source_snapshot_ms"]["p99"] <= self.limits["source_p99_ms"], "source tail exceeded the frozen budget")
+        require(row["replica_catchup_seconds"] <= self.limits["replica_catchup_seconds"],
+                "replica final catchup exceeded budget")
         requests = row["requests"]
         inventory = {phase: len(self.config["paths"]) for phase in ("cold", "local-repeat", "cross-process", "restart")}
         inventory["mixed"] = 1
@@ -704,6 +738,7 @@ class Matrix:
             require(all(event["work_completions"] == 1 and event["body_hits"] == 0 for event in requests if event["phase"] == "cache-outage"),
                      "cache outage did not recompute a complete correct body")
         require_compaction(row["mixed"]["before"], row["mixed"]["after"])
+        require_transfers(row["mixed"])
         row["latency_seconds"] = {phase: distribution([event["seconds"] for event in requests if event["phase"] == phase])
                                   for phase in sorted({event["phase"] for event in requests})}
         row["build_plus_reads_seconds"] = sum(event["seconds"] for event in requests
@@ -713,7 +748,7 @@ class Matrix:
 
     def run(self):
         f = self.f
-        directory, commits, tip = seed(f, self.config["fixture"])
+        directory, commits, tip, mixed_tip = seed(f, self.config["fixture"])
         expected = {}
         controls = []
         for path in self.config["paths"]:
@@ -734,7 +769,7 @@ class Matrix:
             placements = placements[repetition % len(placements):] + placements[:repetition % len(placements)]
             for profile in self.config["profiles"]:
                 for placement in placements:
-                    self.cell(ordinal, repetition, placement, profile, directory, commits, tip, expected, replica)
+                    self.cell(ordinal, repetition, placement, profile, directory, commits, tip, mixed_tip, expected, replica)
                     ordinal += 1
         for row in f.results["cells"]:
             baseline = next(other for other in f.results["cells"] if other["placement"] == "disabled"

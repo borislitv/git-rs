@@ -5,7 +5,7 @@ use git_rs::{
     http::Request,
     protocol::{self, Oid, Update},
 };
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
@@ -31,6 +31,17 @@ fn packet_framing_distinguishes_flush_truncation_and_invalid_length() {
     );
     for input in [b"0003".as_slice(), b"ffff", b"0008tes", b"zzzz", b""] {
         assert!(protocol::read_packet(&mut &*input).is_err(), "{input:?}");
+    }
+    // Include all declared bytes: EOF must not substitute for the size check.
+    for length in [65_520, 65_521, 65_535] {
+        let mut input = format!("{length:04x}").into_bytes();
+        input.resize(length, b'x');
+        let packet = protocol::read_packet(&mut input.as_slice());
+        if length == 65_520 {
+            assert_eq!(packet.unwrap().unwrap(), &input[4..]);
+        } else {
+            assert!(packet.is_err(), "accepted packet length {length}");
+        }
     }
     let mut wire = Vec::new();
     protocol::write_packet(&mut wire, b"abc\0def").unwrap();
@@ -128,19 +139,17 @@ fn http_streams_chunked_binary_and_rejects_ambiguous_framing() {
         );
         assert!(Request::parse(&mut Cursor::new(wire)).is_err(), "{extra}");
     }
-    for payload in [
-        b"5\r\nabc".as_slice(),
-        b"1\r\nx\r\n0\r\nbad\r\n",
-        b"100000001\r\n",
+    for (payload, expected) in [
+        (b"5\r\nabc".as_slice(), ErrorKind::UnexpectedEof),
+        (b"1\r\nx\r\n0\r\nbad\r\n", ErrorKind::InvalidData),
+        (b"100000000\r\n", ErrorKind::UnexpectedEof),
+        (b"100000001\r\n", ErrorKind::InvalidData),
     ] {
         let mut input = Cursor::new([headers, payload].concat());
         let request = Request::parse(&mut input).unwrap();
-        assert!(
-            request
-                .body(&mut input)
-                .read_to_end(&mut Vec::new())
-                .is_err()
-        );
+        let mut body = request.body(&mut input);
+        let error = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), expected, "{payload:?}");
     }
 }
 

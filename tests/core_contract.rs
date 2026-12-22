@@ -186,6 +186,33 @@ fn root_ranges_reject_corrupt_physical_identity_and_unadmitted_find_growth() -> 
 #[test]
 fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<()> {
     use git_rs_core::blame::{BlameError, BlameOptions, BlameRequest, MAX_BLOB_BYTES};
+    use gix::odb::pack::data::entry::Header;
+
+    // Each default copy reads the same 64 KiB from offset zero. Only the
+    // result crosses the limit when the base is a single such block.
+    const COPY: usize = 64 * 1024;
+    fn reference(
+        base_id: gix::ObjectId,
+        base_size: usize,
+        copies: usize,
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut instructions = Vec::new();
+        for mut length in [base_size, copies * COPY + 2] {
+            while length >= 128 {
+                instructions.push((length as u8 & 127) | 128);
+                length >>= 7;
+            }
+            instructions.push(length as u8);
+        }
+        instructions.extend(std::iter::repeat_n(0x80, copies));
+        instructions.extend_from_slice(&[2, 0, b'x']);
+        assert_eq!(instructions.len(), expected_bytes);
+        let mut entry = Vec::new();
+        Header::RefDelta { base_id }.write_to(instructions.len() as u64, &mut entry)?;
+        entry.extend_from_slice(&compressed(&instructions));
+        Ok(entry)
+    }
 
     let size = MAX_BLOB_BYTES + 1;
     let mut blob_hash = openssl::sha::Sha1::new();
@@ -207,24 +234,8 @@ fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<
     // Git pack entry: full blob, declared size 128 MiB + 1.
     let mut blob_entry = vec![0xb1, 0x80, 0x80, 0x80, 0x04];
     blob_entry.extend_from_slice(&encoder.finish()?);
-    // Delta size integers are LEB128. Repeated default 64-KiB copies read
-    // zeros from the base, followed by the final zero and distinct suffix.
-    let mut instructions = Vec::new();
-    for length in [size, size + 1] {
-        let mut remaining = length;
-        while remaining >= 128 {
-            instructions.push((remaining as u8 & 127) | 128);
-            remaining >>= 7;
-        }
-        instructions.push(remaining as u8);
-    }
-    instructions.extend(std::iter::repeat_n(0x80, 2048));
-    instructions.extend_from_slice(&[2, 0, b'x']);
-    assert_eq!(instructions.len(), 2059);
-    // Git pack entry: reference delta with 2059 instruction bytes.
-    let mut delta_entry = vec![0xfb, 0x80, 0x01];
-    delta_entry.extend_from_slice(blob.as_slice());
-    delta_entry.extend_from_slice(&compressed(&instructions));
+    let copies = MAX_BLOB_BYTES / COPY;
+    let delta_entry = reference(blob, size, copies, 2059)?;
     let mut entries = vec![(blob, blob_entry), (delta, delta_entry)];
     let mut commits = Vec::new();
     for selected in [blob, delta] {
@@ -239,14 +250,40 @@ fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<
         entries.push((commit_id, full(gix::objs::Kind::Commit, commit.as_bytes())));
         commits.push(commit_id);
     }
-    let source = Source::new(vec![Pack::new(&entries)?]);
+    let original = Source::new(vec![Pack::new(&entries)?]);
+    // Keep the original oversized-base case. Reuse its exact result OID and
+    // commit in a second pack without hashing or expanding another 128 MiB.
+    let base = oid(gix::objs::Kind::Blob, &block[..COPY])?;
+    let mut entry = Vec::new();
+    Header::Blob.write_to(COPY as u64, &mut entry)?;
+    let mut encoder = flate2::write::ZlibEncoder::new(entry, flate2::Compression::fast());
+    encoder.write_all(&block[..COPY])?;
+    entries.push((base, encoder.finish()?));
+    entries[1] = (delta, reference(base, COPY, copies, 2058)?);
+    let mut small = block[..COPY].to_vec();
+    small.extend_from_slice(&[0, b'x']);
+    let control_id = oid(gix::objs::Kind::Blob, &small)?;
+    entries.push((control_id, reference(base, COPY, 1, 10)?));
+    let bounded = Source::new(vec![Pack::new(&entries)?]);
     let options = BlameOptions::default();
-    for commit in commits {
+    let budget = CapacityBudget::new(32 * 1024 * 1024);
+    let session = bounded
+        .clone()
+        .open(control(), budget.clone(), options.read_limits())?;
+    let object = session.object(&control_id)?.expect("small reference delta");
+    assert_eq!(object.data.as_slice(), small.as_slice());
+    drop(object);
+    assert!(session.header(&delta).is_err(), "oversized delta result");
+    drop(session);
+    assert_eq!(budget.used(), 0);
+    for (source, commit) in [
+        (original.clone(), commits[0]),
+        (original, commits[1]),
+        (bounded, commits[1]),
+    ] {
         // This budget cannot hold either blob: rejection must precede decode.
         let budget = CapacityBudget::new(32 * 1024 * 1024);
-        let session = source
-            .clone()
-            .open(control(), budget.clone(), options.read_limits())?;
+        let session = source.open(control(), budget.clone(), options.read_limits())?;
         let error = session
             .blame_complete(
                 BlameRequest {

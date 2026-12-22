@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cache_storage_cost import CostFixture, ResourceProbe, SourceProbe, distribution
+from cache_storage_cost import CostFixture, ResourceProbe, SourceProbe, cell_plan, distribution, require_complete
 
 
 class CostBudgetTests(unittest.TestCase):
@@ -23,7 +23,8 @@ class CostBudgetTests(unittest.TestCase):
             "size": 16384, "mode": "all-pg", "profile": "random",
             "inline_threshold_bytes": 8 * 1024 * 1024, "source_unchanged": True,
             "source_errors": [], "source_latency_ms": {"count": 100, "p99": 10},
-            "latency_ms": {"cold_write": {"max": 20}}, "lag_bytes": [0, 8192],
+            "latency_ms": {"cold_write": {"max": 20}, "compute_file_hit": distribution([10])},
+            "lag_bytes": [0, 8192],
             "replica_catchup_seconds": 1,
             "wal_bytes": 1048576, "relation_growth_bytes": 1048576,
             "wire_bytes": {"pg": {"request": 70000, "response": 300000},
@@ -32,7 +33,7 @@ class CostBudgetTests(unittest.TestCase):
             "primary_resources": [{"memory_headroom_fraction": .8}],
             "fixture_materialized_bytes": 65536,
             "verified_digest_input_bytes": 294912,
-            "payload_layout": {"rows": 4, "declared_bytes": 65536,
+            "payload_layout": {"rows": 4, "declared_bytes": 65536, "read_holds": 0,
                                "capacity_bytes": 65536, "stored_bytes": 65536,
                                "inline_bytes": 65536, "object_rows": 0, "payloads": []},
         }
@@ -43,6 +44,20 @@ class CostBudgetTests(unittest.TestCase):
             stored_size=16384, stored_digest=digest, physical_fields_present=False,
             inline_size=16384, inline_digest=digest, object_key=None)
             for p in self.row["expected_payloads"]]
+
+    def test_v1_requires_all_cells_before_success(self):
+        budget = self.fixture.budget
+        for change in ({"version": 2}, {"version": True}, {"profiles": []}, {"profiles": ["random"]},
+                       {"sizes": []}, {"sizes": [16384] * 4}, {"writes_per_cell": 1}, {"reuse_reads_per_artifact": 0}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                cell_plan({**budget, **change})
+        plan = cell_plan(budget)
+        self.assertEqual(len(set(plan)), 16)
+        cells = [dict(mode=m, profile=p, size=s, passed=True) for m, p, s in plan]
+        require_complete(plan, cells)
+        for incomplete in ([], cells[:-1], cells[:-1] + [cells[0]], cells[:-1] + [dict(cells[-1], passed=False)]):
+            with self.assertRaisesRegex(AssertionError, "incomplete storage"):
+                require_complete(plan, incomplete)
 
     @staticmethod
     def force_s3(row):
@@ -108,7 +123,10 @@ class CostBudgetTests(unittest.TestCase):
             ("source error", {"source_errors": ["timeout"]}, "source request"),
             ("source undersampled", {"source_latency_ms": {"count": 1, "p99": 10}}, "too few"),
             ("source tail", {"source_latency_ms": {"count": 100, "p99": 351}}, "source tail"),
-            ("cache hang", {"latency_ms": {"cold_write": {"max": 10001}}}, "operation"),
+            ("cache hang", {"latency_ms": {**self.row["latency_ms"], "cold_write": {"max": 10001}}}, "operation"),
+            ("slow compute-file", {"latency_ms": {**self.row["latency_ms"], "compute_file_hit": distribution([10001])}}, "operation"),
+            ("untimed hit", {"latency_ms": {"cold_write": {"max": 20}}}, "missing compute-file"),
+            ("residual hold", {"payload_layout": {**self.row["payload_layout"], "read_holds": 1}}, "read holds"),
             ("replica backlog", {"lag_bytes": [67108865]}, "replica lag"),
             ("replica replay timeout", {"replica_catchup_seconds": 11}, "final catchup"),
             ("WAL runaway", {"wal_bytes": 8912897}, "WAL amplification"),

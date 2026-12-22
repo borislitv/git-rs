@@ -5,6 +5,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,17 +13,27 @@ from threading import Thread
 
 
 def exercise(binary, directory):
-    env = dict(PATH=str(binary.parent) + os.pathsep + os.environ["PATH"], HOME=str(directory),
+    if not __debug__:
+        raise RuntimeError("rblame fixture requires Python assertions; disable -O/PYTHONOPTIMIZE")
+    env = dict(PATH=os.environ["PATH"], HOME=str(directory),
                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    helpers = directory / ".git" / "test-helpers"
+    dispatch = dict(env, GIT_EXEC_PATH=str(helpers), PATH=str(helpers))
 
     def git(*args, fail=False):
-        result = subprocess.run(["git", *args], cwd=directory, env=env, capture_output=True, timeout=15)
+        environment = dispatch if args[0] == "rblame" else env
+        result = subprocess.run(["git", *args], cwd=directory, env=environment, capture_output=True, timeout=15)
         assert bool(result.returncode) == fail, result.stderr
         if fail:
             assert not result.stdout
         return result.stdout
 
     git("init", "-q", "-b", "main")
+    # Git prepends its exec-path to PATH. Keep real `git rblame` dispatch but
+    # give both lookups exactly one candidate, even if another copy is installed.
+    helpers.mkdir()
+    (helpers / "git").symlink_to(Path(shutil.which("git")).resolve(strict=True))
+    (helpers / "git-rblame").symlink_to(binary)
     path = "name + space"
     blob = b"alpha\n\tbeta\ngamma"
     (directory / path).write_bytes(blob)

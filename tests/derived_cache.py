@@ -57,7 +57,7 @@ def wait_until(check, message, seconds=20):
 class Process:
     def __init__(self, fixture, env, name):
         self.log = (fixture.base / f"{name}.stderr").open("xb")
-        self.child = subprocess.Popen([fixture.process_binary], env=env, stdin=subprocess.PIPE,
+        self.child = subprocess.Popen([fixture.process_binary], env=env, cwd=fixture.base, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=self.log, start_new_session=True)
         self.lines = queue.Queue()
         self.thread = threading.Thread(target=self.read, daemon=True)
@@ -82,6 +82,15 @@ class Process:
     def ask(self, command):
         self.send(command)
         return self.receive()
+
+    def finish(self):
+        """Drain a healthy cost worker; close() remains the crash/failure fallback."""
+        try:
+            self.send("quit")
+            if self.child.wait(timeout=5) != 0:
+                raise AssertionError("cache fixture failed during shutdown")
+        finally:
+            self.close()
 
     def close(self):
         if self.child.poll() is None:
@@ -170,7 +179,15 @@ class Fixture:
         args = ["curl", "--disable", "--silent", "--show-error", "--fail", "--max-time", "5", "--config", "-", "--request", method]
         if data is not None:
             args += ["--upload-file", str(data)]
-        return run(args, data=config.encode(), ok=ok)
+        # All negative GETs, including the inherited artifact late-PUT probe,
+        # use curl's nonzero exit as evidence of deletion. Only 404 qualifies.
+        missing = method == "GET" and not ok
+        if missing:
+            args += ["--output", os.devnull, "--write-out", "%{http_code}"]
+        result = run(args, data=config.encode(), ok=ok)
+        if missing and (result.returncode != 22 or result.stdout != b"404"):
+            raise AssertionError(f"expected missing S3 object (404), got curl={result.returncode} HTTP={result.stdout[:3]!r}")
+        return result
 
     def environment(self, mode="same", **settings):
         env = dict(self.env, GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()))
@@ -427,7 +444,13 @@ class Fixture:
                 self.object_request("DELETE", "derived-test", object_key)
             else:
                 body = self.base / ("body-" + name)
-                body.write_bytes(bytes([84]) * (524289 if name == "oversized" else 524288))
+                stored = self.assert_stored_object(ns, object_key, bytes([83]) * 524288)
+                assert 0 < len(stored) < 524288, "expected a compressed S3 object"
+                if name == "corrupt":
+                    body.write_bytes(stored[:-1] + bytes([stored[-1] ^ 1]))
+                else:
+                    # Preserve a valid prefix so silently truncating the GET would pass verification.
+                    body.write_bytes(stored + bytes(524289 - len(stored)))
                 self.object_request("PUT", "derived-test", object_key, data=body)
             assert process.ask(f"get {name}") == "miss", f"{name} S3 bytes must never escape verification"
             assert process.ask(f"claim {name}") == "claimed"

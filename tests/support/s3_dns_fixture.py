@@ -138,6 +138,8 @@ def run_test(test_binary, mode):
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("DNS fixture requires Python assertions; disable -O/PYTHONOPTIMIZE")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test_binary", type=Path)
     parser.add_argument(

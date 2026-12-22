@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from failures import CommitGateway, FaultGateway, close_gateways
+from failures import CommitGateway, FaultGateway, close_gateways, paused_request
 
 
 @contextmanager
@@ -72,6 +72,23 @@ def http_request(stream):
 
 
 class GatewayOwnershipContracts(unittest.TestCase):
+    def test_paused_client_failure_after_release_is_not_lost(self):
+        reached, release = threading.Event(), threading.Event()
+
+        def client():
+            reached.set()
+            self.assertTrue(release.wait(3))
+            raise RuntimeError("client failed after release")
+
+        with self.assertRaisesRegex(RuntimeError, "client failed after release"):
+            with paused_request(client, reached, release.set):
+                self.assertFalse(release.is_set())
+        reached.clear()
+        release.clear()
+        with self.assertRaisesRegex(ValueError, "foreground"):
+            with paused_request(client, reached, release.set):
+                raise ValueError("foreground")
+
     def assert_stopped(self, gateway):
         self.assertFalse(gateway.thread.is_alive())
         self.assertFalse([thread.name for thread in threading.enumerate()
@@ -129,18 +146,66 @@ class GatewayOwnershipContracts(unittest.TestCase):
 
         with upstream(respond) as peer:
             gateway = FaultGateway(f"http://127.0.0.1:{peer.port}")
+            try:
+                # HTTPResponse.read() suppresses a HEAD body by definition.
+                with socket.create_connection(gateway.server_address, timeout=3) as client:
+                    client.sendall(b"HEAD /bucket/object.pack HTTP/1.1\r\nHost: example.invalid\r\n\r\n")
+                    with client.makefile("rb") as stream:
+                        self.assertEqual(stream.readline(128), b"HTTP/1.1 200 OK\r\n")
+                        headers = http.client.parse_headers(stream)
+                        self.assertEqual(headers["Content-Length"], "12345")
+                        self.assertEqual(headers["ETag"], '"synthetic"')
+                        self.assertEqual(stream.read(1), b"")
+                self.assertTrue(peer.observations[0].startswith(b"HEAD /bucket/object.pack "))
+            finally:
+                gateway.close()
+            self.assert_stopped(gateway)
+
+    def test_short_get_preserves_length_and_truncates_the_stream(self):
+        def respond(stream, observations, ready):
+            observations.append(http_request(stream))
+            stream.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\n"
+                           b"Content-Range: bytes 0-2/3\r\nConnection: close\r\n\r\nabc")
+
+        with upstream(respond) as peer:
+            gateway = FaultGateway(f"http://127.0.0.1:{peer.port}")
             connection = http.client.HTTPConnection(*gateway.server_address, timeout=3)
             try:
-                connection.request("HEAD", "/bucket/object.pack")
+                gateway.arm("short-get")
+                connection.request("GET", "/bucket/a/object.pack", headers={"Range": "bytes=0-2"})
                 response = connection.getresponse()
-                self.assertEqual((response.status, response.read()), (200, b""))
-                self.assertEqual(response.getheader("Content-Length"), "12345")
-                self.assertEqual(response.getheader("ETag"), '"synthetic"')
-                self.assertTrue(peer.observations[0].startswith(b"HEAD /bucket/object.pack "))
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.getheader("Content-Length"), "3")
+                self.assertEqual(response.getheader("Content-Range"), "bytes 0-2/3")
+                with self.assertRaises(http.client.IncompleteRead) as caught:
+                    response.read()
+                self.assertEqual(caught.exception.partial, b"ab")
+                self.assertEqual(gateway.observed_keys("short-get", "GET"), {"a/object.pack"})
+                gateway.arm("short-get")
+                self.assertFalse(gateway.observed_keys("short-get", "GET"))
             finally:
                 connection.close()
                 gateway.close()
             self.assert_stopped(gateway)
+
+    def test_upstream_error_is_not_an_injected_get(self):
+        def respond(stream, observations, ready):
+            observations.append(http_request(stream))
+            stream.sendall(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+        with upstream(respond) as peer:
+            gateway = FaultGateway(f"http://127.0.0.1:{peer.port}")
+            connection = http.client.HTTPConnection(*gateway.server_address, timeout=3)
+            try:
+                gateway.arm("corrupt-get")
+                connection.request("GET", "/bucket/object.pack")
+                with connection.getresponse() as response:
+                    self.assertEqual((response.status, response.read()), (503, b""))
+                self.assertEqual(gateway.pack_gets, 1)
+                self.assertFalse(gateway.observed_keys("corrupt-get", "GET"))
+            finally:
+                connection.close()
+                gateway.close()
 
     def test_upstream_failure_does_not_replace_the_foreground_failure(self):
         def fail(stream, observations, ready):

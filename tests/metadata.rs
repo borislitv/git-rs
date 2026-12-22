@@ -134,22 +134,26 @@ fn sql_connection_creation_bounds_stalled_authentication() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (finished, stop) = std::sync::mpsc::channel();
     let connected = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
+        // Drop the sender before the scope joins the listener, even on panic.
+        let (finished, stop) = std::sync::mpsc::channel();
         let connected = &connected;
         scope.spawn(move || {
-            loop {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
                 if let Ok((connection, _)) = listener.accept() {
                     connected.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = stop.recv_timeout(Duration::from_secs(10));
                     drop(connection);
                     break;
                 }
-                if stop.try_recv().is_ok() {
+                if !matches!(
+                    stop.recv_timeout(Duration::from_millis(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
                     break;
                 }
-                std::thread::yield_now();
             }
         });
         let result = Command::new(std::env::current_exe().unwrap())
@@ -160,10 +164,9 @@ fn sql_connection_creation_bounds_stalled_authentication() {
             ])
             .env("GIT_RS_TEST_STALLED_PG", "1")
             .env("PGPORT", port.to_string())
-            .status()
-            .unwrap();
+            .status();
         let _ = finished.send(());
-        assert!(result.success());
+        assert!(result.unwrap().success());
     });
     assert!(
         connected.load(std::sync::atomic::Ordering::SeqCst),
