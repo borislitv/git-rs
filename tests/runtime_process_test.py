@@ -203,6 +203,17 @@ class RuntimeContracts(unittest.TestCase):
         with patch.object(runtime, "run", side_effect=daemon):
             self.assertEqual(process.process_status(), "Name:\tgit-rs\nVmHWM:\t128 kB\n")
 
+    def test_cri_scan_never_starts_another_command_out_of_the_cleanup_reserve(self):
+        def finish_listing(*args, **kwargs):
+            clock.monotonic.return_value = 10.0
+            return subprocess.CompletedProcess([], 0, b'{"containers":[]}', b"")
+
+        with patch.object(runtime, "time") as clock, patch.object(runtime, "run", side_effect=finish_listing) as daemon:
+            clock.monotonic.return_value = 9.9375
+            with self.assertRaisesRegex(ValueError, "work deadline expired"):
+                runtime.cluster_cgroups("owned", "/owned/pods", deadline=10.0)
+        daemon.assert_called_once_with(["docker", "exec", "owned", "crictl", "ps", "-o", "json"], timeout=0.0625)
+
     def test_actual_cri_tasks_must_be_under_the_aggregate_not_only_the_outer_cluster(self):
         root = "/owned.slice/pods"
         for group in (root + "/kubepods/child", "/unrelated.slice/child", root + "-neighbor/child"):

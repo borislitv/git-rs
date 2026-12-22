@@ -32,10 +32,41 @@ class ProcessInventory:
         descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         self.output = os.fdopen(descriptor, "w")
         self.containers = {}
+        self.serving = {}
+        self.completed_hooks = set()
+
+    def expect_serving(self, pods, *, ssh):
+        # Capture both sides of the cold restart independently of watch timing.
+        assert len(pods) == 2, "expected two serving replicas"
+        names = {"backend", "private-directories"}
+        if ssh:
+            names.update({"ssh", "private-host-key"})
+        for pod in pods:
+            uid = pod["metadata"]["uid"]
+            assert uid and uid not in self.serving and not pod["metadata"].get("deletionTimestamp"), \
+                "expected distinct live serving pod identities"
+            ids = {row["name"]: row["containerID"].removeprefix("containerd://")
+                   for key in ("containerStatuses", "initContainerStatuses")
+                   for row in pod["status"].get(key, []) if row["name"] in names}
+            assert ids.keys() == names, "incomplete serving pod status"
+            self.serving[uid] = ids
+
+    def verify(self, migrations):
+        # Called only after the final finite response, never racing record().
+        assert len(self.serving) == 4, "missing serving restart snapshots"
+        for uid, ids in self.serving.items():
+            for name, identity in ids.items():
+                row = self.containers.get(identity)
+                assert row and row["pod_uid"] == uid and row["container"] == name and row["role"] == "runtime", \
+                    "serving container missing from watch"
+        assert len(self.completed_hooks) >= migrations, "missing successful migration hook identities"
 
     def record(self, pod):
         spec, status = pod["spec"], pod.get("status", {})
         images = {row["name"]: row["image"] for key in ("containers", "initContainers") for row in spec.get(key, [])}
+        for name in {"backend", "private-directories", "private-host-key", "ssh", "maintenance", "migrate"} & images.keys():
+            assert images[name] in self.images and self.images[images[name]][0] == "runtime", \
+                "unexpected application container image"
         for key in ("containerStatuses", "initContainerStatuses"):
             for row in status.get(key, []):
                 image = images[row["name"]]
@@ -52,7 +83,8 @@ class ProcessInventory:
                     raise AssertionError("an unrecorded container restart invalidates lifecycle evidence: "
                         f"pod={pod.get('metadata', {}).get('name', '')!r} container={row['name']!r} "
                         f"count={row['restartCount']!r} previous={termination!r}")
-                value = {"id": identity, "role": role, "image_id": actual, "image": bound}
+                value = {"id": identity, "role": role, "image_id": actual, "image": bound,
+                         "pod_uid": pod["metadata"]["uid"], "container": row["name"]}
                 if identity in self.containers:
                     assert self.containers[identity] == value, "CRI process image binding changed"
                 else:
@@ -60,6 +92,10 @@ class ProcessInventory:
                     self.containers[identity] = value
                     self.output.write(json.dumps(value) + "\n")
                     self.output.flush()
+                if row["name"] == "migrate" and row.get("state", {}).get("terminated", {}).get("exitCode") == 0:
+                    for owner in pod["metadata"].get("ownerReferences", []):
+                        if owner["kind"] == "Job" and owner["name"] == "backend-migrate" and owner.get("controller"):
+                            self.completed_hooks.add(owner["uid"])
 
     def close(self):
         if not self.output.closed:
@@ -160,7 +196,7 @@ class PodProcessWatch:
         except BaseException as error:
             self.error = error
 
-    def close(self):
+    def close(self, *, expected_migrations=0):
         try:
             self.stopping.set()
             self.thread.join(timeout=22)
@@ -171,5 +207,7 @@ class PodProcessWatch:
                 raise RuntimeError("pod lifecycle watcher did not stop within its bound")
             if self.error is not None:
                 raise self.error
+            if expected_migrations:
+                self.inventory.verify(expected_migrations)
         finally:
             self.inventory.close()

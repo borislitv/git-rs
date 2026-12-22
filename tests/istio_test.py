@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Istio watcher/report failure ownership, with no external processes."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -23,7 +24,7 @@ class LifecycleContracts(unittest.TestCase):
         stopped = self.stopped
 
         class Watcher:
-            def close(self):
+            def close(self, *, expected_migrations):
                 stopped.append(name)
                 if error is not None:
                     raise error
@@ -94,7 +95,7 @@ class BootstrapContracts(unittest.TestCase):
 
     def test_real_migration_bootstraps_before_two_mesh_replicas_are_enabled(self):
         with tempfile.TemporaryDirectory() as directory:
-            observed = self.install(directory, b"2\n")
+            observed = self.install(directory, b"3\n")
         self.assertEqual([kind for kind, _ in observed], ["install", "upgrade"])
         self.assertEqual(observed[0][1]["replicaCount"], 1)
         self.assertTrue(observed[0][1]["migration"].get("enabled", True))
@@ -103,41 +104,64 @@ class BootstrapContracts(unittest.TestCase):
         self.assertEqual(observed[1][1]["migration"]["podAnnotations"], {"sidecar.istio.io/inject": "false"})
 
     def test_wrong_schema_does_not_start_the_second_mesh_replica(self):
-        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(AssertionError, "bootstrap schema"):
-            self.install(directory, b"1\n")
+        for version in (b"1\n", b"2\n"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(AssertionError, "bootstrap schema"):
+                    self.install(directory, version)
+
+
+class RouteContracts(unittest.TestCase):
+    def test_only_backend_routes_and_their_own_virtual_hosts_must_omit_retries(self):
+        backend = {"cluster": "outbound|8080||backend.git-app.svc.cluster.local"}
+        other = {"retry_policy": {"retry_on": "5xx"}, "routes": [{"route": {"cluster": "other"}}]}
+        clean = {"routes": [{"route": backend}]}
+        self.assertEqual(istio.backend_routes({"virtual_hosts": [other, clean]}), [backend])
+        with self.assertRaisesRegex(AssertionError, "no route"):
+            istio.backend_routes({"virtual_hosts": [other]})
+        for policy in ({"retry_policy": {"retry_on": "5xx"}}, {"retryPolicy": {"retryOn": "5xx"}},
+                       {"retry_policy": {"num_retries": 0}}, {"retryPolicyTypedConfig": {}}):
+            for host in (clean | policy, {"routes": [{"route": backend | policy}]}):
+                with self.subTest(host=host), self.assertRaisesRegex(AssertionError, "retry policy"):
+                    istio.backend_routes({"virtualHosts": [clean, host]})
 
 
 class PlatformImageContracts(unittest.TestCase):
     def test_platform_binding_accepts_only_the_exact_imported_config_or_manifest(self):
         reference = "docker.io/istio/pilot:synthetic"
-        config, manifest = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+        config, foreign = "sha256:" + "a" * 64, "sha256:" + "c" * 64
+        media = "application/vnd.oci.image.manifest.v1+json"
+        raw = json.dumps({"schemaVersion": 2, "config": {"digest": config}, "layers": []}).encode()
+        manifest = "sha256:" + hashlib.sha256(raw).hexdigest()
         immutable = "docker.io/istio/pilot@" + manifest
         cluster = ["docker", "exec", "owned-cluster"]
-        for before in (config, manifest, "sha256:" + "c" * 64):
-            with self.subTest(docker_id=before):
+        for before, cri in ((config, config), (config, manifest), (manifest, config), (manifest, manifest),
+                            (foreign, config), (manifest, foreign), (foreign, foreign)):
+            with self.subTest(docker_id=before, cri_id=cri):
                 registered = set()
 
                 def command(arguments):
                     if arguments == ["docker", "image", "inspect", reference]:
                         body = json.dumps([{"Id": before}]).encode()
                     elif arguments == cluster + ["ctr", "images", "list", "name==" + reference]:
-                        body = ("REF TYPE DIGEST SIZE\n" + reference + " manifest " + manifest + " 1\n").encode()
+                        body = f"REF TYPE DIGEST SIZE\n{reference} {media} {manifest} 1\n".encode()
+                    elif arguments == cluster + ["ctr", "content", "get", manifest]:
+                        body = raw
                     elif arguments == cluster + ["ctr", "images", "tag", reference, immutable]:
                         registered.add(immutable)
                         body = b""
                     elif arguments == cluster + ["crictl", "inspecti", immutable]:
                         self.assertIn(immutable, registered, "CRI lookup requires the immutable imported alias")
-                        body = json.dumps({"status": {"id": config}}).encode()
+                        body = json.dumps({"status": {"id": cri}}).encode()
                     else:
                         self.fail(f"unexpected image command: {arguments}")
                     return SimpleNamespace(stdout=body)
 
                 with patch.object(istio, "import_image"), \
                         patch.object(istio, "command", side_effect=command):
-                    if before in {config, manifest}:
+                    if foreign not in (before, cri):
                         bound = istio.platform_image("owned-cluster", reference)
                         self.assertEqual(bound, {"docker_id": before, "reference": immutable,
-                                                 "cri_id": config})
+                                                 "cri_id": cri})
                     else:
                         with self.assertRaisesRegex(AssertionError, "image identity changed"):
                             istio.platform_image("owned-cluster", reference)

@@ -71,9 +71,9 @@ class ClusterStartupContracts(unittest.TestCase):
                 patch.object(runtime.gate, "command"), \
                 patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"True")), \
                 patch.object(runtime, "cluster_cgroups") as groups:
-            result = runtime.start_cluster("a" * 32, "owned.slice", "24,25", "/owned/pods",
-                time.monotonic() + 20, Path(directory))
-            groups.assert_called_once_with(identity, "/owned/pods")
+            deadline = time.monotonic() + 20
+            result = runtime.start_cluster("a" * 32, "owned.slice", "24,25", "/owned/pods", deadline, Path(directory))
+            groups.assert_called_once_with(identity, "/owned/pods", deadline=deadline)
             return result
 
     def test_node_readiness_does_not_accept_an_ignored_or_overridden_shim_setting(self):
@@ -289,6 +289,28 @@ class SupervisorContracts(unittest.TestCase):
         self.assertTrue(report["work_completed"])
         self.assertFalse(report["completed"], "only the outer observer may attest completion")
 
+    def test_final_cri_result_after_work_cutoff_only_allows_cleanup(self):
+        with self.phase() as (args, local, cleanup):
+            args.phase = "maintenance"
+            now = args.deadline - 1
+
+            def inventory(cluster, root, *, deadline):
+                nonlocal now
+                self.assertEqual(deadline, args.deadline)
+                now = deadline + 0.01
+                return [{"id": "synthetic"}]
+
+            with patch.object(runtime.time, "monotonic", side_effect=lambda: now), \
+                    patch.object(runtime, "start_cluster", return_value="owned-cluster"), \
+                    patch.object(runtime, "cluster_cgroups", side_effect=inventory):
+                with self.assertRaisesRegex(ValueError, "work deadline expired"):
+                    runtime.run(args)
+            cleanup.assert_called_once_with(containers_only=True)
+        report = json.loads((local / "report.json").read_text())
+        self.assertTrue(report["containers_stopped"])
+        self.assertFalse(report.get("work_completed"))
+        self.assertFalse(report["completed"])
+
     def test_cleanup_failure_preserves_the_foreground_error_and_private_report(self):
         original = ValueError("runtime work failed")
         with self.phase(work_error=original, cleanup_error=OSError("daemon unavailable")) as (args, local, cleanup):
@@ -345,6 +367,7 @@ class SupervisorContracts(unittest.TestCase):
         self.assertEqual(command[:2], ["docker", "run"])
         self.assertIn("sha256:" + "7" * 64, command)
         self.assertIn(f"type=bind,src={helm},dst=/usr/local/bin/helm,readonly", command)
+        self.assertIn("GIT_RS_TEST_HELM_SHA256=" + hashlib.sha256(helm.read_bytes()).hexdigest(), command)
         self.assertIn(f"type=bind,src={local / 'kubectl'},dst=/usr/local/bin/kubectl,readonly", command)
         self.assertIn("GIT_RS_TEST_KUBECTL=/usr/local/bin/kubectl", command)
         self.assertIn("GIT_RS_TEST_KUBECONFIG=/opt/git-rs/.local/controller-kubeconfig.json", command)
@@ -613,15 +636,26 @@ class ControllerProxyContracts(unittest.TestCase):
 
     def test_kubernetes_dispatch_preserves_immutable_image_inputs(self):
         environment = {"GIT_RS_TEST_RUNTIME_IMAGE": "runtime", "GIT_RS_TEST_ORACLE_IMAGE": "oracle",
-                       "GIT_RS_TEST_REVISION": "a" * 40}
+                       "GIT_RS_TEST_REVISION": "a" * 40, "GIT_RS_TEST_HELM_SHA256": "b" * 64}
         with patch.dict(os.environ, environment), \
                 patch.object(runtime.gate, "output", return_value="Docker version fixture"), \
+                patch("istio_artifacts.digest", return_value="b" * 64) as digest, \
                 patch.object(runtime.os, "execv") as work:
             runtime.inside(SimpleNamespace(phase="kubernetes", cluster_container="owned-cluster"))
+        digest.assert_called_once_with("/usr/local/bin/helm")
         self.assertEqual(work.call_args.args[1], [runtime.sys.executable, "-B", "/opt/git-rs/tests/kubernetes.py",
             "--cluster-container", "owned-cluster", "--fixture-dir", "/opt/git-rs/.local/fixture",
             "--runtime-image", "runtime", "--oracle-image", "oracle", "--revision", "a" * 40,
             "--helm", "/usr/local/bin/helm"])
+
+    def test_kubernetes_rejects_a_different_mounted_helm_before_dispatch(self):
+        with patch.dict(os.environ, GIT_RS_TEST_HELM_SHA256="a" * 64), \
+                patch.object(runtime.gate, "output", return_value="Docker version fixture"), \
+                patch("istio_artifacts.digest", return_value="b" * 64), \
+                patch.object(runtime.os, "execv") as work:
+            with self.assertRaisesRegex(ValueError, "Helm identity changed"):
+                runtime.inside(SimpleNamespace(phase="kubernetes", cluster_container="owned-cluster"))
+        work.assert_not_called()
 
     def test_selected_but_unexecutable_proxy_stops_before_work(self):
         with patch.object(runtime.gate, "output", side_effect=PermissionError("noexec")), \

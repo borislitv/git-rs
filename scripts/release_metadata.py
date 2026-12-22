@@ -25,12 +25,17 @@ def draft_id(repository, tag, commit):
 
     # The authenticated list includes drafts. A failed request (even on a later
     # page) or malformed response must never be treated as an absent release.
-    pages = json.loads(subprocess.check_output([
-        "gh", "api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100"], timeout=60))
-    if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+    # One compact JSON array per page, including on gh versions before --slurp.
+    inventory = subprocess.check_output([
+        "gh", "api", "--paginate", "--jq", "@json", f"repos/{repository}/releases?per_page=100"],
+        timeout=60)
+    if not inventory:
         raise SystemExit("Invalid release inventory")
     found = None
-    for page in pages:
+    for line in inventory.splitlines():
+        page = json.loads(line)
+        if not isinstance(page, list):
+            raise SystemExit("Invalid release inventory")
         for release in page:
             if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
                 raise SystemExit("Missing release tag")
@@ -111,7 +116,7 @@ def main():
             "native Git push/clone and git rblame parity at / on the release image, anonymous GHCR pulls"
         ),
         "limitations": (
-            "Experimental prerelease; full runtime qualification is separate. "
+            "Experimental software; full runtime qualification is separate. "
             "The release smoke is not production CNPG/Ceph HA certification."
         ),
     }

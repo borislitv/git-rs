@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import unittest
+from unittest.mock import patch
 
 from kubernetes_oracle import wait_idle
 
@@ -53,11 +54,33 @@ class SerialCleanupContracts(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     wait_idle([address, other])
 
+    def test_both_responses_must_finish_inside_one_cleanup_budget(self):
+        for last, active in ((0.99, 0), (1.01, 0), (1.01, 1)):
+            with self.subTest(last=last, active=active), patch("kubernetes_oracle.time") as clock, \
+                    patch("kubernetes_oracle.http.client.HTTPConnection") as connect:
+                clock.monotonic.return_value = 0
+                replies = iter([(0.75, 0), (last, active)])
+
+                def read(_limit):
+                    clock.monotonic.return_value, count = next(replies)
+                    return f"git_rs_active_requests {count}\n".encode()
+
+                response = connect.return_value.getresponse.return_value
+                response.status = 200
+                response.read.side_effect = read
+                if last < 1:
+                    wait_idle(["first", "second"], seconds=1)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "did not finish cleanup"):
+                        wait_idle(["first", "second"], seconds=1)
+                connect.assert_called_with("second", timeout=0.25)
+
     def test_busy_replica_cannot_outlive_the_serial_cleanup_budget(self):
-        _, address = self.peer([b"git_rs_active_requests 1\n"])
-        _, other = self.peer([b"git_rs_active_requests 0\n"])
+        first, address = self.peer([b"git_rs_active_requests 1\n"])
+        second, other = self.peer([b"git_rs_active_requests 0\n"])
         with self.assertRaisesRegex(AssertionError, "did not finish cleanup"):
             wait_idle([address, other], seconds=0)
+        self.assertEqual((first.requests, second.requests), (0, 0))
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ import yaml
 
 from integration import PG_IMAGE, ROOT, S3_IMAGE, command
 from istio_artifacts import ARTIFACTS, GATEWAY_API, IMAGES, ISTIO, artifacts, digest, prepare_artifacts, read_artifact
-from kubernetes import Cluster, bound_dependency, bound_image, cold_restart, dependency, import_image
+from kubernetes import Cluster, bound_dependency, bound_image, cold_restart, dependency, import_image, imported_ids
 from kubernetes_processes import PodProcessWatch
 
 APP = "git-app"
@@ -52,7 +52,8 @@ def platform_image(cluster, reference):
     imported = json.loads(command(["docker", "exec", cluster, "crictl", "inspecti", bound]).stdout)
     # Classic Docker identifies a config; its containerd image store identifies
     # the OCI manifest. Both must join this exact imported image, not a tag alone.
-    assert before in {imported["status"]["id"], matches[0][2]}, "imported Istio image identity changed"
+    _, proven_ids = imported_ids(cluster, matches[0], command, named=True)
+    assert before in proven_ids and imported["status"]["id"] in proven_ids, "imported Istio image identity changed"
     return {"docker_id": before, "reference": bound, "cri_id": imported["status"]["id"]}
 
 
@@ -60,7 +61,7 @@ def finish(base, report, watchers):
     original, failures = sys.exception(), []
     for watcher in watchers:
         try:
-            watcher.close()
+            watcher.close(expected_migrations=1 if report.get("status") == "passed" else 0)
         except BaseException as error:
             failures.append(error)
     if failures:
@@ -105,14 +106,29 @@ def conditions_current(document, conditions, required):
     return required <= observed
 
 
-def dictionaries(value):
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from dictionaries(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from dictionaries(child)
+def backend_routes(config):
+    cluster = f"outbound|8080||backend.{APP}.svc.cluster.local"
+    policies = {"retry_policy", "retryPolicy", "retry_policy_typed_config", "retryPolicyTypedConfig"}
+    actions = []
+
+    def visit(value, inherited=False):
+        if isinstance(value, dict):
+            # A virtual host can supply a policy even if the action omits it.
+            if "routes" in value and policies.intersection(value):
+                inherited = True
+            action = value.get("route")
+            if isinstance(action, dict) and action.get("cluster") == cluster:
+                assert not inherited and policies.isdisjoint(action), "gateway backend has a retry policy"
+                actions.append(action)
+            for child in value.values():
+                visit(child, inherited)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, inherited)
+
+    visit(config)
+    assert actions, "gateway has no route to chart HTTP service"
+    return actions
 
 
 def certificate(base):
@@ -149,6 +165,18 @@ def install_application(app, helm, values, values_path):
              "-f", values_path, "--wait", "--timeout", "120s"])
 
 
+def mesh_backends(app, watch):
+    backends = [p for p in read(app, "pods")["items"]
+                if p["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "git-rs"
+                and p["metadata"]["labels"].get("app.kubernetes.io/component") == "serving"
+                and p["metadata"].get("ownerReferences", [{}])[0].get("kind") == "ReplicaSet"]
+    watch.inventory.expect_serving(backends, ssh=False)
+    for pod in backends:
+        containers = pod["spec"]["containers"] + pod["spec"].get("initContainers", [])
+        assert any(c["name"] == "istio-proxy" for c in containers), "sidecar injection missing"
+    return backends
+
+
 def exercise(args, base, distribution, watchers):
     app, ingress = Cluster(args.cluster_container, APP), Cluster(args.cluster_container, INGRESS)
     wait(lambda: command(["docker", "exec", args.cluster_container, "kubectl", "get", "--raw",
@@ -161,13 +189,8 @@ def exercise(args, base, distribution, watchers):
     app.kubectl("apply", "--server-side", "-f", "-",
                 data=read_artifact(args.artifacts, "gateway-api-" + GATEWAY_API + ".yaml"))
     inspection = json.loads(command(["docker", "inspect", args.cluster_container]).stdout)[0]
-    config = yaml.safe_load(app.kubectl("config", "view", "--raw", "--flatten").stdout)
-    api_port = inspection["NetworkSettings"]["Ports"]["6443/tcp"][0]["HostPort"]
-    config["clusters"][0]["cluster"]["server"] = f"https://127.0.0.1:{api_port}"
-    kubeconfig = base / "kubeconfig"
-    kubeconfig.write_text(yaml.safe_dump(config))
-    kubeconfig.chmod(0o600)
-    helm = [args.helm, "--kubeconfig", kubeconfig]
+    # Use the same cluster-bound file as kubectl. Only the supervisor owns its lifetime.
+    helm = [args.helm, "--kubeconfig", os.environ["GIT_RS_TEST_KUBECONFIG"]]
     platform = {name: platform_image(args.cluster_container, reference) for name, reference in zip(("pilot", "proxy"), IMAGES)}
     platform_values = base / "istiod.yaml"
     platform_values.write_text(yaml.safe_dump({
@@ -188,7 +211,8 @@ def exercise(args, base, distribution, watchers):
     runtime = bound_image(args.cluster_container, args.image, args.revision, "runtime")
     oracle = bound_image(args.cluster_container, args.oracle_image, args.revision, "external-client-oracle")
     # Subscribe before application Helm hooks or init containers can execute.
-    watchers.append(PodProcessWatch(app, base, {"runtime": runtime, "external-client-oracle": oracle}))
+    watch = PodProcessWatch(app, base, {"runtime": runtime, "external-client-oracle": oracle})
+    watchers.append(watch)
     dependencies = {name: bound_dependency(args.cluster_container, image)
                     for name, image in (("postgres", PG_IMAGE), ("s3", S3_IMAGE))}
     certificate(base)
@@ -268,14 +292,7 @@ def exercise(args, base, distribution, watchers):
                 "metadata": {"name": "gateway-only"}, "spec": {
                     "selector": {"matchLabels": {"app.kubernetes.io/name": "git-rs"}},
                     "action": "ALLOW", "rules": [{"from": [{"source": {"principals": [principal]}}]}]}}])
-    pods = read(app, "pods")["items"]
-    backends = [p for p in pods if p["metadata"].get("labels", {}).get("app.kubernetes.io/name") == "git-rs"
-                and p["metadata"].get("labels", {}).get("app.kubernetes.io/component") != "migration"
-                and p["metadata"].get("ownerReferences", [{}])[0].get("kind") == "ReplicaSet"]
-    assert len(backends) == 2
-    for pod in backends:
-        containers = pod["spec"]["containers"] + pod["spec"].get("initContainers", [])
-        assert any(c["name"] == "istio-proxy" for c in containers), "sidecar injection missing"
+    backends = mesh_backends(app, watch)
     # The existing external controller is already a non-mesh client. Reach the
     # fixture NodePorts rather than starting a second idle oracle pod and shim.
     address = next(iter(inspection["NetworkSettings"]["Networks"].values()))["IPAddress"]
@@ -298,15 +315,9 @@ def exercise(args, base, distribution, watchers):
          "HTTPS route dataplane and application authentication")
     gateway_config = json.loads(ingress.kubectl("exec", "deployment/public-gateway-istio", "--",
                                                "pilot-agent", "request", "GET", "config_dump").stdout)
-    actions = [item["route"] for item in dictionaries(gateway_config)
-               if isinstance(item.get("route"), dict)
-               and item["route"].get("cluster") == f"outbound|8080||backend.{APP}.svc.cluster.local"]
-    assert actions, "gateway has no route to chart HTTP service"
+    actions = backend_routes(gateway_config)
     print("HTTPRoute rule:", json.dumps(read(app, "httproute/backend")["spec"]["rules"]), flush=True)
     print("Envoy backend route:", json.dumps(actions), flush=True)
-    assert all(action.get("retry_policy", action.get("retryPolicy", {})).get(
-        "num_retries", action.get("retryPolicy", {}).get("numRetries", 0)) == 0 for action in actions), \
-        "gateway would automatically retry Git POST requests"
     # A negative trust control proves the client isn't silently accepting this CA.
     untrusted = command(["curl", "--disable", "--noproxy", "*", "--silent", "--max-time", "5",
                          "--resolve", resolve, discovery], ok=False)
@@ -351,6 +362,7 @@ def exercise(args, base, distribution, watchers):
                                             plaintext.returncode, plaintext.stderr)
     old_names = {p["metadata"]["name"] for p in backends}
     cold_restart(app, old_names)
+    mesh_backends(app, watch)
     wait(lambda: command([*curl, "-H", auth, "-o", "/dev/null", "-w", "%{http_code}", discovery], ok=False).stdout == b"200",
          "restarted mesh endpoints")
     command(["git", "clone", url, base / "cold-clone"], env=env)

@@ -66,7 +66,7 @@ def resource(documents, kind, name=None):
     return found[0]
 
 
-def access_contracts(helm):
+def access_contracts(helm, reject):
     image = "example.invalid/ssh-adapter@sha256:" + "a" * 64
     process = {"image": image, "volumeMounts": [{"name": "adapter-config", "mountPath": "/config",
                                                 "readOnly": True}]}
@@ -111,10 +111,10 @@ def access_contracts(helm):
         ({"anonymousHttp": {"enabled": True, "port": 8081}}, "collide"),
         ({"anonymousHttp": {"enabled": True, "port": 2222}}, "collide"),
     ]:
-        render(helm, values, error=error)
+        reject(values, error=error)
 
 
-def repository_ha_contracts(helm):
+def repository_ha_contracts(helm, reject):
     values = CHART / "examples/repository-ha.yaml"
     digest = "sha256:" + "1" * 64  # render-only: no network or image pulls
     profile = {"image": {"digest": digest}}
@@ -212,7 +212,7 @@ def repository_ha_contracts(helm):
     principal = "A_.@-" + "x" * 123
     boundary = render(helm, profile | {"repositoryWarmer": {"principal": principal}}, file=values)
     assert resource(boundary, "Job")["spec"]["template"]["spec"]["initContainers"][0]["args"][-1] == principal
-    render(helm, file=values, error="requires image.digest")
+    reject(file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
     with tempfile.TemporaryDirectory() as dist:
@@ -291,9 +291,9 @@ def repository_ha_contracts(helm):
         assert not {"GIT_RS_WARM_INITIAL_LANES", "GIT_RS_WARM_INITIAL_RANGE_MIB"} & sizes.keys()
         assert resource(scaled, "Job") == job
         assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
-        render(helm, root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
+        reject(root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
                chart=package, release="git-rs", error="multiple repository warmers require adaptive mode")
-        render(helm, {"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
+        reject({"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
                error="allReadable requires an empty repository")
         generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
                      "metadata": {"name": "external-credentials"}, "spec": {
@@ -323,12 +323,12 @@ def repository_ha_contracts(helm):
             assert not ({"PGSSLCERT", "PGSSLKEY"} & env.keys())
         for secret in ("pgSecret", "s3Secret"):
             auth = shared_values["repositoryWarmer"] | {secret: "unexpected-secret"}
-            render(helm, shared_values | {"repositoryWarmer": auth}, file=values, chart=package,
+            reject(shared_values | {"repositoryWarmer": auth}, file=values, chart=package,
                    error="useAppCredentials cannot be combined with pgSecret or s3Secret")
         for kind in ("Secret", "List", "SecretList"):
-            render(helm, {"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
+            reject({"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
                    error="extraObjects")
-        render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
+        reject({"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
                               ({"cpu": {"concurrency": 2}}, "large-v1 serving requires cpu.concurrency=1"),
@@ -343,7 +343,7 @@ def repository_ha_contracts(helm):
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
-        render(helm, profile | override, file=values, error=message)
+        reject(profile | override, file=values, error=message)
     return docs
 
 
@@ -434,15 +434,23 @@ def validate_operator_schemas(profiles):
                     continue
                 spec = crd["spec"]
                 for version in spec["versions"]:
-                    schemas[(spec["group"] + "/" + version["name"], spec["names"]["kind"])] = version["schema"]["openAPIV3Schema"]
+                    if version.get("served") is True:
+                        schemas[(spec["group"] + "/" + version["name"], spec["names"]["kind"])] = version["schema"]["openAPIV3Schema"]
+    validate_operator_documents(profiles, schemas)
+
+
+def validate_operator_documents(profiles, schemas):
+    required = {"Cluster", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"}
     checked = set()
     for documents in profiles:
         for doc in documents:
             key = (doc["apiVersion"], doc["kind"])
+            if doc["kind"] in required:
+                assert key in schemas, ("no served operator schema", key, doc["metadata"]["name"])
             if key in schemas:
                 jsonschema.Draft4Validator(schemas[key]).validate(doc)
                 checked.add(doc["kind"])
-    assert {"Cluster", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"} <= checked, checked
+    assert required <= checked, checked
     print("Operator CRD schemas passed: " + ", ".join(sorted(checked)))
 
 
@@ -605,9 +613,16 @@ def main():
     scheduled = resource(backed_up, "ScheduledBackup")["spec"]
     assert scheduled["method"] == "plugin" and scheduled["cluster"]["name"] == pg["metadata"]["name"]
 
-    access_contracts(args.helm)
+    rejected = 0
+
+    def reject(values=None, *, error, **options):
+        nonlocal rejected
+        render(args.helm, values, error=error, **options)
+        rejected += 1
+
+    access_contracts(args.helm, reject)
     maintenance_contracts(args.helm)
-    repository_ha = repository_ha_contracts(args.helm)
+    repository_ha = repository_ha_contracts(args.helm, reject)
 
     bootstrap = {"receiveProfile": "large-bootstrap-v1", "http": {"enabled": True, "credentialsSecret": "creds"}}
     invalid = [
@@ -686,8 +701,8 @@ def main():
         ({"cnpg": {"backup": backup, "spec": {"plugins": [{"name": "other", "isWALArchiver": True}]}}}, "another WAL archiver"),
     ]
     for values, message in invalid:
-        render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {len(invalid)} invalid profiles rejected in the final matrix")
+        reject(values, error=message)
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {rejected} invalid profiles rejected")
     if args.operator_schemas:
         validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 

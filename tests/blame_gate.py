@@ -300,8 +300,9 @@ def prepare_bundle(args):
         shutil.copyfile(ROOT / ".local/cache-layouts/migrations/cache" / name, target)
         target.chmod(0o444)
     layouts.chmod(0o555)
-    builder, runtime = image_id(args.builder_image), image_id(args.image)
+    builder = image_id(args.builder_image)
     from runtime_process import inspect_image
+    runtime = inspect_image(args.image, revision, "external-client-oracle")
     server = inspect_image(os.environ["GIT_RS_TEST_RUNTIME_IMAGE"], revision, "runtime")
     server_fixture = inspect_image(os.environ["GIT_RS_TEST_RUNTIME_FIXTURE_IMAGE"], revision, "runtime-fixture")
     for image in (builder, runtime):
@@ -438,7 +439,7 @@ def verify_limits(directory, profile=DEFAULT_RUNTIME_PROFILE):
             "actual_limits": actual, "exact_profile": exact}
 
 
-def runtime_cleanup_argv(encoded, unit, slice_name, profile):
+def cleanup_argv(encoded, script, interpreter):
     """Validate busctl's lossless ExecStopPost a(sasbttttuii), not show's joined argv.
 
     systemd v257 systemctl-show.c print_property() uses strv_join(argv, " ").
@@ -458,9 +459,14 @@ def runtime_cleanup_argv(encoded, unit, slice_name, profile):
             "invalid runtime cleanup command record")
     executable, argv = row[:2]
     require(len(argv) >= 4 and argv[0] == executable and Path(executable).is_absolute()
-            and Path(executable).resolve() == Path(sys.executable).resolve()
-            and argv[1] == "-B" and Path(argv[2]).resolve() == ROOT / "tests/runtime_exec.py"
+            and Path(executable).resolve() == Path(interpreter).resolve()
+            and argv[1] == "-B" and Path(argv[2]).resolve() == ROOT / "tests" / script
             and argv[3] == "cleanup", "runtime cleanup executable/operation differs")
+    return argv
+
+
+def runtime_cleanup_argv(encoded, unit, slice_name, profile):
+    argv = cleanup_argv(encoded, "runtime_exec.py", sys.executable)
     options = {}
     rest = argv[4:]
     while rest:
@@ -497,16 +503,21 @@ def verify_unit(unit, slice_name, cleanup_command="blame_gate.py cleanup", *, de
     require(0 < seconds(props["RuntimeMaxUSec"]) <= RUNTIME_SECONDS, "unit runtime exceeds 900s")
     require(0 < seconds(props["TimeoutStopUSec"]) <= 40 and props["KillMode"] == "control-group",
             "bounded control-group shutdown required")
+    # systemctl's human display is lossy. The unit path encoding is systemd's
+    # reversible D-Bus label escaping; unit names above are bounded ASCII.
+    label = re.sub(r"[^A-Za-z0-9]", lambda match: "_" + format(ord(match[0]), "02x"), unit)
+    encoded = bounded_output(["busctl", "--system", "--json=short", "get-property",
+        "org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/" + label,
+        "org.freedesktop.systemd1.Service", "ExecStopPost"])
     if cleanup_command == "runtime_exec.py cleanup":
-        # systemctl's human display is lossy. The unit path encoding is systemd's
-        # reversible D-Bus label escaping; unit names above are bounded ASCII.
-        label = re.sub(r"[^A-Za-z0-9]", lambda match: "_" + format(ord(match[0]), "02x"), unit)
-        encoded = bounded_output(["busctl", "--system", "--json=short", "get-property",
-            "org.freedesktop.systemd1", "/org/freedesktop/systemd1/unit/" + label,
-            "org.freedesktop.systemd1.Service", "ExecStopPost"])
         runtime_cleanup_argv(encoded, unit, slice_name, profile)
     else:
         require(cleanup_command in props["ExecStopPost"], "independent cleanup required")
+        # Split only the internal expectation, never the displayed command.
+        # The units pin /usr/bin/python3 even when make finds Python via PATH.
+        script, *expected = cleanup_command.split()
+        argv = cleanup_argv(encoded, script, "/usr/bin/python3")
+        require(Path(argv[2]).is_absolute() and argv[3:] == expected, "wrong independent cleanup arguments")
     group = bounded_output(["systemctl", "show", slice_name, "--property=ControlGroup", "--value"])
     require(group.startswith("/") and ".." not in Path(group).parts
             and props["ControlGroup"].startswith(group + "/"), "unit is outside aggregate slice")
@@ -841,13 +852,17 @@ def inside():
                 with (ROOT / f".local/{suite}-{index}.log").open("x") as stream:
                     arguments = [paths[suite], "--ignored", "--exact", case,
                                  "--test-threads=1", "--nocapture"]
-                    environment = env
                     if suite == "blame_core" and case == ROOT_RUNTIME:
                         completed = run_root_runtime(manifest, paths[suite], env, stream)
+                    elif suite == "blame_core":
+                        # source_files() checks the engine's actual temp directory.
+                        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                            completed = command(arguments, env=dict(env, TMPDIR=tmp),
+                                                timeout=300, stdout=stream, stderr=subprocess.STDOUT)
                     elif suite == "blame_reuse" and case == COLD_SEGMENTS:
                         completed = run_cold_segments(arguments, env, stream)
                     else:
-                        completed = command(arguments, env=environment,
+                        completed = command(arguments, env=env,
                                             timeout=300, stdout=stream, stderr=subprocess.STDOUT)
                 require(completed.returncode == 0, "root contract failed")
                 require("1 passed; 0 failed; 0 ignored" in

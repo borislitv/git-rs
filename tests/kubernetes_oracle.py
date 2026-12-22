@@ -25,10 +25,16 @@ HTTP_PAYLOAD = b"authenticated chart HTTP push\n"
 def wait_idle(addresses, seconds=10):
     assert len(addresses) == 2, "observe both serving replicas before a serial request"
     deadline = time.monotonic() + seconds
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        assert budget > 0, "prior serial serving request did not finish cleanup"
+        return budget
+
     while True:
         idle = True
         for address in addresses:
-            peer = http.client.HTTPConnection(address, timeout=3)
+            peer = http.client.HTTPConnection(address, timeout=min(3, remaining()))
             try:
                 peer.request("GET", "/metrics")
                 response = peer.getresponse()
@@ -39,10 +45,10 @@ def wait_idle(addresses, seconds=10):
                 idle &= int(counts[0]) == 0
             finally:
                 peer.close()
+        budget = remaining()  # A late successful read is not an in-budget observation.
         if idle:
             return
-        assert time.monotonic() < deadline, "prior serial serving request did not finish cleanup"
-        time.sleep(.01)
+        time.sleep(min(.01, budget))
 
 
 def command(arguments, *, env=None, data=None, ok=True):

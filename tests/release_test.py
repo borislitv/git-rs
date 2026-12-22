@@ -31,8 +31,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_create_once_then_resume_same_draft(self):
         annotated = f"{'b' * 40}\trefs/tags/{TAG}\n{REF.rstrip()}^{{}}\n"
-        inventory = json.dumps([[DRAFT]])
-        self.read.side_effect = [annotated, "[[]]", annotated, inventory, annotated, inventory,
+        inventory = json.dumps([DRAFT])
+        self.read.side_effect = [annotated, "[]", annotated, inventory, annotated, inventory,
                                  annotated, inventory, annotated, inventory]
         for _ in range(2):
             with redirect_stdout(StringIO()) as output:
@@ -47,10 +47,11 @@ class ReleaseTests(unittest.TestCase):
 
     def test_ambiguous_or_published_never_authorizes_creation_or_publication(self):
         published = DRAFT | {"draft": False, "published_at": "2026-01-01T00:00:00Z"}
-        for response in (subprocess.CalledProcessError(1, "gh", output=b"[[]]"), "", "[]", "[{}]",
-                         "[[{}]]", json.dumps([[DRAFT | {"draft": "true"}]]), json.dumps([[DRAFT], [DRAFT]]),
-                         json.dumps([[DRAFT], [published]]), json.dumps([[published | {"draft": True}]]),
-                         json.dumps([[published | {"tag_name": "other"}], [published]])):
+        valid = json.dumps([DRAFT])
+        for response in (subprocess.CalledProcessError(1, "gh", output=b"[]"), "", "{}", "[{}]",
+                         valid + "\nnull", json.dumps([DRAFT | {"draft": "true"}]), valid + "\n" + valid,
+                         json.dumps([DRAFT, published]), json.dumps([published | {"draft": True}]),
+                         json.dumps([published | {"tag_name": "other"}]) + "\n" + json.dumps([published])):
             for args in (["--prepare"], ["--require", "71"], ["--publish", "71"]):
                 with self.subTest(response=response, args=args):
                     self.read.side_effect = [REF, response]
@@ -59,8 +60,8 @@ class ReleaseTests(unittest.TestCase):
         self.write.assert_not_called()
 
     def test_missing_replaced_or_retargeted_draft_stops_the_attempt(self):
-        for ref, pages in ((REF, [[]]), (REF, [[DRAFT | {"id": 72}]]),
-                           (REF.replace(SHA, "c" * 40), [[DRAFT]])):
+        for ref, pages in ((REF, []), (REF, [DRAFT | {"id": 72}]),
+                           (REF.replace(SHA, "c" * 40), [DRAFT])):
             self.read.side_effect = [ref, json.dumps(pages)]
             with self.assertRaises(SystemExit):
                 release.draft(["--require", "71"])
@@ -82,7 +83,8 @@ class ReleaseTests(unittest.TestCase):
                     release.main()
             tag = f"v{version}"
             os.environ["GITHUB_REF_NAME"] = tag
-            self.read.side_effect = [REF.replace(TAG, tag), json.dumps([[DRAFT | {"tag_name": tag}]])]
+            pages = json.dumps([DRAFT | {"tag_name": "other"}]) + "\n" + json.dumps([DRAFT | {"tag_name": tag}])
+            self.read.side_effect = [REF.replace(TAG, tag), pages.encode()]
             release.draft(["--publish", "71"])
             self.write.assert_called_once()
             self.assertIn("repos/example/project/releases/71", self.write.call_args.args[0])

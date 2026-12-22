@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: make preflight
+      - run: node --test docs/site/tests/*.test.cjs
   focused:
     if: github.event_name == 'pull_request' || inputs.release
     runs-on: ubuntu-26.04
