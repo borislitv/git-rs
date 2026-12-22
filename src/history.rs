@@ -432,13 +432,14 @@ pub fn truncate(
         metadata_capacity,
     )?;
     source.check()?;
+    let file = PrivateBundle::create(destination)?;
     let plan = UploadPlan::begin(
         engine.store.clone(),
         &source.snapshot.id,
         &crate::scratch::identifier()?,
     )?;
     let job = Truncate {
-        file: PrivateBundle::create(destination)?,
+        file,
         source,
         store: engine.store.clone(),
         cache: engine.cache.clone(),
@@ -460,7 +461,9 @@ pub fn truncate(
         &prepared.pack,
     )?;
     drop(prepared);
-    let _queued = crate::maintenance::queue::request_cleanup(slug, principal)?;
+    // Retirement already enqueued retire_gc in the confirmed transaction.
+    // An additional orphan scan is best effort, never a truncation failure.
+    let _ = crate::maintenance::queue::request_cleanup(slug, principal);
     Ok(())
 }
 

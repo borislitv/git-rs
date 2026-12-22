@@ -353,10 +353,17 @@ pub fn request_cleanup(slug: &str, principal: &str) -> Result<Status> {
 }
 
 pub fn status(id: &str) -> Result<Status> {
-    decode_status(&metadata::sql(&format!(
-        "SELECT id,state,coalesce(error_code,'') FROM maintenance_jobs WHERE id={}::uuid;",
-        text(id)
-    ))?)
+    status_before(id, None)
+}
+
+fn status_before(id: &str, deadline: Option<Instant>) -> Result<Status> {
+    decode_status(&metadata::sql_before(
+        &format!(
+            "SELECT id,state,coalesce(error_code,'') FROM maintenance_jobs WHERE id={}::uuid;",
+            text(id)
+        ),
+        deadline,
+    )?)
 }
 
 pub(crate) fn scan(
@@ -372,8 +379,11 @@ pub(crate) fn scan(
     {
         return Err(invalid("invalid maintenance scanner bounds"));
     }
+    // Let the last repository, cursor write and final fence finish after the
+    // soft stop. The controller also bounds checkout through COMMIT at 5 s.
+    let timeout = budget_millis + 1000;
     metadata::sql(&format!(
-        "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='{budget_millis}ms'; SELECT maintenance_scan({},{batch},{seconds},{budget_millis}); COMMIT;",
+        "BEGIN; SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='{timeout}ms'; SELECT maintenance_scan({},{batch},{seconds},{budget_millis}); COMMIT;",
         authority.args()
     ))?;
     authority.check()
@@ -391,17 +401,44 @@ pub(crate) fn refresh(job: &Job, generation: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn wait(id: &str, seconds: u64) -> Result<Status> {
+fn wait_deadline(seconds: u64) -> Result<Instant> {
     if seconds > 300 {
         return Err(invalid("maintenance wait must be at most 300 seconds"));
     }
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        let state = status(id)?;
-        if matches!(state.state.as_str(), "succeeded" | "dead") || Instant::now() >= deadline {
-            return Ok(state);
-        }
-        process::check_operation()?;
-        std::thread::sleep(Duration::from_millis(100));
+    let mut deadline = Instant::now() + Duration::from_secs(seconds);
+    if let Some(operation) = process::Operation::current() {
+        deadline = deadline.min(operation.deadline());
     }
+    Ok(deadline)
+}
+
+pub fn wait(id: &str, seconds: u64) -> Result<Status> {
+    if seconds == 0 {
+        return status(id);
+    }
+    let deadline = wait_deadline(seconds)?;
+    let mut state = status_before(id, Some(deadline))?;
+    poll(&mut state, deadline)?;
+    Ok(state)
+}
+
+/// Keep the last confirmed receipt even if polling loses its connection.
+pub fn wait_queued(state: &mut Status, seconds: u64) -> Result<()> {
+    poll(state, wait_deadline(seconds)?)
+}
+
+fn poll(state: &mut Status, deadline: Instant) -> Result<()> {
+    while !matches!(state.state.as_str(), "succeeded" | "dead") && Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+        if Instant::now() >= deadline {
+            break;
+        }
+        match status_before(&state.id, Some(deadline)) {
+            Ok(latest) => *state = latest,
+            Err(_) if Instant::now() >= deadline => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }

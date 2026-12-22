@@ -893,7 +893,17 @@ def truncate_test(f, source, port, mib):
     native_history = f.git(history, "rev-list", "--topo-order", "main").stdout
     assert f.cli("history", "team/history", "alice", "--ref", "refs/heads/main").stdout == native_history
     backup = f.server / "before-truncate.bundle"
-    f.cli("truncate", "team/history", "alice", "--keep", "2", "--backup", str(backup))
+    repo, epoch = f.sql("SELECT id,storage_epoch FROM git_rs.repositories WHERE slug='team/history'").split("|")
+    # Refuse only the optional post-publication request in this disposable repository.
+    f.sql("ALTER TABLE git_rs.maintenance_jobs ADD CONSTRAINT reject_extra_scan "
+          f"CHECK (repo_id<>'{repo}' OR kind<>'orphan_scan') NOT VALID")
+    try:
+        f.cli("truncate", "team/history", "alice", "--keep", "2", "--backup", str(backup))
+    finally:
+        f.sql("ALTER TABLE git_rs.maintenance_jobs DROP CONSTRAINT reject_extra_scan")
+    assert int(f.sql(f"SELECT storage_epoch FROM git_rs.repositories WHERE id='{repo}'")) == int(epoch) + 1
+    assert f.sql(f"SELECT count(*) FROM git_rs.maintenance_jobs WHERE repo_id='{repo}' "
+                 "AND kind='retire_gc' AND state='queued'") == "1"
     trimmed = f.base / "trimmed"
     f.git(source, "clone", url, trimmed)
     f.git(trimmed, "fsck", "--full")
@@ -1065,8 +1075,11 @@ def history_core_test(f):
     assert f.cli("history", slug, "unregistered", "--path", "side.txt", ok=False).returncode
     backup = f.server / "all-refs.bundle"
     assert f.cli("backup", slug, "unregistered", "--output", backup, ok=False).returncode
+    assert f.cli("backup", slug, "alice", "--output", backup, "--output", backup, ok=False).returncode
     assert not backup.exists()
-    f.cli("backup", slug, "alice", "--output", backup)
+    f.cli("grant", slug, "alice", "--output", "owner", "refs/")
+    f.cli("backup", slug, "--output", "--output", backup)
+    f.cli("grant", slug, "alice", "--output", "none", "refs/")
     f.git(source, "bundle", "verify", backup)
     digest = hashlib.sha256(backup.read_bytes()).hexdigest()
     assert backup.stat().st_mode & 0o777 == 0o600
@@ -1085,6 +1098,38 @@ def history_core_test(f):
     assert not denied.exists()
     assert f.cli("truncate", slug, "alice", "--keep", "2", "--backup", denied, ok=False).returncode
     assert not denied.exists(), "other-ref policy must reject before publishing a backup"
+    jobs = ("SELECT coalesce(jsonb_agg(j ORDER BY j.id),'[]'::jsonb) FROM git_rs.maintenance_jobs j "
+            "WHERE repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    unchanged = f.sql(jobs)
+    for tail in [("--wait",), ("--wait", "0"), ("--wait", "301"), ("--wait", "x")]:
+        assert f.cli("cleanup", slug, "alice", *tail, ok=False).returncode
+        assert f.sql(jobs) == unchanged, tail
+    # A bad destination must fail before staging, not merely before S3 PUT.
+    staged = ("SELECT generation,storage_epoch,(SELECT count(*) FROM git_rs.staged_objects "
+              "WHERE repo_id=r.id) FROM git_rs.repositories r WHERE slug='team/project'")
+    unchanged = f.sql(staged)
+    assert f.cli("truncate", slug, "alice", "--keep", "2", "--backup", backup,
+                 "--drop-other-refs", ok=False).returncode
+    assert f.sql(staged) == unchanged and hashlib.sha256(backup.read_bytes()).hexdigest() == digest
+    # A legal positional slug is not consent to drop a tag. Use a short linear
+    # branch and check both the live refs and the independent native bundle.
+    flagged = "--drop-other-refs"
+    f.cli("create", flagged, "alice")
+    flagged_url = f"http://127.0.0.1:{port}/{flagged}.git"
+    f.git(source, "push", flagged_url, "main~2:refs/heads/main", "main~2:refs/tags/kept")
+    generation = "SELECT generation FROM git_rs.repositories WHERE slug='--drop-other-refs'"
+    before = f.git(source, "ls-remote", "--refs", flagged_url).stdout
+    target = f.git(source, "rev-parse", "main~2").stdout.strip()
+    assert target + b"\trefs/tags/kept" in before.splitlines()
+    previous = f.sql(generation)
+    tagged = f.server / "with-tag.bundle"
+    truncate = ("truncate", flagged, "alice", "--keep", "2", "--backup", tagged)
+    assert f.cli(*truncate, ok=False).returncode and not tagged.exists()
+    assert f.sql(generation) == previous
+    assert f.git(source, "ls-remote", "--refs", flagged_url).stdout == before
+    f.cli(*truncate, "--drop-other-refs")
+    assert b"refs/tags/kept" not in f.git(source, "ls-remote", "--refs", flagged_url).stdout
+    assert target + b" refs/tags/kept" in f.git(source, "bundle", "list-heads", tagged).stdout.splitlines()
     truncate_test(f, source, port, 1)
     f.results["native_history_administration"] = {"complete_ordered_history": True, "bounded_prefix": True,
         "all_refs_bundle_native_restore": True, "no_overwrite": True, "owner_and_other_ref_fences": True}
@@ -1132,6 +1177,13 @@ def access_test(f, source, oid, owner_url, helper, port):
     f.git(clone, "fsck", "--strict", "--full")
     assert f.git(clone, "rev-parse", "HEAD").stdout.strip() == oid
     assert f.git(clone, "push", "origin", "HEAD:refs/heads/anonymous-denied", ok=False).returncode
+    updated = f.git(source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "incremental").stdout.strip()
+    f.git(source, "-c", helper, "push", owner_url, updated.decode() + ":refs/heads/incremental")
+    f.git(clone, "fetch", "origin")
+    assert f.git(clone, "rev-parse", "origin/incremental").stdout.strip() == updated
+    assert f.git(clone, "rev-parse", "origin/incremental^").stdout.strip() == oid
+    f.git(clone, "fsck", "--strict", "--full")
+    f.git(source, "-c", helper, "push", owner_url, ":refs/heads/incremental")
     access("anonymous", repo, "alice", "off")
     denied("POST", "git-upload-pack", {"Content-Type": "application/x-git-upload-pack-request"})
     assert f.git(clone, "fetch", ok=False).returncode

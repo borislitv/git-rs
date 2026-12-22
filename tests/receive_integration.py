@@ -266,6 +266,21 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
     assert status == 200 and b"ok refs/heads/gzip" in report, (status, report)
     assert f.sql("SELECT count(*) FROM git_rs.packs") == counts
     f.results["gzip_and_packless_delete"] = True
+    # A no-report delete has no pkt-line result. The HTTP status must still
+    # distinguish a confirmed commit from both SQL failure and stale old OID.
+    name = b"refs/heads/no-report"
+    assert b"ok " + name in raw_push(port, tip, [name])
+    delete = pkt(tip + b" " + zero + b" " + name) + b"0000"
+    before = state(f)
+    commit_gateway.arm("before")
+    assert post(port, delete) == (500, b"")
+    assert commit_gateway.dropped.wait(2) and state(f) == before
+    assert post(port, delete) == (200, b"")
+    assert f.sql("SELECT count(*) FROM git_rs.refs WHERE name=convert_to('refs/heads/no-report','UTF8')") == "0"
+    after = state(f)
+    assert after != before and post(port, delete) == (500, b"")
+    status, report = post(port, pkt(tip + b" " + zero + b" " + name + b"\0report-status") + b"0000")
+    assert status == 200 and b"ng " + name in report and state(f) == after
     for body, headers in [(b"0000", {}), (gzip.compress(b"0000"), {"Content-Encoding": "gzip"})]:
         before = state(f)
         assert post(port, body, headers) == (200, b"")

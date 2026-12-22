@@ -63,6 +63,58 @@ fn snapshot_stage_metrics_distinguish_committed_lease_catalog_and_failed_authori
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn readiness_requires_writable_transactions_on_the_primary() {
+    use git_rs::health::WRITABLE_PRIMARY_SQL;
+    let query = format!("BEGIN READ ONLY; {WRITABLE_PRIMARY_SQL} COMMIT;");
+    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+    assert_eq!(metadata::sql(&query).unwrap().trim(), "f");
+    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn receive_discovery_charges_the_snapshot_through_output_and_cleanup() {
+    use git_rs::{cpu_jobs::CpuJobs, http::Request, receive::ReceiveDiscovery};
+    let cpu = CpuJobs::new(1, 0).unwrap();
+    let operation = process::Operation::new(30);
+    operation.enter(|| {
+        metadata::migrate().unwrap();
+        let id = git_rs::scratch::identifier().unwrap();
+        let slug = format!("metadata/discovery-{id}");
+        metadata::create(&slug, "alice").unwrap();
+        let get = format!("GET /{slug}.git/info/refs?service=git-receive-pack HTTP/1.1\r\n\r\n");
+        let request = Request::parse(&mut get.as_bytes()).unwrap();
+        let slot = cpu.try_admit(operation.clone()).unwrap().unwrap();
+        let occupied = git_rs::cpu_jobs::JOB_BYTES - (128 << 20) + 1;
+        let pressure = slot.budget().reservation(occupied).unwrap();
+        let Err(error) = ReceiveDiscovery::acquire_http(slot, &request, "alice") else {
+            panic!("discovery admitted without metadata capacity");
+        };
+        assert!(error.is::<git_rs_core::CapacityError>());
+        drop(pressure);
+        for fail_output in [false, true] {
+            let slot = cpu.try_admit(operation.clone()).unwrap().unwrap();
+            let budget = slot.budget().clone();
+            let discovery = ReceiveDiscovery::acquire_http(slot, &request, "alice").unwrap();
+            assert_eq!(budget.used(), 128 << 20);
+            if fail_output {
+                let mut full: &mut [u8] = &mut [];
+                assert!(discovery.write(&mut full).is_err());
+            } else {
+                let mut wire = Vec::new();
+                discovery.write(&mut wire).unwrap();
+                assert!(wire.starts_with(b"001f# service=git-receive-pack\n0000"));
+            }
+            assert_eq!(budget.used(), 128 << 20);
+            assert_eq!(cpu.admitted(), 1);
+            drop(discovery);
+            assert_eq!((budget.used(), cpu.admitted()), (0, 0));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
 fn snapshot_budget_rejects_growth_without_partial_data_or_leaked_holds() {
     if std::env::var("GIT_RS_METADATA_BYTES").as_deref() != Ok("4096") {
         let result = Command::new(std::env::current_exe().unwrap())
@@ -308,6 +360,7 @@ fn blocked_timing_sink_does_not_pin_sql_sessions() {
     for scenario in [
         "sql_reuses_sessions_and_does_not_recycle_failed_transactions",
         "cancelled_sql_rolls_back_and_returns_pool_capacity",
+        "failed_lease_release_leaves_a_recoverable_hold",
     ] {
         let (_unread, mut writer) = UnixStream::pair().unwrap();
         writer.set_nonblocking(true).unwrap();
@@ -344,6 +397,33 @@ fn blocked_timing_sink_does_not_pin_sql_sessions() {
             "SQL reuse/cancellation must not depend on the timing sink: {scenario}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn failed_lease_release_leaves_a_recoverable_hold() {
+    process::Operation::new(20).enter(|| {
+        metadata::migrate().unwrap();
+        let nonce = git_rs::scratch::identifier().unwrap();
+        let slug = format!("metadata/release-{nonce}");
+        metadata::create(&slug, "alice").unwrap();
+        let (snapshot, lease) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
+        let repo = metadata::text(&snapshot.id);
+        metadata::sql(&format!(
+            "CREATE TABLE pin_{nonce}(id uuid REFERENCES repository_leases(id));
+             INSERT INTO pin_{nonce} SELECT id FROM repository_leases WHERE repo_id={repo}::uuid;"
+        ))
+        .unwrap();
+        drop(lease); // DELETE must fail; the parent also exercises this with full stderr.
+        let retained = metadata::sql(&format!(
+            "DROP TABLE pin_{nonce}; UPDATE repository_leases SET expires_at=clock_timestamp()-interval '1 second'
+             WHERE repo_id={repo}::uuid AND expires_at>clock_timestamp() RETURNING 1;"
+        ))
+        .unwrap();
+        assert_eq!(retained.trim(), "1");
+        let exclusive = Barrier::acquire(&snapshot.id, true).unwrap();
+        exclusive.check().unwrap();
+    });
 }
 
 #[test]
@@ -571,6 +651,13 @@ fn catalog_update(name: &str) -> Update {
 }
 
 fn catalog_fixture(count: u32) -> (String, metadata::Snapshot, Barrier) {
+    catalog_fixture_with_index_size(count, 1096)
+}
+
+fn catalog_fixture_with_index_size(
+    count: u32,
+    idx_size: u64,
+) -> (String, metadata::Snapshot, Barrier) {
     metadata::migrate().unwrap();
     let slug = format!("metadata/guard-{}", git_rs::scratch::identifier().unwrap());
     metadata::create(&slug, "alice").unwrap();
@@ -579,7 +666,7 @@ fn catalog_fixture(count: u32) -> (String, metadata::Snapshot, Barrier) {
     metadata::sql(&format!(
         "INSERT INTO packs SELECT {repo}::uuid,{repo}::uuid,lpad(to_hex(i),40,'0'), \
          'repos/'||{repo}||'/seed/'||i||'.pack','repos/'||{repo}||'/seed/'||i||'.idx', \
-         repeat('a',64),repeat('b',64),1024,1096,0 FROM generate_series(1,{count}) i;"
+         repeat('a',64),repeat('b',64),1024,{idx_size},0 FROM generate_series(1,{count}) i;"
     ))
     .unwrap();
     let (snapshot, lease) = metadata::leased_snapshot(&slug, "alice", true).unwrap();
@@ -848,6 +935,65 @@ fn catalog_multi_pack_overflow_rolls_back_earlier_attachment() {
     });
 }
 
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn catalog_index_bytes_bound_counts_only_committed_physical_rows() {
+    process::Operation::new(120).enter(|| {
+        // Metadata-only sizes: the first attachment reaches exactly 128 MiB,
+        // the next is one byte over. Neither is near the row-count guard.
+        let (slug, snapshot, lease) = catalog_fixture_with_index_size(1, (128 << 20) - 1096);
+        let operation = git_rs::scratch::identifier().unwrap();
+        let mut packs = [
+            catalog_pack(&snapshot.id, &operation, 2),
+            catalog_pack(&snapshot.id, &operation, 3),
+        ];
+        packs[1].idx_size = 1;
+        stage_catalog_packs(&snapshot.id, &operation, &packs);
+        let before = publication_state(&snapshot.id);
+        let publish = |packs: &[metadata::Pack]| {
+            metadata::publish(
+                &snapshot,
+                &lease,
+                &operation,
+                "alice",
+                &[catalog_update("boundary")],
+                &[true],
+                packs,
+            )
+        };
+        assert!(publish(&packs).is_err());
+        assert_eq!(publication_state(&snapshot.id), before);
+        assert_eq!(publish(&packs[..1]).unwrap(), 1);
+        let physical = catalog_state(&snapshot.id);
+        for (name, generation) in [("dedup", 2), ("ref-only", 3)] {
+            let current = metadata::snapshot(&slug, "alice", true).unwrap();
+            assert_eq!(current.packs.len(), 2);
+            let total: u64 = current.packs.iter().map(|p| p.idx_size).sum();
+            assert_eq!(total, 128 << 20);
+            let op = git_rs::scratch::identifier().unwrap();
+            let duplicate = catalog_pack(&current.id, &op, 2);
+            let attachments = if name == "dedup" {
+                std::slice::from_ref(&duplicate)
+            } else {
+                &[]
+            };
+            stage_catalog_packs(&current.id, &op, attachments);
+            let result = metadata::publish(
+                &current,
+                &lease,
+                &op,
+                "alice",
+                &[catalog_update(name)],
+                &[true],
+                attachments,
+            );
+            assert_eq!(result.unwrap(), generation);
+            assert_eq!(catalog_state(&current.id), physical);
+        }
+        lease.check().unwrap();
+    });
+}
+
 // Run exactly two publications only after the test-owned holder has acquired
 // the repository row lock, and release it only after observing both DB waits.
 fn with_observed_publication_contention<T: Send>(
@@ -1000,8 +1146,15 @@ fn contended_sql_publication_loser_has_catalog_guard_sqlstate() {
     if !isolated_metadata_database("contended_sql_publication_loser_has_catalog_guard_sqlstate") {
         return;
     }
+    assert_contended_limit(4095, 1096, "SQLSTATE P1C01");
+    // Both writers can independently fit, but only one may take the last
+    // 1096 bytes. No row-count overflow can satisfy this assertion.
+    assert_contended_limit(1, (128 << 20) - 1096, "SQLSTATE P1C02");
+}
+
+fn assert_contended_limit(count: u32, idx_size: u64, expected_error: &str) {
     process::Operation::new(120).enter(|| {
-        let (slug, snapshot, lease) = catalog_fixture(4095);
+        let (slug, snapshot, lease) = catalog_fixture_with_index_size(count, idx_size);
         let repo = metadata::text(&snapshot.id);
         // Both complete transactions use the same live shared source lease.
         // Read its identity through SQL, not Barrier's private implementation.
@@ -1066,13 +1219,13 @@ fn contended_sql_publication_loser_has_catalog_guard_sqlstate() {
         let loser = 1 - winner;
         assert_eq!(results[winner].as_ref().unwrap().trim(), "1");
         let error = results[loser].as_ref().unwrap_err().to_string();
-        assert!(error.contains("SQLSTATE P1C01"), "loser must hit the catalog guard, not a transient DB failure: {error}");
+        assert!(error.contains(expected_error), "loser must hit {expected_error}, not a transient DB failure: {error}");
         let after = metadata::snapshot(&slug, "alice", true).unwrap();
-        assert_eq!((after.generation, after.storage_epoch, after.packs.len(), after.refs.len()), (1, 0, 4096, 1));
+        assert_eq!((after.generation, after.storage_epoch, after.packs.len(), after.refs.len()), (1, 0, count as usize + 1, 1));
         assert_eq!(after.refs.get(&commands[winner].name), Some(&commands[winner].new));
         assert!(!after.refs.contains_key(&commands[loser].name));
         assert!(!after.packs.iter().any(|pack| pack.hash == packs[loser].hash));
-        // Snapshots are ordered by native_hash; fixed-width seed hashes 1..4095
+        // Snapshots are ordered by native_hash; fixed-width seed hashes 1..=count
         // precede either winner (4096 or 4097), so the sole new row is last.
         assert!(snapshot.packs.windows(2).all(|pair| pair[0].hash < pair[1].hash));
         assert!(snapshot.packs.last().unwrap().hash < packs[winner].hash);
@@ -1107,7 +1260,8 @@ fn compaction_can_replace_a_catalog_at_the_pack_bound() {
         return;
     }
     process::Operation::new(120).enter(|| {
-        let (slug, snapshot, shared) = catalog_fixture(4096);
+        // The input is simultaneously at both physical catalog bounds.
+        let (slug, snapshot, shared) = catalog_fixture_with_index_size(4096, 32 * 1024);
         drop(shared);
         let exclusive = Barrier::acquire(&snapshot.id, true).unwrap();
         let repo = metadata::text(&snapshot.id);
@@ -1475,6 +1629,37 @@ fn leased_snapshot_never_reads_through_exclusive_maintenance() {
         drop(exclusive);
         let (_, lease) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
         lease.check().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn slow_sql_cannot_admit_an_exclusive_barrier_after_five_seconds() {
+    process::Operation::new(20).enter(|| {
+        metadata::migrate().unwrap();
+        let nonce = git_rs::scratch::identifier().unwrap();
+        let slug = format!("metadata/slow-admission-{nonce}");
+        metadata::create(&slug, "alice").unwrap();
+        let snapshot = metadata::snapshot(&slug, "alice", true).unwrap();
+        let repo = metadata::text(&snapshot.id);
+        metadata::sql(&format!(
+            "CREATE FUNCTION slow_{nonce}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_sleep(8); RETURN NEW; END $$;
+             CREATE TRIGGER slow_{nonce} BEFORE INSERT ON repository_leases FOR EACH ROW
+             WHEN (NEW.repo_id={repo}::uuid AND NEW.exclusive) EXECUTE FUNCTION slow_{nonce}();"
+        ))
+        .unwrap();
+        let start = Instant::now();
+        let result = Barrier::acquire(&snapshot.id, true);
+        let elapsed = start.elapsed();
+        let rows = metadata::sql(&format!(
+            "DROP TRIGGER slow_{nonce} ON repository_leases; DROP FUNCTION slow_{nonce}();
+             SELECT count(*) FROM repository_leases WHERE repo_id={repo}::uuid;"
+        ))
+        .unwrap();
+        assert!(result.is_err_and(|e| e.to_string().contains("repository busy")));
+        assert!((Duration::from_secs(5)..Duration::from_secs(7)).contains(&elapsed));
+        assert_eq!(rows.trim(), "0");
     });
 }
 

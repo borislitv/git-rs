@@ -400,6 +400,31 @@ fn immutable_blame_routes_challenge_before_repository_access() {
 }
 
 #[test]
+fn maximum_blame_paths_survive_http_framing() {
+    let backend = Backend::start();
+    let slug = "s".repeat(200);
+    let commit = "1".repeat(40);
+    for byte in ["x", "%78"] {
+        let prefix = format!("GET /{slug}.git/blame/{commit}?path=");
+        let wire = format!("{prefix}{} HTTP/1.1\r\n\r\n", byte.repeat(4096));
+        let parsed = Request::parse(&mut Cursor::new(wire.as_bytes())).unwrap();
+        let git_rs::http::Action::Blame(query) = parsed.action else {
+            panic!("expected a blame route");
+        };
+        assert_eq!(query.path(), &[b'x'; 4096]);
+        let mut response = String::new();
+        backend
+            .send(wire.as_bytes())
+            .read_to_string(&mut response)
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        backend.assert_no_metadata_call();
+        let oversized = format!("{prefix}{} HTTP/1.1\r\n\r\n", byte.repeat(4097));
+        assert!(Request::parse(&mut Cursor::new(oversized.as_bytes())).is_err());
+    }
+}
+
+#[test]
 fn invalid_blame_targets_fail_before_authentication_or_metadata() {
     let backend = Backend::start();
     let commit = "1234567890abcdef1234567890abcdef12345678";

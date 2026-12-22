@@ -19,10 +19,12 @@ static SERVICE_LOGS: OnceLock<std::result::Result<NonBlocking, &'static str>> = 
 
 /// Closed, request-independent diagnostics. Never enqueue formatted errors,
 /// client identities, paths or other unbounded request data.
+#[derive(Clone, Copy)]
 pub enum ServiceEvent {
     HttpOperationFailed,
     SshOperationFailed,
     HttpAcceptFailed,
+    HealthAcceptFailed,
     RequestThreadStartFailed,
     HookRejected,
     HookSocketCleanupFailed,
@@ -39,6 +41,7 @@ impl ServiceEvent {
             Self::HttpOperationFailed => b"git_rs_error event=http_operation_failed\n",
             Self::SshOperationFailed => b"git_rs_error event=ssh_operation_failed\n",
             Self::HttpAcceptFailed => b"git_rs_error event=http_accept_failed\n",
+            Self::HealthAcceptFailed => b"git_rs_error event=health_accept_failed\n",
             Self::RequestThreadStartFailed => b"git_rs_error event=request_thread_start_failed\n",
             Self::HookRejected => b"git_rs_error event=hook_rejected\n",
             Self::HookSocketCleanupFailed => b"git_rs_error event=hook_socket_cleanup_failed\n",
@@ -91,6 +94,12 @@ pub fn service_event(event: ServiceEvent) -> bool {
     };
     let _ = writer.clone().write_all(event.record());
     true
+}
+
+/// Only for the process-exit reporter, after the service guard has been
+/// dropped. The queue is no longer live, but the closed-label policy remains.
+pub fn terminal_service_record() -> Option<&'static [u8]> {
+    matches!(SERVICE_LOGS.get(), Some(Ok(_))).then_some(ServiceEvent::TerminalFailure.record())
 }
 
 #[must_use]

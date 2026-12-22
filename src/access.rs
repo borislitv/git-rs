@@ -253,7 +253,7 @@ fn list(repo: Option<&str>, principal: Option<&str>, output: &mut impl Write) ->
     let mut prefix = Vec::new();
     let mut offset = 0;
     metrics::measure(Metric::Dependency(Dependency::Sql), || {
-        database::rows(&query, |row| {
+        database::session_rows(&[(&query, None)], None, |row| {
             match row.split('\t').collect::<Vec<_>>().as_slice() {
                 ["revision", revision] if !started => {
                     write!(

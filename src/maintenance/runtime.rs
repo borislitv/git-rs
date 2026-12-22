@@ -321,6 +321,7 @@ impl Runtime {
             .ok_or_else(|| invalid("maintenance worker missing"))?;
         let result = worker.join();
         self.status.running.store(false, Ordering::Release);
+        let succeeded = matches!(&result, Ok(Outcome::Committed | Outcome::Complete));
         let finish = match result {
             Ok(Outcome::Committed) => Ok(()),
             Ok(Outcome::Complete) => {
@@ -370,7 +371,7 @@ impl Runtime {
         };
         if finish.is_err() {
             worker.job.authority.lose();
-        } else {
+        } else if succeeded {
             self.status.completed.fetch_add(1, Ordering::AcqRel);
         }
         Ok(true)
@@ -440,7 +441,7 @@ impl Runtime {
                     Instant::now() + Duration::from_secs(self.config.leader.heartbeat_seconds);
                 primary = process::Operation::new(5)
                     .enter(|| {
-                        metadata::sql("SELECT version,NOT pg_is_in_recovery() FROM schema_version;")
+                        metadata::sql("SELECT version,NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean FROM schema_version;")
                     })
                     .is_ok_and(|row| row.trim() == "3\tt");
                 self.status

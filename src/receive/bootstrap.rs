@@ -167,7 +167,6 @@ impl CpuJob for Job {
             CommandSection::Commands(commands) => commands,
             CommandSection::Noop(token) => return noop(self.source, token, control, capacity),
         };
-        let capabilities = commands.capabilities();
         let projection = CommandProjection::from_batch(&commands, capacity, control)?;
         let validation = validate(
             &self.source,
@@ -182,7 +181,6 @@ impl CpuJob for Job {
         Ok(Prepared {
             validation,
             commands: projection,
-            capabilities,
             control: control.clone(),
             capacity: capacity.clone(),
             source: self.source,
@@ -294,19 +292,7 @@ fn validate(
     );
     let validated = validated?;
     validated.check()?;
-    let accepted = validated.commands().commands();
-    if accepted.len() != projection.updates().len() {
-        return Err(invalid("bootstrap command projection length changed"));
-    }
-    for (core, sql) in accepted.iter().zip(projection.updates()) {
-        control.check()?;
-        if oid(core.old())? != sql.old
-            || oid(core.new())? != sql.new
-            || core.name() != sql.name.as_slice()
-        {
-            return Err(invalid("bootstrap command projection changed"));
-        }
-    }
+    projection.check(validated.commands(), control)?;
     let count = validated.incoming_objects();
     if count == 0 {
         return Err(invalid("bootstrap updates require incoming objects"));

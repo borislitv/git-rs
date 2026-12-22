@@ -95,8 +95,14 @@ impl Engine {
         let receipt = crate::receive::publish(prepared, &self.store);
         let result = (|| {
             let status = crate::metrics::BootstrapStage::Status.start(bootstrap);
-            output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
-            receipt.write_status(output)?;
+            // HTTP has no SSH terminal frame. Without a negotiated report,
+            // a 200 with an empty body would also acknowledge a failed push.
+            if receipt.publication().is_err() && !receipt.reports_status() {
+                output.write_all(b"HTTP/1.1 500 Internal Server Error\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            } else {
+                output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-result\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+                receipt.write_status(output)?;
+            }
             output.flush()?;
             status.complete();
             receipt

@@ -43,7 +43,8 @@ BEGIN
         WHERE name='source' AND next_scan_at<=clock_timestamp() FOR UPDATE;
     IF NOT FOUND THEN RETURN; END IF;
     FOR r IN SELECT id,generation FROM repositories WHERE cursor_id IS NULL OR id>cursor_id ORDER BY id LIMIT p_batch LOOP
-        IF clock_timestamp()>started+p_budget_ms*interval '1 millisecond' THEN EXIT; END IF;
+        -- Even a very small soft budget must advance a nonempty page.
+        IF last_id IS NOT NULL AND clock_timestamp()>=started+p_budget_ms*interval '1 millisecond' THEN EXIT; END IF;
         IF (SELECT count(*) FROM (SELECT 1 FROM packs WHERE repo_id=r.id LIMIT 8) p)>=8 THEN
             PERFORM maintenance_enqueue(r.id,'compact','compact:'||r.id::text||':'||r.generation::text||':v1',convert_to(r.generation::text,'UTF8'));
         END IF;
@@ -260,15 +261,20 @@ CREATE TRIGGER maintenance_retired_enqueue AFTER INSERT ON retired_objects FOR E
 
 CREATE OR REPLACE FUNCTION maintenance_compact_enqueue() RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, git_rs, pg_temp AS $$
-DECLARE g bigint; n bigint;
+DECLARE g bigint; n bigint; index_bytes numeric;
 BEGIN
     -- Supported publishers hold the repository lock before catalog writes (the
     -- nonreuse BEFORE trigger also takes it). Count actual inserts, not attempted
     -- ON CONFLICT DO NOTHING rows; any overflow aborts the whole publication.
-    SELECT count(*) INTO n FROM (SELECT 1 FROM packs WHERE repo_id=NEW.repo_id LIMIT 4097) p;
+    SELECT count(*),sum(idx_size) INTO n,index_bytes
+        FROM (SELECT idx_size FROM packs WHERE repo_id=NEW.repo_id LIMIT 4097) p;
     -- Preserve a distinct SQLSTATE for database-side diagnostics.
     IF n>4096 THEN
         RAISE EXCEPTION 'maintenance catalog pack bound exceeded' USING ERRCODE='P1C01';
+    END IF;
+    -- RangeStore must be able to traverse the whole catalog, even on a cold reader.
+    IF index_bytes>134217728 THEN
+        RAISE EXCEPTION 'maintenance catalog index byte bound exceeded' USING ERRCODE='P1C02';
     END IF;
     SELECT generation INTO STRICT g FROM repositories WHERE id=NEW.repo_id;
     IF n>=8 THEN

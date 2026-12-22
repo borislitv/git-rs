@@ -46,9 +46,13 @@ pub fn text(value: &str) -> String {
 }
 
 pub fn sql(query: &str) -> Result<String> {
+    sql_before(query, None)
+}
+
+pub(crate) fn sql_before(query: &str, deadline: Option<Instant>) -> Result<String> {
     metrics::measure(Metric::Dependency(Dependency::Sql), || {
         let mut output = String::new();
-        database::rows(query, |row| {
+        database::session_rows(&[(query, None)], deadline, |row| {
             if output.len().saturating_add(row.len()).saturating_add(1) > 16 * 1024 * 1024 {
                 return Err(invalid("SQL output limit exceeded"));
             }
@@ -69,7 +73,7 @@ fn snapshot_rows(
     row: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     metrics::measure(Metric::Dependency(Dependency::Sql), || {
-        database::session_rows(queries, row)
+        database::session_rows(queries, None, row)
     })
 }
 
@@ -92,35 +96,52 @@ pub struct Barrier {
 
 impl Barrier {
     pub fn acquire(id: &str, exclusive: bool) -> Result<Self> {
+        let started = Instant::now();
         let remaining = process::remaining()?;
         let lifetime = lease_seconds(remaining)?;
         let lease = scratch::identifier()?;
-        let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
-        loop {
-            let result = sql(&format!(
-                "BEGIN; DO $body$ BEGIN PERFORM 1 FROM repositories WHERE id={}::uuid FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'repository unavailable'; END IF; DELETE FROM repository_leases WHERE repo_id={}::uuid AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,{}::uuid,{},clock_timestamp()+interval '{lifetime} seconds' WHERE NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={}::uuid AND (exclusive OR {})) RETURNING 1; COMMIT;",
-                text(id),
-                text(id),
-                text(&lease),
-                text(id),
-                exclusive,
-                text(id),
-                exclusive
-            ))?;
-            if result.trim() == "1" {
-                return Ok(Self {
-                    id: lease,
-                    repo: id.into(),
-                    scoped_warm: false,
-                });
-            }
+        let deadline = started + remaining.min(Duration::from_secs(5));
+        let query = format!(
+            "BEGIN; DO $body$ BEGIN PERFORM 1 FROM repositories WHERE id={}::uuid FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'repository unavailable'; END IF; DELETE FROM repository_leases WHERE repo_id={}::uuid AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,{}::uuid,{},clock_timestamp()+interval '{lifetime} seconds' WHERE NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={}::uuid AND (exclusive OR {})) RETURNING 1; COMMIT;",
+            text(id),
+            text(id),
+            text(&lease),
+            text(id),
+            exclusive,
+            text(id),
+            exclusive
+        );
+        while Instant::now() < deadline {
+            // Own a streamed RETURNING row through COMMIT and pool reset.
+            // A late or failed acknowledgment must still run bounded cleanup.
+            let mut acquired = None;
+            let result = metrics::measure(Metric::Dependency(Dependency::Sql), || {
+                database::session_rows(&[(&query, None)], Some(deadline), |row| {
+                    if row != "1" || acquired.is_some() {
+                        return Err(invalid("invalid repository lease receipt"));
+                    }
+                    acquired = Some(Self {
+                        id: lease.clone(),
+                        repo: id.into(),
+                        scoped_warm: false,
+                    });
+                    Ok(())
+                })
+            });
             if Instant::now() >= deadline {
-                return Err(invalid(
-                    "repository busy; retry after active requests or crashed leases expire",
-                ));
+                break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            result?;
+            process::check_operation()?;
+            if let Some(barrier) = acquired {
+                return Ok(barrier);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
+        Err(invalid(
+            "repository busy; retry after active requests or crashed leases expire",
+        ))
     }
 
     /// Only for a combined lease + source authority query. Scoped warm holds
@@ -162,8 +183,8 @@ impl Drop for Barrier {
                 ))
             })
         });
-        if released.is_err() && !metrics::service_event(metrics::ServiceEvent::LeaseReleaseFailed) {
-            eprintln!("repository lease release failed; expiry will recover it");
+        if released.is_err() {
+            metrics::service_event(metrics::ServiceEvent::LeaseReleaseFailed);
         }
     }
 }

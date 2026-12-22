@@ -327,6 +327,8 @@ impl CpuJobs {
             io,
             budget: CapacityBudget::new(bytes),
             permit: Arc::new(permit),
+            #[cfg(test)]
+            submitted: None,
         }))
     }
 }
@@ -338,6 +340,8 @@ pub struct CpuAdmission<'a> {
     io: IoControl,
     budget: CapacityBudget,
     permit: Arc<process::Permit>,
+    #[cfg(test)]
+    submitted: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl CpuAdmission<'_> {
@@ -380,6 +384,10 @@ impl CpuAdmission<'_> {
             Err(SubmitError::Full) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        #[cfg(test)]
+        if let Some(submitted) = self.submitted {
+            submitted.send(()).unwrap();
+        }
         loop {
             if operation.check().is_err() {
                 ticket.cancel();
@@ -683,16 +691,18 @@ mod tests {
             },
             executed: executed.clone(),
         };
+        let (submitted, submission) = mpsc::channel();
+        let mut queued = cpu.try_admit(operation.clone()).unwrap().unwrap();
+        queued.submitted = Some(submitted);
         let (returned, finished) = mpsc::channel();
         std::thread::scope(|scope| {
-            let queued_cpu = cpu.clone();
-            let queued_operation = operation.clone();
             let waiter = scope.spawn(move || {
-                returned
-                    .send(queued_cpu.try_run(queued_operation, job).is_err())
-                    .unwrap();
+                returned.send(queued.run(job).is_err()).unwrap();
             });
-            until(|| cpu.admitted() == 2);
+            // Admission precedes submit. Only the ticket proves that we are
+            // exercising queued cancellation while the sole worker is busy.
+            submission.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(cpu.admitted(), 2);
             operation.cancel();
             cleanup_started
                 .recv_timeout(Duration::from_secs(2))

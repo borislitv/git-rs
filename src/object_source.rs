@@ -16,7 +16,7 @@ use std::{cell::Cell, sync::Arc};
 
 const MAX_PACKS: usize = 4096;
 const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
-const SOURCE_METADATA_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const SOURCE_METADATA_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct Source {
@@ -241,10 +241,45 @@ impl Source {
     }
 }
 
+// Bytes can be returned before RangePackSet admits the parsed offsets. A
+// retry on the same immutable snapshot must not count that ordinal again.
+// This catalog bound is separate from the budget for actual live buffers.
+struct IndexUsage {
+    bytes: Cell<u64>,
+    seen: [Cell<u64>; MAX_PACKS.div_ceil(64)],
+}
+
+impl IndexUsage {
+    fn new() -> Self {
+        Self {
+            bytes: Cell::new(0),
+            seen: [const { Cell::new(0) }; MAX_PACKS.div_ceil(64)],
+        }
+    }
+
+    // Called after pack() has checked the ordinal against the held catalog.
+    fn next(&self, ordinal: usize, size: u64) -> Result<u64> {
+        if self.seen[ordinal / 64].get() & (1 << (ordinal % 64)) != 0 {
+            return Ok(self.bytes.get());
+        }
+        self.bytes
+            .get()
+            .checked_add(size)
+            .filter(|total| *total <= MAX_INDEX_BYTES)
+            .ok_or_else(|| invalid("source index working-set byte limit exceeded"))
+    }
+
+    fn record(&self, ordinal: usize, total: u64) {
+        let word = &self.seen[ordinal / 64];
+        word.set(word.get() | (1 << (ordinal % 64)));
+        self.bytes.set(total);
+    }
+}
+
 pub(crate) struct RangeStore {
     store: Store,
     cache: Arc<Cache>,
-    index_bytes: Cell<u64>,
+    indexes: IndexUsage,
     // Source holds outlive the provider's loaded indexes and decoded values.
     source: Arc<Source>,
 }
@@ -273,7 +308,7 @@ impl RangeStore {
                 source,
                 store,
                 cache,
-                index_bytes: Cell::new(0),
+                indexes: IndexUsage::new(),
             },
             &identity,
             control,
@@ -315,7 +350,7 @@ impl RangeStore {
                 source,
                 store,
                 cache,
-                index_bytes: Cell::new(0),
+                indexes: IndexUsage::new(),
             },
             identity,
             budget,
@@ -354,9 +389,10 @@ impl RangeStore {
             .get_or_load_controlled(&key, pack.pack_size.try_into()?, control, |output| {
                 self.store
                     .source_into(&pack.pack_key, &pack.pack_digest, output, control)?;
-                if crate::metrics::timing_details_enabled() {
-                    eprintln!("warm_dense_pack loaded_bytes={}", pack.pack_size);
-                }
+                crate::metrics::timing_details(format_args!(
+                    "warm_dense_pack loaded_bytes={}",
+                    pack.pack_size
+                ));
                 Ok(())
             })
     }
@@ -369,12 +405,7 @@ impl RangeStore {
         control.check()?;
         self.source.operation.check()?;
         let pack = self.pack(ordinal)?;
-        let next = self
-            .index_bytes
-            .get()
-            .checked_add(pack.idx_size)
-            .filter(|total| *total <= MAX_INDEX_BYTES)
-            .ok_or_else(|| invalid("source index working-set byte limit exceeded"))?;
+        let next = self.indexes.next(ordinal, pack.idx_size)?;
         let key = format!(
             "{}:{}:{}:{}",
             self.source.snapshot.id, pack.idx_key, pack.idx_digest, pack.idx_size
@@ -500,7 +531,7 @@ impl PackSource for RangeStore {
         )?;
         let parsed = input.and_then(|bytes| self.cache.index(&bytes));
         if parsed.is_some() {
-            self.index_bytes.set(next);
+            self.indexes.record(ordinal, next);
         }
         Ok(parsed)
     }
@@ -519,7 +550,7 @@ impl PackSource for RangeStore {
             control,
             budget,
         )?;
-        self.index_bytes.set(next);
+        self.indexes.record(ordinal, next);
         control.check()?;
         Ok(bytes)
     }
@@ -591,5 +622,27 @@ impl PackSource for RangeStore {
         }
         control.check()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexUsage, MAX_INDEX_BYTES, MAX_PACKS};
+
+    #[test]
+    fn index_retry_at_the_limit_does_not_spend_another_catalog_slot() {
+        let usage = IndexUsage::new();
+        let last = MAX_PACKS - 1;
+        let acquire = |ordinal, bytes| {
+            let total = usage.next(ordinal, bytes).unwrap();
+            usage.record(ordinal, total);
+            total
+        };
+        acquire(0, 110 << 20);
+        acquire(last, 12 << 20);
+        assert_eq!(acquire(last, 12 << 20), 122 << 20);
+        assert_eq!(acquire(64, 6 << 20), MAX_INDEX_BYTES);
+        assert_eq!(acquire(0, 110 << 20), MAX_INDEX_BYTES);
+        assert!(usage.next(63, 1).is_err());
     }
 }
