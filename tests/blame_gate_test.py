@@ -698,6 +698,8 @@ class GateTests(unittest.TestCase):
                 return read(directory / path.name, *args, **kwargs)
             return read(path, *args, **kwargs)
 
+        blame = ["/usr/bin/python3", "-B", str(gate.ROOT / "tests/blame_gate.py"), "cleanup"]
+        runtime_argv = blame
         for fault in ({}, {"InvocationID": "b" * 32}, {"RuntimeMaxUSec": "16min"},
                       {"TimeoutStopUSec": "41s"}, {"ExecStopPost": ""}, {"KillMode": "process"},
                       {"Slice": "unrelated.slice"}):
@@ -719,6 +721,23 @@ class GateTests(unittest.TestCase):
                         gate.verify_unit(unit, slice_name)
                 else:
                     self.assertEqual(gate.verify_unit(unit, slice_name), token)
+
+        prep = [*blame, "--prep-token", "c" * 32]
+        images = [*blame[:2], str(gate.ROOT / "tests/blame_images.py"), "cleanup", "--slice", slice_name]
+        for expected in (blame, prep, images):
+            command = " ".join([Path(expected[2]).name, *expected[3:]])
+            for runtime_argv in (blame, prep, images, prep[:-1] + ["d" * 32],
+                                 prep[:4] + [" ".join(prep[4:])], images + ["--slice", slice_name]):
+                # Even a matching display cannot attest another argv or owner.
+                props = dict(base, ExecStopPost=" ".join(expected))
+                with self.subTest(expected=expected, actual=runtime_argv), \
+                        patch.dict(os.environ, {"INVOCATION_ID": token}), \
+                        patch.object(gate, "output", side_effect=external), patch.object(Path, "read_text", read_host):
+                    if runtime_argv == expected:
+                        self.assertEqual(gate.verify_unit(unit, slice_name, command), token)
+                    else:
+                        with self.assertRaises(ValueError):
+                            gate.verify_unit(unit, slice_name, command)
 
         runtime_cleanup = "runtime_exec.py cleanup --unit " + unit + " --slice " + slice_name
         for selection, profile, accepted in (

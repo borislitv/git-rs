@@ -52,6 +52,47 @@ test('public build physically excludes local evidence, tests and source tooling'
   assert.throws(() => buildSite({ output }), /EEXIST/);
 });
 
+test('companion must match the current locale, pin and graph builder before output is created', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-rs-atlas-graph-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const graphPath = path.join(root, 'graph');
+  fs.mkdirSync(path.join(graphPath, 'licenses'), { recursive: true });
+  const source = (name) => fs.readFileSync(path.join(__dirname, '..', name));
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const pin = JSON.parse(source('archify-pin.json'));
+  function artifact(name) {
+    const bytes = Buffer.from(`fixture: ${name}`);
+    fs.writeFileSync(path.join(graphPath, name), bytes);
+    return { name, sha256: digest(bytes) };
+  }
+  const graph = {
+    format: 'git-rs-archify-build/v1', revision: pin.source.revision,
+    source: { sha256: digest(source('graphs/git-rs.source.json')) },
+    tool: { packageTreeSha256: pin.packageTreeSha256 },
+    builder: { sha256: digest(source('build-graph.cjs')) },
+    pin: { sha256: digest(source('archify-pin.json')) },
+    locale: { language: 'ru', keys: pin.localeKeys, sha256: pin.localeSha256 },
+    checks: { finalize: 'pass', staticOfflineAudit: 'pass' },
+    html: artifact('git-rs.html'),
+    licenses: pin.licenses.map((name) => artifact(`licenses/${path.basename(name)}`)),
+  };
+  const manifest = path.join(graphPath, 'manifest.json');
+  const output = path.join(root, 'site');
+  for (const [field, key, value] of [
+    ['locale', 'language', 'en'], ['locale', 'keys', pin.localeKeys - 1],
+    ['locale', 'sha256', digest('previous locale')], ['pin', 'sha256', digest('previous pin')],
+    ['builder', 'sha256', digest('previous builder')],
+  ]) {
+    const stale = { ...graph, [field]: { ...graph[field], [key]: value } };
+    fs.writeFileSync(manifest, JSON.stringify(stale));
+    assert.throws(() => buildSite({ output, graphPath }), /current authored-source build/);
+    assert.equal(fs.existsSync(output), false);
+  }
+  fs.writeFileSync(manifest, JSON.stringify(graph));
+  assert.equal(buildSite({ output, graphPath }).archifyCompanion, true);
+  assert.equal(fs.readFileSync(path.join(output, 'graphs/git-rs.html'), 'utf8'), 'fixture: git-rs.html');
+});
+
 test('local evidence is explicit, inert text and absent from build metadata paths', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-rs-atlas-local-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

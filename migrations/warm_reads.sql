@@ -1,4 +1,4 @@
--- Additive capability of source schema 2, installed under the metadata lock.
+-- Installed under the metadata lock, after the effective access view.
 -- Non-owner logins get worker access only by GRANT.
 CREATE TABLE IF NOT EXISTS git_rs.warm_targets (
     worker name NOT NULL,
@@ -38,9 +38,9 @@ SELECT r.id AS repo_id, r.generation, r.storage_epoch, w.principal, f.name AS br
 FROM git_rs.warm_repositories w
 -- '*' is reserved to the worker binding. '/' remains an exact slug.
 JOIN git_rs.repositories r ON (w.slug='*' OR r.slug=w.slug)
-JOIN git_rs.permissions p ON p.repo_id=r.id AND p.principal=w.principal
 JOIN git_rs.refs f ON f.repo_id=r.id AND substring(f.name FOR 11)=decode('726566732f68656164732f','hex')
-WHERE w.worker=session_user;
+WHERE w.worker=session_user AND w.principal <> 'anonymous:'
+    AND EXISTS (SELECT FROM git_rs.permissions p WHERE p.repo_id=r.id AND p.principal=w.principal);
 REVOKE ALL ON git_rs.warm_repository_heads FROM PUBLIC;
 
 CREATE OR REPLACE VIEW git_rs.warm_live_scope AS
@@ -50,9 +50,9 @@ JOIN git_rs.repository_leases l ON l.id=h.lease_id
 JOIN git_rs.warm_targets t ON t.worker=h.worker AND t.slot=h.slot AND t.repo_id=l.repo_id
     AND t.principal=h.principal AND t.branch=h.branch AND t.path=h.path
 JOIN git_rs.repositories r ON r.id=l.repo_id
-JOIN git_rs.permissions p ON p.repo_id=r.id AND p.principal=h.principal
 JOIN git_rs.refs f ON f.repo_id=r.id AND f.name=h.branch
 WHERE h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp()
+    AND EXISTS (SELECT FROM git_rs.permissions p WHERE p.repo_id=r.id AND p.principal=h.principal)
 UNION ALL
 SELECT l.id,l.repo_id,s.generation,s.storage_epoch,h.principal,h.branch,h.path,s.oid
 FROM git_rs.warm_reader_holds h
@@ -80,9 +80,9 @@ BEGIN
     SELECT id INTO locked FROM git_rs.repositories WHERE id=wanted FOR UPDATE SKIP LOCKED;
     IF NOT FOUND THEN RETURN NULL; END IF;
     SELECT t.* INTO target FROM git_rs.warm_targets t
-    JOIN git_rs.permissions p ON p.repo_id=t.repo_id AND p.principal=t.principal
     JOIN git_rs.refs f ON f.repo_id=t.repo_id AND f.name=t.branch
-    WHERE t.worker=session_user AND t.slot=p_slot AND t.repo_id=locked;
+    WHERE t.worker=session_user AND t.slot=p_slot AND t.repo_id=locked
+        AND EXISTS (SELECT FROM git_rs.permissions p WHERE p.repo_id=t.repo_id AND p.principal=t.principal);
     IF NOT FOUND THEN RETURN NULL; END IF;
     IF EXISTS (SELECT 1 FROM git_rs.repository_leases l WHERE l.repo_id=locked
         AND l.exclusive AND l.expires_at>clock_timestamp()) OR EXISTS (

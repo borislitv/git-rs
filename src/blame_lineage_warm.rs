@@ -8,7 +8,7 @@ use crate::{
             Environment,
             segments::{Parent, Parents},
         },
-        lineage::Store,
+        lineage::{BundleRead, Store},
     },
     invalid,
     metadata::warm::{Head, Target},
@@ -216,6 +216,7 @@ pub(super) fn build(
     let mut local = None;
     let mut shared: Option<SharedCatalog> = None;
     let mut cursor = head.tip.0;
+    let mut repair = None;
     let mut schedule = Schedule::new(limits);
     let mut fresh = 0usize;
     let mut reused = 0usize;
@@ -236,7 +237,23 @@ pub(super) fn build(
             };
             let source = &held.source;
             let store = Store::new(env, source, &held.principal, path)?;
-            let base = if cursor == ROOT { None } else { store.bundle(&cursor, &budget, &control)? };
+            let base = if cursor == ROOT {
+                None
+            } else {
+                match store.bundle(&cursor, &budget, &control)? {
+                    BundleRead::Complete(base) => Some(base),
+                    BundleRead::Gap { prefix, steps, next } if cursor == head.tip.0 && repair.is_none() => {
+                        // A ready immutable tip cannot be claimed again. Keep
+                        // its original frames and rebuild only the missing key.
+                        repair = Some((next, prefix.as_slice().len()));
+                        wire = prefix;
+                        reused = steps;
+                        cursor = next;
+                        return Ok(Progress::Next);
+                    }
+                    BundleRead::Gap { .. } | BundleRead::Miss => None,
+                }
+            };
             if cursor == ROOT || base.is_some() {
                 if cursor == head.tip.0 {
                     // The ordered chain of writer proofs already covers this immutable target.
@@ -254,7 +271,20 @@ pub(super) fn build(
                 drop(shared.take());
                 let session = session(env, source, &budget, &control)?;
                 let len = store.render(&session, head.tip.0, wire.as_slice(), &budget, &control)?.len();
-                store.publish(&head.tip.0, &wire.as_slice()[..publish_len], &control)?;
+                let (publish_id, start) = repair.unwrap_or((head.tip.0, 0));
+                if repair.is_some() {
+                    if cursor == publish_id {
+                        // Another worker filled the gap before this quantum.
+                        return Ok(Progress::Done);
+                    }
+                    // Flatten the continuation to stay within the depth bound
+                    // even when the retained prefix already has seven layers.
+                    publish_len = wire.as_slice().len();
+                    // The new root must also pass standalone physical replay.
+                    store.render(&session, publish_id, &wire.as_slice()[start..], &budget, &control)?;
+                }
+                store.publish(&publish_id, &wire.as_slice()[start..publish_len], &control)?;
+                let publish_len = publish_len - start;
                 eprintln!("lineage_ready fresh={fresh} reused={reused} index_bytes={publish_len} porcelain_bytes={len}");
                 return Ok(Progress::Done);
             }

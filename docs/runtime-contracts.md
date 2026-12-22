@@ -9,15 +9,19 @@ Verification consumes independently prepared inputs. The four image roles are:
   receive fixtures, role `runtime-fixture`.
 
 Host preparation and the external Python controller require Python 3.13 or newer.
-Archive readers use the standard library's non-caching stream mode with bounded
-PAX/GNU metadata; the pinned Ubuntu controller supplies that interpreter.
+The pinned Ubuntu controller supplies that interpreter. The runtime filesystem
+inventory (`docker export`) and Istio chart reader use the standard library's
+non-caching stream mode with bounded PAX/GNU metadata.
 
-`tests/blame_images.py` transfers them as one layer-deduplicated archive with the
+`tests/blame_images.py` transfers the four images in one layer-deduplicated archive with the
 full source revision, Dockerfile/archive hashes and immutable local image IDs.
-CI selects the artifact by its exact workflow/run/attempt. Loading validates archive
-descriptors/config identities before exporting the
-IDs. A mutable tag is never the identity recorded by a measured phase. Runtime,
-fixture and oracle roles must be distinct and revision-matched.
+CI selects the artifact by its exact workflow/run/attempt. The preparatory `load`
+step checks the size and digest of `images.tar`, then uses a seekable tar reader
+that caches member metadata. It bounds the selected manifest and index reads to
+64 KiB each and each image config to 1 MiB, validating image identities before
+import and checking them again before exporting the IDs. A mutable tag is never
+the identity recorded by a measured phase. Runtime, fixture and oracle roles
+must be distinct and revision-matched.
 
 The preparatory `build-inputs` target audits and fetches the locked sources. A
 separate job compiles the offline `build` target and transfers its image with the
@@ -201,7 +205,7 @@ no longer consume the node's container-runtime allowance. The kubeconfig is remo
 after its controller stops, including independent failure cleanup.
 
 The Istio bootstrap executes the actual migration hook with one serving replica,
-verifies schema v2 and waits for the hook pod to disappear, then enables both mesh
+verifies schema v3 and waits for the hook pod to disappear, then enables both mesh
 replicas without a redundant migration. Cold-restart checks explicitly stop both
 old replicas before starting two fresh ones; they do not claim rolling-upgrade
 availability. Authentication, image identity, mesh and lifecycle checks still

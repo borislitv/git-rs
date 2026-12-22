@@ -18,6 +18,7 @@ pub struct Control {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TestCheckpoint {
     Check,
+    TreeEntryScan,
     VectorRelocation { moved: usize, total: usize },
     HistoryHeaderCleanup { remaining: usize },
 }

@@ -93,14 +93,36 @@ def multipart_faults(f):
     f.cli("create", slug, "alice")
     source = f.base / "multipart-source"
     f.git(f.base, "init", "--initial-branch=main", source)
-    _, port = f.start("multipart-publisher")
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "large-bootstrap-v1"
+    try:
+        _, port = f.start("multipart-bootstrap")
+    finally:
+        del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
     url = f"http://127.0.0.1:{port}/{slug}.git"
     for ordinal in range(8):
+        if ordinal == 1:
+            f.stop("multipart-bootstrap")
+            _, port = f.start("multipart-publisher")
+            url = f"http://127.0.0.1:{port}/{slug}.git"
         (source / "data.txt").write_text(f"multipart synthetic generation {ordinal}\n")
         f.git(source, "add", ".")
         f.git(source, "commit", "-qm", f"Multipart generation {ordinal}")
         f.git(source, "push", url, "main")
     repo = f.sql("SELECT id FROM git_rs.repositories WHERE slug='maintenance/multipart'")
+    # Independent of the application's lookup view: the same original proof
+    # must remain usable in the new epoch, never move to the replacement pack.
+    def proof():
+        return f.sql(f"""
+            SELECT c.pack_key,c.operation_id,c.pack_digest,c.idx_digest
+            FROM git_rs.receive_closed_packs c JOIN git_rs.packs p USING(pack_key)
+            JOIN git_rs.operations o ON (o.id,o.repo_id,o.generation)=(p.operation_id,p.repo_id,p.generation)
+            JOIN git_rs.repositories r ON r.id=p.repo_id
+            WHERE r.id='{repo}' AND c.storage_epoch=r.storage_epoch AND c.validator=1 AND c.entries=3
+              AND (c.operation_id,c.native_hash,c.idx_key,c.pack_digest,c.idx_digest,c.pack_size,c.idx_size)
+                = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size)
+        """)
+    original = proof()
+    assert len(original.splitlines()) == 1
     job = f.sql(f"SELECT id FROM git_rs.maintenance_jobs WHERE repo_id='{repo}' AND kind='compact'")
     assert len(job.splitlines()) == 1
     f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE id='{job}'")
@@ -156,6 +178,8 @@ def multipart_faults(f):
         dispatch("multipart-recovery")
         assert f.sql(f"SELECT state,attempts,claim_generation FROM git_rs.maintenance_jobs WHERE id='{job}'") == "succeeded|4|4"
         assert f.sql(f"SELECT count(*) FROM git_rs.maintenance_operations WHERE job_id='{job}'") == "1"
+        assert f.sql(f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'") == "2"
+        assert proof() == original
         assert catalog_objects(f, "multipart-after", slug) == physical
         f.git(source, "clone", "--mirror", url, f.base / "multipart-restored.git")
         f.git(f.base / "multipart-restored.git", "fsck", "--strict", "--full")
@@ -163,6 +187,10 @@ def multipart_faults(f):
         assert pending_uploads(f, repo) == {(foreign_key, foreign_upload)}, "GC must abort retired unknown uploads and preserve unretired identities"
         assert all(f.s3("HEAD", key, ok=False).stdout == b"404" for key in output_keys)
         assert int(f.sql(f"SELECT count(*) FROM git_rs.retired_objects WHERE repo_id='{repo}' AND reason='orphan-intent'")) == len(output_keys)
+        assert int(f.sql(f"SELECT storage_epoch FROM git_rs.repositories WHERE id='{repo}'")) >= 2
+        assert proof() == original
+        f.git(source, "commit", "--allow-empty", "-qm", "ordinary update after maintenance")
+        f.git(source, "push", url, "main")
         f.results["multipart_crash_reconciliation"] = {"faults": 3, "durable_planned_keys": len(output_keys),
             "unknown_uploads_reclaimed": len(unknown_uploads), "unretired_upload_preserved": True,
             "successful_exact_attempt": 4, "all_catalog_objects_preserved": len(physical)}
@@ -226,9 +254,22 @@ def exercise(f):
         proxy = CommitGateway(int(f.env["PGPORT"]))
         gateway.arm("pause-get")
         proxy.arm("after", operation=b"SELECT maintenance_acquire(")
-        old, old_pod = worker(f, "old-worker", GIT_RS_S3_ENDPOINT=gateway.endpoint,
-                              PGPORT=str(proxy.server_address[1]))
-        assert gateway.reached.wait(30), "compaction did not acquire its source and reach GET"
+        # A nonempty one-row page must commit its cursor even when just the
+        # final scanner write costs more than the soft processing budget.
+        f.cli("create", "maintenance/scan-tail", "alice")
+        first = f.sql("SELECT id FROM git_rs.repositories ORDER BY id LIMIT 1")
+        f.sql("CREATE FUNCTION git_rs.delay_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ "
+              "BEGIN PERFORM pg_sleep(0.03); RETURN NEW; END $$; "
+              "CREATE TRIGGER delay_cursor BEFORE UPDATE ON git_rs.maintenance_scanner "
+              "FOR EACH ROW EXECUTE FUNCTION git_rs.delay_cursor()")
+        try:
+            old, old_pod = worker(f, "old-worker", GIT_RS_S3_ENDPOINT=gateway.endpoint,
+                                  PGPORT=str(proxy.server_address[1]), GIT_RS_MAINTENANCE_SCAN_BATCH="1",
+                                  GIT_RS_MAINTENANCE_SCAN_BUDGET_MILLIS="1")
+            assert gateway.reached.wait(30), "compaction did not acquire its source and reach GET"
+            assert f.sql("SELECT repository_cursor FROM git_rs.maintenance_scanner WHERE name='source'") == first
+        finally:
+            f.sql("DROP TRIGGER delay_cursor ON git_rs.maintenance_scanner; DROP FUNCTION git_rs.delay_cursor()")
         assert proxy.dropped.is_set(), "leadership acquisition COMMIT response was not intercepted"
         state = f.sql("SELECT claim_generation,leader_fence FROM git_rs.maintenance_jobs WHERE id='" + job + "'").split("|")
         generation, fence = map(int, state)
@@ -310,6 +351,15 @@ def exercise(f):
     queued = f.cli("cleanup", slug, "alice", "--wait", "1").stdout.decode().rstrip("\n").split("\t")
     assert queued[1:] == ["queued", ""], "a disabled worker cannot report deletion success"
     assert f.sql("SELECT state FROM git_rs.maintenance_jobs WHERE id='" + queued[0] + "'") == "queued"
+    jobs = "SELECT id FROM git_rs.maintenance_jobs ORDER BY id"
+    before = set(f.sql(jobs).splitlines())
+    for args in [("--wait", "0"), ("--wait", "301"), ("--wait", "abc"), ("--wait",)]:
+        assert f.cli("cleanup", slug, "alice", *args, ok=False).returncode
+    assert set(f.sql(jobs).splitlines()) == before, "invalid waits must not enqueue"
+    short = dict(f.env, GIT_RS_OPERATION_SECONDS="2")
+    receipt = f.cli("cleanup", slug, "alice", "--wait", "3", env=short).stdout.decode().rstrip("\n").split("\t")
+    assert receipt[1:] == ["queued", ""] and receipt[0] not in before
+    assert set(f.sql(jobs).splitlines()) == before | {receipt[0]}, "lost or duplicated durable receipt"
     f.results["requester_wait_does_not_cancel_durable_job"] = True
     multipart_faults(f)
 

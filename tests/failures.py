@@ -19,7 +19,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from integration import Fixture, ROOT, command, metric_value, wait_for
+from integration import Fixture, ROOT, command, metric_value, require_assertions, wait_for
 
 
 class OwnedGateway(socketserver.ThreadingMixIn):
@@ -167,6 +167,7 @@ class FaultGateway(OwnedGateway, http.server.HTTPServer):
             raise ValueError("fault gateway requires a plain HTTP origin without credentials or a path")
         self.mode = None
         self.pack_gets = 0
+        self.effects = set()
         self.lock = threading.Lock()
         self.reached = threading.Event()
         self.finished = threading.Event()
@@ -182,7 +183,12 @@ class FaultGateway(OwnedGateway, http.server.HTTPServer):
         self.finished.clear()
         with self.lock:
             self.pack_gets = 0
+            self.effects = set()
             self.mode = mode
+
+    def observed_keys(self, mode, method):
+        with self.lock:
+            return {key for fault, verb, key in self.effects if (fault, verb) == (mode, method)}
 
     def reset(self):
         with self.lock:
@@ -196,11 +202,13 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, status, body, headers=None):
+    def reply(self, status, body, headers=None, *, advertised_length=None):
         self.send_response(status)
         # HEAD describes the upstream object's body without transmitting it.
         # Replacing its length with the empty forwarded body changes metadata.
-        length = headers.get("Content-Length", str(len(body))) if headers and self.command == "HEAD" else str(len(body))
+        length = len(body) if advertised_length is None else advertised_length
+        if headers and self.command == "HEAD":
+            length = headers.get("Content-Length", length)
         self.send_header("Content-Length", length)
         self.send_header("Connection", "close")
         for key in ("Content-Range", "ETag", "Content-Type", "Content-Encoding"):
@@ -234,6 +242,7 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
             raise EOFError
         with self.server.lock:
             mode = self.server.mode
+            effects = self.server.effects  # A late reply cannot satisfy a later arm().
             if mode == "pause-first-get" and self.command == "GET" and self.path.endswith(".pack"):
                 self.server.mode = None
                 mode = "pause-get"
@@ -242,6 +251,12 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
                 mode = "pause-put"
         target = urlsplit(self.path)
         query = parse_qs(target.query, keep_blank_values=True)
+        def observe():
+            # Path-style S3: /bucket/object-key. Only record the actual branch,
+            # not a request that failed while waiting for the provider.
+            with self.server.lock:
+                effects.add((mode, self.command, target.path.split("/", 2)[2]))
+
         complete = self.command == "POST" and "uploadId" in query
         pack_get = self.command == "GET" and self.path.endswith(".pack")
         second_pack = False
@@ -261,6 +276,8 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
         if self.server.stopping.is_set():
             return
         if mode == "delete-fail" and self.command == "DELETE":
+            if not query:
+                observe()
             self.reply(503, b"injected DELETE failure\n")
             return
         if mode == "multipart-complete-error" and complete:
@@ -307,13 +324,19 @@ class FaultHandler(http.server.BaseHTTPRequestHandler):
             # for later reads. A checksum on just the first pass cannot catch it.
             self.server.reset()
             self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
-        elif mode == "corrupt-get" and pack_get and status in (200, 206):
-            self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
-        elif mode == "oversize-get" and pack_get and status in (200, 206):
-            self.reply(status, data + b"unexpected excess bytes", headers)
-        elif mode == "short-get" and pack_get and status in (200, 206):
-            self.reply(status, data[:-1], headers)
+        elif mode in ("corrupt-get", "oversize-get", "short-get") and pack_get and status in (200, 206):
+            if not data or int(headers.get("Content-Length", len(data))) != len(data):
+                raise ValueError("pack fault requires a complete nonempty upstream body")
+            observe()
+            if mode == "corrupt-get":
+                self.reply(status, data[:-1] + bytes([data[-1] ^ 1]), headers)
+            elif mode == "oversize-get":
+                self.reply(status, data + b"unexpected excess bytes", headers)
+            else:
+                self.reply(status, data[:-1], headers, advertised_length=len(data))
         else:
+            if mode == "observe-delete" and self.command == "DELETE" and not query and 200 <= status < 300:
+                observe()
             self.reply(status, data, headers)
 
     do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = forward
@@ -567,6 +590,9 @@ def paused_request(request, reached, release):
             assert not future.done(), "request left the gate before the concurrent operation returned"
         finally:
             release()
+        # Executor shutdown joins the worker but does not propagate its errors.
+        # Only reach this on normal context exit, preserving a foreground error.
+        future.result()
 
 
 @contextmanager
@@ -637,7 +663,9 @@ def reserved_receive(f, gateway):
         with paused_request(lambda: f.git(source, "push", url, "main"), gateway.reached, gateway.reset):
             assert f.git(source, "push", url, "HEAD:refs/heads/extra", ok=False).returncode
             assert b"refs/heads/main" in f.git(source, "ls-remote", url).stdout
-        assert b"refs/heads/extra" not in f.git(source, "ls-remote", url).stdout
+        refs = f.git(source, "ls-remote", url).stdout
+        assert b"refs/heads/extra" not in refs
+        assert f.git(source, "rev-parse", "HEAD").stdout.strip() + b"\trefs/heads/main\n" in refs
     # Only a sized large reader may add an owner. An unsized large installation
     # and a baseline one both retain the configured single shared slot.
     for profile in ("large-v1", "baseline-v1"):
@@ -767,7 +795,7 @@ def concurrent_reads(f, gateway, commits, writer_port):
         assert b"PACK" not in want(current)
         assert want(new_tip).startswith(b"0008NAK\nPACK")
 
-        revoke = ("DELETE FROM git_rs.permissions WHERE principal='snapshot-reader' "
+        revoke = ("DELETE FROM git_rs.acl_grants WHERE principal='snapshot-reader' "
                   "AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/snapshots')")
         gateway.arm("pause-get")
         with paused_request(lambda: f.cli("history", slug, "snapshot-reader", ok=False),
@@ -932,7 +960,7 @@ def backup_authority_test(f, gateway):
                              "--output", destination, ok=False)
         try:
             assert gateway.reached.wait(10), "backup did not reach its physical source GET"
-            f.sql("DELETE FROM git_rs.permissions WHERE principal='backup-reader'")
+            f.sql("DELETE FROM git_rs.acl_grants WHERE principal='backup-reader'")
         finally:
             gateway.reset()
         result = backup.result(timeout=15)
@@ -1032,8 +1060,12 @@ def thread_spawn_pressure_test(f):
             environment = f.env
             url = f"http://127.0.0.1:{port}/team/project.git"
             if listener == "ssh":
+                # Git appends the host and remote command to the SSH client.
+                # Only the fixed bridge argv belongs to the backend CLI.
+                bridge = f.base / "thread-pressure-bridge"
+                f.write_bridge(bridge, f.socket(name))
                 environment = dict(f.env, GIT_SSH_VARIANT="simple",
-                    GIT_SSH_COMMAND=shlex.join(f.bridge_command(f.socket(name))),
+                    GIT_SSH_COMMAND=shlex.quote(str(bridge)),
                     SSH_ORIGINAL_COMMAND="git-upload-pack 'team/project.git'")
                 url = "fixture.invalid:team/project.git"
             assert f.git(f.base, "ls-remote", url, env=environment).stdout == b""
@@ -1093,6 +1125,8 @@ def exercise(f):
         standalone_orphan_race_test(f, gateway, source, url, faulty_url)
 
         print("integrity, size limits and recovery from failed downloads", flush=True)
+        packs = set(f.sql("SELECT pack_key FROM git_rs.packs WHERE repo_id="
+                          "(SELECT id FROM git_rs.repositories WHERE slug='team/project')").splitlines())
         for cache_bytes in ["0", "8192"]:
             for mode in ["corrupt-get", "oversize-get", "short-get"]:
                 f.env["GIT_RS_CACHE_BYTES"] = cache_bytes
@@ -1101,8 +1135,11 @@ def exercise(f):
                 download_url = f"http://127.0.0.1:{download_port}/team/project.git"
                 gateway.arm(mode)
                 failed = f.base / f"invalid-download-{cache_bytes}-{mode}"
-                assert f.git(source, "clone", download_url, failed, ok=False).returncode, (cache_bytes, mode)
-                gateway.reset()
+                try:
+                    assert f.git(source, "clone", download_url, failed, ok=False).returncode, (cache_bytes, mode)
+                    assert gateway.observed_keys(mode, "GET") & packs, (cache_bytes, mode, "missing injection")
+                finally:
+                    gateway.reset()
                 recovered = f.base / f"recovered-download-{cache_bytes}-{mode}"
                 f.git(source, "clone", download_url, recovered)
                 f.git(recovered, "fsck", "--strict", "--full")
@@ -1138,13 +1175,31 @@ def exercise(f):
                 gateway.reset()
             assert reader.result().stdout == before
         wait_for(lambda: f.sql("SELECT count(*) FROM git_rs.repository_leases") == "0", "reader lease release")
-        gateway.arm("delete-fail")
+        def attempts():
+            rows = f.sql("SELECT object_key,delete_attempts FROM git_rs.retired_objects WHERE repo_id="
+                         "(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+            return {key: int(count) for key, count in (line.split("|") for line in rows.splitlines())}
+
         f.sql("UPDATE git_rs.retired_objects SET delete_after=clock_timestamp()")
-        _, code = f.cleanup("team/project", expected="retry")
-        assert code == "worker_failed", code
+        gateway.arm("delete-fail")
+        try:
+            _, code = f.cleanup("team/project", expected="retry")
+            assert code == "worker_failed", code
+            failed_attempts = attempts()
+            failed_keys = gateway.observed_keys("delete-fail", "DELETE") & failed_attempts.keys()
+            assert failed_keys, "no injected DELETE for a retired team/project key"
+        finally:
+            gateway.reset()
         assert int(f.sql("SELECT count(*) FROM git_rs.retired_objects")) >= 1
-        gateway.reset()
-        f.cleanup("team/project")
+        gateway.arm("observe-delete")
+        try:
+            f.cleanup("team/project")
+            retried = gateway.observed_keys("observe-delete", "DELETE")
+            confirmed = attempts()
+            assert failed_keys <= retried, (failed_keys, retried)
+            assert all(confirmed[key] > failed_attempts[key] for key in failed_keys)
+        finally:
+            gateway.reset()
         assert int(f.sql("SELECT count(*) FROM git_rs.retired_objects")) >= 2, "retired identities remain permanent"
         assert f.git(source, "ls-remote", url).stdout == before
         f.results["reader_fencing_and_delete_retry"] = "passed"
@@ -1221,12 +1276,13 @@ def exercise(f):
             commits.close()
         f.results["unknown_commit_confirmation_and_rollback"] = "passed"
         truncation_lease_test(f, source, url)
-        f.record_memory()
+        f.record_memory(phase="failures", required=("normal", "faults"))
     finally:
         gateway.close()
 
 
 def main():
+    require_assertions()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provision", action="store_true")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/git-rs")
@@ -1252,7 +1308,6 @@ def main():
             fixture.setup(args.provision)
             exercise(fixture)
             fixture.results["status"] = "passed"
-            print(json.dumps({"status": "passed", **fixture.results}, indent=2))
         except Exception:
             for path in Path(directory).glob("*.log"):
                 print(path.name, path.read_text()[-8000:])
@@ -1262,6 +1317,7 @@ def main():
                 fixture.close()
             finally:
                 (Path(directory) / "report.json").write_text(json.dumps(fixture.results, indent=2) + "\n")
+    print(json.dumps(fixture.results, indent=2))
 
 
 if __name__ == "__main__":

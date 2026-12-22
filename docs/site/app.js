@@ -391,6 +391,11 @@
   const clearButton = byId('clear-evidence');
   const status = byId('evidence-status');
   const evidence = byId('evidence-content');
+  const localBuild = Boolean(globalThis.GIT_RS_LOCAL_EVIDENCE);
+  function discardBundledProfile() {
+    delete globalThis.GIT_RS_LOCAL_EVIDENCE;
+    byId('local-profile-notice').hidden = true;
+  }
   let importGeneration = 0;
   const hasMeasurement = (item) => numericFields.some((field) => item[field] !== null)
     || item.hotspots.length > 0 || item.elapsed_spans.length > 0;
@@ -556,6 +561,7 @@
       try { parsed = JSON.parse(contents); }
       catch { throw new Error('Файл не является корректным JSON.'); }
       const items = validateEvidence(parsed);
+      discardBundledProfile();
       evidenceItems = items;
       renderEvidence(items);
       renderFlow();
@@ -577,14 +583,14 @@
     renderEvidence([]);
     renderFlow();
     clearButton.disabled = true;
-    byId('local-profile-notice').hidden = true;
-    byId('deployment-scope').textContent = globalThis.GIT_RS_LOCAL_EVIDENCE
+    discardBundledProfile();
+    byId('deployment-scope').textContent = localBuild
       ? 'Локальная сборка · evidence очищено' : 'Исходники · без измерений';
     status.classList.remove('error');
     status.textContent = 'Локальные evidence очищены из интерфейса. Файл на диске не изменён.';
   });
   renderEvidence([]);
-  if (globalThis.GIT_RS_LOCAL_EVIDENCE) {
+  if (localBuild) {
     try {
       evidenceItems = validateEvidence(globalThis.GIT_RS_LOCAL_EVIDENCE);
       renderEvidence(evidenceItems);

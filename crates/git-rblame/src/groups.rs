@@ -19,6 +19,39 @@ fn positive(s: Option<&str>) -> Result<usize> {
         .ok_or(BAD)
 }
 
+// NativeRootV1 emits the full signature pair for every group. Keep values
+// opaque (including empty names and non-UTF-8 subjects), but require framing.
+fn metadata_author<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let author = line(input)?.strip_prefix(b"author ").ok_or(BAD)?;
+    for prefix in [
+        b"author-mail ".as_slice(),
+        b"author-time ",
+        b"author-tz ",
+        b"committer ",
+        b"committer-mail ",
+        b"committer-time ",
+        b"committer-tz ",
+        b"summary ",
+    ] {
+        let value = line(input)?.strip_prefix(prefix).ok_or(BAD)?;
+        if value.is_empty() && prefix != b"committer " {
+            return Err(BAD);
+        }
+    }
+    let mut filename = line(input)?;
+    if let Some(previous) = filename.strip_prefix(b"previous ") {
+        let (id, path) = previous.split_at_checked(40).ok_or(BAD)?;
+        if !id.iter().all(u8::is_ascii_hexdigit) || !path.starts_with(b" ") || path.len() == 1 {
+            return Err(BAD);
+        }
+        filename = line(input)?;
+    }
+    if filename.strip_prefix(b"filename ").ok_or(BAD)?.is_empty() {
+        return Err(BAD);
+    }
+    Ok(author)
+}
+
 /// Verify gzip completion, blob binding and contiguous coverage before the
 /// caller writes anything. Never concatenate a partial answer with fallback.
 pub fn render(
@@ -82,8 +115,7 @@ pub fn render(
             return Err(BAD);
         }
         let start = input;
-        let author = line(&mut input)?.strip_prefix(b"author ").ok_or(BAD)?;
-        while !line(&mut input)?.starts_with(b"filename ") {}
+        let author = metadata_author(&mut input)?;
         let metadata = &start[..start.len() - input.len()];
         let stop = end.min(last);
         for n in next..=stop {
@@ -124,16 +156,59 @@ pub fn render(
 mod tests {
     use super::*;
 
-    #[test]
-    fn reject_incomplete_or_unbound_response() {
-        let id = "a".repeat(40);
-        let group = format!("{id} 1 1 2\nauthor Test\nfilename f\nend\n");
+    const FIELDS: &str = "author Test\nauthor-mail <a@example.invalid>\nauthor-time 1\n\
+                          author-tz -0000\ncommitter C\ncommitter-mail <c@example.invalid>\n\
+                          committer-time 2\ncommitter-tz +0530\nsummary Sample\n";
+
+    fn response(id: &str, metadata: &str) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(group.as_bytes()).unwrap();
+        writeln!(encoder, "{id} 1 1 2\n{metadata}end").unwrap();
         encoder
             .write_all(&openssl::sha::sha256(format!("{id}f\0x\ny\n").as_bytes()))
             .unwrap();
-        let wire = encoder.finish().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn require_complete_ordered_metadata_before_rendering() {
+        let id = "a".repeat(40);
+        let options = Options {
+            porcelain: true,
+            ..Options::default()
+        };
+        let check = |fields: &str| render(&response(&id, fields), b"x\ny", &id, b"f", &options);
+        let valid = format!("{FIELDS}previous {id} old name\nfilename f\n");
+        let expected = format!("{id} 1 1 2\n{valid}\tx\n{id} 2 2\n{valid}\ty\n");
+        assert_eq!(check(&valid).unwrap(), expected.as_bytes());
+        assert_eq!(check("author Test\nfilename f\n"), Err(BAD));
+        for field in FIELDS.split_inclusive('\n') {
+            assert_eq!(check(&valid.replacen(field, "", 1)), Err(BAD));
+        }
+        let swapped = valid.replace(
+            "author-time 1\nauthor-tz -0000",
+            "author-tz -0000\nauthor-time 1",
+        );
+        assert_eq!(check(&swapped), Err(BAD));
+        assert_eq!(
+            check(&valid.replace("summary Sample", "summary ")),
+            Err(BAD)
+        );
+        let mut opaque: &[u8] = b"author \nauthor-mail <>\nauthor-time 0\nauthor-tz -0000\n\
+                                  committer \ncommitter-mail <>\ncommitter-time 0\n\
+                                  committer-tz +0000\nsummary \xff\nfilename f\n";
+        assert_eq!(metadata_author(&mut opaque).unwrap(), b"");
+        assert!(opaque.is_empty());
+        assert_eq!(
+            check(&format!("{FIELDS}previous short\nfilename f\n")),
+            Err(BAD)
+        );
+        assert_eq!(check(&format!("{FIELDS}filename \n")), Err(BAD));
+    }
+
+    #[test]
+    fn reject_incomplete_or_unbound_response() {
+        let id = "a".repeat(40);
+        let wire = response(&id, &format!("{FIELDS}filename f\n"));
         let check = |data: &[u8], blob: &[u8], path: &[u8]| {
             render(data, blob, &id, path, &Options::default())
         };

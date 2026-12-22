@@ -33,7 +33,9 @@ fn limits() -> Result<BuildLimits> {
     limits.validate()?;
     Ok(limits)
 }
-fn chunk_report(chunks: &[&[u8]], size: usize) -> Result<String> {
+fn chunk_report(chunks: &[&[u8]], size: usize, consumers: &mut usize) -> Result<String> {
+    // Count callback entry even if the final hold check rejects its result.
+    *consumers += 1;
     let mut digest = openssl::sha::Sha256::new();
     for chunk in chunks {
         for block in chunk.chunks(65536) {
@@ -46,8 +48,8 @@ fn chunk_report(chunks: &[&[u8]], size: usize) -> Result<String> {
         git_rs::protocol::hex(&digest.finish())
     ))
 }
-fn report(body: &CompleteArtifact) -> Result<String> {
-    body.with_chunks(|chunks| chunk_report(chunks, body.len()))
+fn report(body: &CompleteArtifact, consumers: &mut usize) -> Result<String> {
+    body.with_chunks(|chunks| chunk_report(chunks, body.len(), consumers))
 }
 fn derive(
     cache: &DerivedCache,
@@ -84,8 +86,8 @@ fn derive(
     })
 }
 
-fn report_checkpoint(body: &CompleteCheckpoint) -> Result<String> {
-    body.with_chunks(|chunks| chunk_report(chunks, body.len()))
+fn report_checkpoint(body: &CompleteCheckpoint, consumers: &mut usize) -> Result<String> {
+    body.with_chunks(|chunks| chunk_report(chunks, body.len(), consumers))
 }
 
 pub fn run() -> Result<()> {
@@ -229,23 +231,19 @@ pub fn run() -> Result<()> {
                     else {
                         return Ok("miss".into());
                     };
-                    let reply = report_checkpoint(&body)?;
+                    let reply = report_checkpoint(&body, &mut consumers)?;
                     versions.insert(name.to_string(), body.version().clone());
-                    consumers += 1;
                     if *action == "checkpoint-hold" {
                         checkpoints.insert(name.to_string(), body);
                     }
                     Ok(reply)
                 }
-                ["checkpoint-consume", name] => {
-                    let reply = report_checkpoint(
-                        checkpoints
-                            .get(*name)
-                            .ok_or_else(|| invalid("fixture checkpoint absent"))?,
-                    )?;
-                    consumers += 1;
-                    Ok(reply)
-                }
+                ["checkpoint-consume", name] => report_checkpoint(
+                    checkpoints
+                        .get(*name)
+                        .ok_or_else(|| invalid("fixture checkpoint absent"))?,
+                    &mut consumers,
+                ),
                 ["checkpoint-release", name] => {
                     checkpoints.remove(*name);
                     Ok("ok".into())
@@ -262,21 +260,17 @@ pub fn run() -> Result<()> {
                     else {
                         return Ok("miss".into());
                     };
-                    let value = report(&body)?;
-                    consumers += 1;
+                    let value = report(&body, &mut consumers)?;
                     if *action == "hold" {
                         held.insert(name.to_string(), body);
                     }
                     Ok(value)
                 }
-                ["consume", name] => {
-                    let value = report(
-                        held.get(*name)
-                            .ok_or_else(|| invalid("fixture body absent"))?,
-                    )?;
-                    consumers += 1;
-                    Ok(value)
-                }
+                ["consume", name] => report(
+                    held.get(*name)
+                        .ok_or_else(|| invalid("fixture body absent"))?,
+                    &mut consumers,
+                ),
                 ["release", name] => {
                     held.remove(*name);
                     Ok("ok".into())

@@ -1,6 +1,6 @@
 .PHONY: check preflight workspace-check core-source-check vendor-check cache-build cache-check blame-core-build blame-core-check blame-core-cleanup metadata integration receive upload history failures maintenance cache-matrix chart kubernetes istio image bench
 .PHONY: blame-gate-prepare blame-gate-check blame-gate-cleanup
-.PHONY: leader-dependency-build leader-dependency-check runtime-contracts-build vm-package
+.PHONY: runtime leader leader-dependency-build leader-dependency-check runtime-contracts-build vm-package
 .PHONY: istio-prepare
 
 HELM ?= helm
@@ -25,6 +25,7 @@ core-source-check:
 preflight: core-source-check
 	python3 -B tests/blame_gate_test.py
 	python3 -B tests/blame_images_test.py
+	python3 -B tests/release_test.py
 
 check: preflight workspace-check
 
@@ -38,12 +39,14 @@ workspace-check:
 	python3 -B tests/runtime_exec_test.py
 	python3 -B tests/kubernetes_processes_test.py
 	python3 -B tests/kubernetes_image_handoff_test.py
+	python3 -B tests/kubernetes_test.py
+	python3 -B tests/kubernetes_oracle_test.py
 	python3 -B tests/istio_artifacts_test.py
 	python3 -B tests/playground_test.py
 	python3 -B tests/metrics_freshness_test.py
 	python3 -B tests/cache_matrix_test.py
 	cargo fmt --all -- --check
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace --all-targets
 
 # Test the exact external checkout, never a copied application source subtree.
@@ -97,7 +100,7 @@ runtime-contracts-build:
 	python3 -B tests/runtime_gate.py export-contracts --target-dir "$${CARGO_TARGET_DIR:-target}" --destination "$${RUNTIME_CONTRACT_DIR:-.local/runtime-contracts}"
 
 # Run as root: the observer retains BPF/cgroup privileges and drops work to 10001.
-metadata integration receive upload history failures maintenance cache-matrix leader-dependency-check kubernetes istio:
+runtime metadata integration receive upload history failures maintenance cache-matrix leader leader-dependency-check kubernetes istio:
 	python3 -B tests/runtime_exec.py run --profile "$(RUNTIME_PROFILE)" --phase "$(if $(filter leader-dependency-check,$@),leader,$@)" --unit "$$RUNTIME_GATE_UNIT" --slice "$$RUNTIME_GATE_SLICE" --revision "$(SOURCE_REVISION)" --runtime-image "$(RUNTIME_IMAGE)" --fixture-image "$(RUNTIME_FIXTURE_IMAGE)" --oracle-image "$(ORACLE_IMAGE)" --target-dir "$${RUNTIME_CONTRACT_DIR:-.local/runtime-contracts}" --helm "$(HELM)" --istio-artifacts "$(ISTIO_ARTIFACTS)"
 
 chart:
@@ -116,4 +119,4 @@ vm-package:
 	python3 -B tools/vm-release.py --image "$(RUNTIME_IMAGE)" --directory "$(VM_PACKAGE_DIR)"
 
 bench:
-	cargo bench --bench cache
+	cargo bench --locked --bench cache

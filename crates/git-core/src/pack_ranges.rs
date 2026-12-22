@@ -121,6 +121,13 @@ pub struct PackedObject {
     pub(crate) entry: gix_pack::data::Entry,
     pub(crate) base: Option<ObjectId>,
     pub(crate) bytes: CapacityBuffer,
+    plan: DecodePlan,
+}
+
+impl PackedObject {
+    pub(crate) fn validate_transfer(&self, limits: ReadLimits) -> Result<()> {
+        self.plan.validate_transfer(limits)
+    }
 }
 
 /// A parsed index belongs to the exact immutable input, not a pack ordinal or
@@ -875,32 +882,79 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     pub fn packed_object(&self, id: &oid, control: &Control) -> Result<Option<PackedObject>> {
+        self.packed_with_bases(id, control, None)
+    }
+
+    fn packed_with_bases(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: Option<&crate::selection::ObjectSelection>,
+    ) -> Result<Option<PackedObject>> {
         drop(self.pending_read.take());
         let Some(location) = self.locate(id, control)? else {
             return Ok(None);
         };
-        self.prepare(
+        let mut chain = [None, None];
+        let plan = self.prepare(
             location,
             control,
             self.limits,
             &mut [None; 65],
             0,
             PlanUse::AuthenticatedCopy,
-            &mut [],
+            &mut chain,
         )?;
-        let frame = self.frame(location, control)?;
-        let bytes = self.authenticated_bytes(frame, control)?;
+        let [Some(root), parent] = chain else {
+            return Err(invalid("missing authenticated entry plan"));
+        };
+        if let (Some(output), Some(base)) = (output, &parent)
+            && !output.contains(&base.frame.id)
+        {
+            // This entry must be reconstructed from its physical chain. An
+            // unrelated first-match encoding won't participate in that read.
+            return Ok(None);
+        }
+        let bytes = self.authenticated_bytes(root.frame, control)?;
         let entry = gix_pack::data::Entry::from_bytes(
             bytes.as_slice(),
             location.offset,
             self.identity.object_hash,
         )?;
+        if entry != root.entry {
+            return Err(invalid("authenticated entry header changed"));
+        }
         let base = match entry.header {
             gix_pack::data::entry::Header::RefDelta { base_id } => Some(base_id),
-            gix_pack::data::entry::Header::OfsDelta { .. } => Some(
-                self.frame(self.base(location, &entry, control)?, control)?
-                    .id,
-            ),
+            gix_pack::data::entry::Header::OfsDelta { .. } => {
+                let base = parent.ok_or_else(|| invalid("missing authenticated base plan"))?;
+                // Output uses REF and the first encoding of each OID. Keep
+                // depth strictly decreasing along each substituted edge. Neither
+                // workspace component nor cumulative decode bytes may grow:
+                // compaction must preserve the ability to reconstruct the result.
+                // This permits equivalent duplicate deltas without splicing
+                // two physically valid chains into a cycle or a longer chain.
+                if location.pack != 0 {
+                    let winner = self
+                        .locate(&base.frame.id, control)?
+                        .ok_or_else(|| invalid("missing output delta base"))?;
+                    if winner != base.frame.location {
+                        let first = self.prepare(
+                            winner,
+                            control,
+                            self.limits,
+                            &mut [None; 65],
+                            0,
+                            PlanUse::AuthenticatedCopy,
+                            &mut [],
+                        )?;
+                        if !first.can_replace(base.plan) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Some(base.frame.id)
+            }
             _ => None,
         };
         control.check()?;
@@ -909,15 +963,28 @@ impl<S: PackSource> RangePackSet<S> {
             entry,
             base,
             bytes,
+            plan,
         }))
     }
 
     pub fn locate(&self, id: &oid, control: &Control) -> Result<Option<PackLocation>> {
+        self.locate_in(id, control, 0..self.source.pack_count())
+    }
+
+    fn locate_in(
+        &self,
+        id: &oid,
+        control: &Control,
+        packs: impl IntoIterator<Item = usize>,
+    ) -> Result<Option<PackLocation>> {
         control.check()?;
         if id.kind() != self.identity.object_hash {
             return Err(invalid("range-backed object hash format mismatch"));
         }
-        for pack in 0..self.source.pack_count() {
+        for pack in packs {
+            if pack >= self.source.pack_count() {
+                return Err(invalid("pack ordinal outside held catalog"));
+            }
             self.index(pack, control)?;
             let indexes = self.indexes.borrow();
             let index = indexes[pack].as_ref().expect("index was acquired");
@@ -991,9 +1058,7 @@ impl<S: PackSource> RangePackSet<S> {
         entry: &gix_pack::data::Entry,
         control: &Control,
     ) -> Result<(u64, u64)> {
-        let _workspace = self
-            .budget
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
+        let _workspace = self.runtime.inflate_workspace(control)?;
         let mut decoder = gix_zlib::Decompress::default();
         let mut output = [0; 32];
         let mut input = [0; 32 * 1024];
@@ -1216,7 +1281,7 @@ impl<S: PackSource> RangePackSet<S> {
         if length > max_compressed {
             return Err(invalid("range-backed physical entry byte limit exceeded"));
         }
-        let mut input = self.budget.buffer(length)?;
+        let mut input = self.runtime.required_buffer(length, control)?;
         input.resize_controlled(length, 0, control)?;
         self.source.read_exact(
             frame.location.pack,
@@ -1276,11 +1341,9 @@ impl<S: PackSource> RangePackSet<S> {
         if &actual != entry {
             return Err(invalid("immutable range-backed entry header changed"));
         }
-        let mut output = self.budget.buffer(size)?;
+        let mut output = self.runtime.required_buffer(size, control)?;
         output.resize_controlled(size, 0, control)?;
-        let _workspace = self
-            .budget
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
+        let _workspace = self.runtime.inflate_workspace(control)?;
         let header = usize::try_from(entry.data_offset - frame.location.offset)?;
         let (status, consumed, produced) = gix_zlib::Inflate::default().once_controlled(
             &input.as_slice()[header..],
@@ -1390,7 +1453,7 @@ impl<S: PackSource> RangePackSet<S> {
                 return Err(invalid("range-backed delta base size mismatch"));
             }
             let kind = base.header().kind;
-            let mut data = self.budget.buffer(size)?;
+            let mut data = self.runtime.required_buffer(size, control)?;
             data.resize_controlled(size, 0, control)?;
             gix_pack::data::delta::reconstruct_controlled(
                 base.as_slice(),
@@ -1567,9 +1630,22 @@ impl<S: PackSource> RangePackSet<S> {
     pub fn for_each_object(
         &self,
         control: &Control,
+        visit: impl FnMut(ObjectId) -> Result<()>,
+    ) -> Result<()> {
+        self.for_each_object_in(control, |_| true, visit)
+    }
+
+    pub(crate) fn for_each_object_in(
+        &self,
+        control: &Control,
+        include: impl Fn(usize) -> bool,
         mut visit: impl FnMut(ObjectId) -> Result<()>,
     ) -> Result<()> {
         for pack in 0..self.source.pack_count() {
+            control.check()?;
+            if !include(pack) {
+                continue;
+            }
             self.index(pack, control)?;
             let count = self.indexes.borrow()[pack]
                 .as_ref()
@@ -1593,6 +1669,86 @@ impl<S: PackSource> RangePackSet<S> {
 }
 
 impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
+    /// Only self-contained full/OFS bootstraps may be retained. Do not copy
+    /// their OIDs into a replacement: its hash may sort on either side of the
+    /// bootstrap, changing which physical base a new REF delta resolves to.
+    pub(crate) fn retained_copy(
+        &self,
+        id: &oid,
+        retained: &std::collections::BTreeSet<usize>,
+    ) -> Result<bool> {
+        if retained.is_empty() {
+            return Ok(false);
+        }
+        let Some(location) =
+            self.provider
+                .locate_in(id, &self.control, retained.iter().copied())?
+        else {
+            return Ok(false);
+        };
+        self.provider
+            .authenticate_pack(location.pack, &self.control)?;
+        // If dropping a duplicate changes the selected representation, an
+        // authenticated transfer-only chain cannot replace a readable object.
+        if let Some(previous) = self
+            .provider
+            .locate_in(id, &self.control, 0..location.pack)?
+        {
+            let next = self.provider.prepare(
+                location,
+                &self.control,
+                self.limits,
+                &mut [None; 65],
+                0,
+                PlanUse::Decode,
+                &mut [],
+            )?;
+            // A transfer-only descendant in another retained OFS pack may
+            // rely on the current winner when exported as REF. The new winner
+            // must still fit every substitution that was possible before.
+            if retained.len() > 1
+                && self
+                    .provider
+                    .locate_in(
+                        id,
+                        &self.control,
+                        retained.range(location.pack + 1..).copied(),
+                    )?
+                    .is_some()
+            {
+                let old = self.provider.prepare(
+                    previous,
+                    &self.control,
+                    self.limits,
+                    &mut [None; 65],
+                    0,
+                    PlanUse::AuthenticatedCopy,
+                    &mut [],
+                )?;
+                if !next.can_replace(old) {
+                    return Err(invalid("retained duplicate would increase delta cost"));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Search only the supplied held ordinals. A duplicate in an unrelated
+    /// pack must not hide a proven copy or inherit its proof.
+    pub fn in_authenticated_packs(
+        &self,
+        id: &oid,
+        packs: impl IntoIterator<Item = usize>,
+    ) -> Result<bool> {
+        let Some(location) = self.provider.locate_in(id, &self.control, packs)? else {
+            return Ok(false);
+        };
+        self.provider
+            .authenticate_pack(location.pack, &self.control)?;
+        self.control.check()?;
+        Ok(true)
+    }
+
     /// Check membership in a selected catalog pack after authenticating both
     /// the index lookup and the complete immutable pack. The selection must
     /// come from the held catalog; this alone says nothing about graph closure.
@@ -1619,6 +1775,14 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
         &self.identity
     }
     fn transfer_header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
+        self.transfer_header_with_limits(id, control, self.limits)
+    }
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        limits: ReadLimits,
+    ) -> Result<Option<gix_object::Header>> {
         // Never install a transfer-only plan as a pending decode or memo.
         drop(self.pending_read.take());
         let Some(location) = self.locate(id, control)? else {
@@ -1633,6 +1797,7 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
             PlanUse::TransferHeader,
             &mut [],
         )?;
+        plan.validate_transfer(limits)?;
         Ok(Some(plan.header))
     }
     fn header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
@@ -1709,6 +1874,14 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
     }
     fn packed_object(&self, id: &oid, control: &Control) -> Result<Option<PackedObject>> {
         self.packed_object(id, control)
+    }
+    fn packed_object_for_output(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: &crate::selection::ObjectSelection,
+    ) -> Result<Option<PackedObject>> {
+        self.packed_with_bases(id, control, Some(output))
     }
 }
 

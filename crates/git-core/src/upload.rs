@@ -277,13 +277,7 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
                     encode::delim_to_write(&mut *output)?;
                 }
                 encode::data_to_write(b"packfile\n", &mut *output)?;
-                self.send_pack(
-                    &request,
-                    common.as_slice(),
-                    boundaries.boundaries(),
-                    65_515,
-                    output,
-                )?;
+                self.send_pack(&request, common.as_slice(), &boundaries, 65_515, output)?;
                 complete = true;
             }
         }
@@ -397,6 +391,9 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         let mut request = Request::new(&self.snapshot)?;
         loop {
             let Some(packet) = wire.next(&self.snapshot, input)? else {
+                if !request.wants.as_slice().is_empty() {
+                    return Err(invalid("truncated upload want list"));
+                }
                 return Ok(());
             };
             if packet == PacketLineRef::Flush {
@@ -479,7 +476,7 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
                 return self.send_pack(
                     &request,
                     common.as_slice(),
-                    boundaries.boundaries(),
+                    &boundaries,
                     request.sideband,
                     output,
                 );
@@ -504,6 +501,11 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
 
     fn authorize(&self, request: &Request) -> Result<()> {
         if request.wants.as_slice().is_empty() {
+            // A v2 --negotiate-only round requests ACKs, never a pack. Its
+            // haves still pass through common() against the visible graph.
+            if request.wait_for_done && !request.done && !request.haves.as_slice().is_empty() {
+                return Ok(());
+            }
             return Err(invalid("fetch requires at least one want"));
         }
         for id in request.wants.as_slice() {
@@ -561,7 +563,7 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         &self,
         request: &Request,
         common: &[ObjectId],
-        boundaries: &[ObjectId],
+        boundaries: &shallow::Boundaries,
         sideband: usize,
         output: &mut impl Write,
     ) -> Result<()> {
@@ -570,26 +572,34 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             None,
             request.shallow.as_slice(),
         )?;
+        // A newly shallow merge cuts off *all* parents, including an old
+        // frontier that we just told the client to remove. Walk those commits
+        // explicitly so their missing ancestors also reach the output pack.
+        let roots = request
+            .wants
+            .as_slice()
+            .iter()
+            .chain(boundaries.unshallow())
+            .copied();
         let mut selection = self.snapshot.select_objects(
-            request.wants.as_slice().iter().copied(),
+            roots.clone(),
             Some(&excluded),
-            boundaries,
+            boundaries.boundaries(),
         )?;
         if request.include_tag {
-            let mut roots = ChargedVec::new(self.snapshot.capacity.clone(), MAX_REFS * 2)?;
-            for id in request.wants.as_slice() {
-                roots.push(*id, &self.snapshot.control)?;
-            }
+            let mut tags = ChargedVec::new(self.snapshot.capacity.clone(), MAX_REFS)?;
             for reference in self.refs.as_slice() {
                 if reference.peeled.is_some_and(|id| selection.contains(&id)) {
-                    roots.push(reference.id, &self.snapshot.control)?;
+                    tags.push(reference.id, &self.snapshot.control)?;
                 }
             }
-            selection = self.snapshot.select_objects(
-                roots.as_slice().iter().copied(),
-                Some(&excluded),
-                boundaries,
-            )?;
+            if !tags.as_slice().is_empty() {
+                selection = self.snapshot.select_objects(
+                    roots.chain(tags.as_slice().iter().copied()),
+                    Some(&excluded),
+                    boundaries.boundaries(),
+                )?;
+            }
         }
         if sideband == 0 {
             self.snapshot
@@ -643,6 +653,7 @@ struct Request {
     since: Option<i64>,
     relative: bool,
     include_tag: bool,
+    wait_for_done: bool,
     done: bool,
     sideband: usize,
     ack: Ack,
@@ -661,6 +672,7 @@ impl Request {
             since: None,
             relative: false,
             include_tag: false,
+            wait_for_done: false,
             done: false,
             sideband: 0,
             ack: Ack::Single,
@@ -687,12 +699,12 @@ impl Request {
             {
                 return Err(invalid("incompatible or duplicate deepen requests"));
             }
-            self.depth = Some(number(depth)?);
+            self.depth = Some(usize::try_from(number(depth, i32::MAX.into())?)?);
         } else if let Some(since) = line.strip_prefix(b"deepen-since ") {
             if self.depth.is_some() || self.since.is_some() {
                 return Err(invalid("incompatible or duplicate deepen-since request"));
             }
-            self.since = Some(i64::try_from(number(since)?)?);
+            self.since = Some(number(since, i64::MAX)?);
         } else if let Some(name) = line.strip_prefix(b"deepen-not ") {
             if self.depth.is_some() {
                 return Err(invalid("deepen-not cannot be combined with deepen"));
@@ -720,7 +732,8 @@ impl Request {
                 b"deepen-relative" if !self.relative => self.relative = true,
                 b"include-tag" if v2 && !self.include_tag => self.include_tag = true,
                 b"done" if v2 && !self.done => self.done = true,
-                b"thin-pack" | b"ofs-delta" | b"no-progress" | b"wait-for-done" if v2 => {}
+                b"wait-for-done" if v2 && !self.wait_for_done => self.wait_for_done = true,
+                b"thin-pack" | b"ofs-delta" | b"no-progress" if v2 => {}
                 _ => return Err(invalid("unsupported or misplaced upload argument")),
             }
         }
@@ -871,12 +884,12 @@ fn parse_id(bytes: &[u8]) -> Result<ObjectId> {
     }
     Ok(id)
 }
-fn number(bytes: &[u8]) -> Result<usize> {
+fn number(bytes: &[u8], max: i64) -> Result<i64> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return Err(invalid("invalid upload depth/timestamp"));
     }
-    let value = std::str::from_utf8(bytes)?.parse::<usize>()?;
-    if value == 0 || value > i32::MAX as usize {
+    let value = std::str::from_utf8(bytes)?.parse::<i64>()?;
+    if value == 0 || value > max {
         return Err(invalid("upload depth/timestamp out of range"));
     }
     Ok(value)

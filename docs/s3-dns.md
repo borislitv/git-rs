@@ -190,8 +190,11 @@ timeout 90s docker run --rm --network none --read-only --user 0:0 \
 ```
 
 Expected result: each range read returns `DATA`, and `hosts-dns-queries: 0`.
-To check failure sensitivity, temporarily bypass only the original-name hosts
-fast path in `SystemDns::resolve`, retaining the same fixture and async resolver.
+To check failure sensitivity in a separate comparison workspace, simulate a miss
+only in the original-name hosts check in `SystemDns::lookup_ips` in
+`src/system_dns.rs`: insert `addresses.clear();` immediately before
+`if addresses.is_empty()`. Keep `resolver.set_hosts`, the asynchronous
+`lookup_ip(hostname)` fallback, the S3 adapter and the fixture unchanged.
 The range read should fail after the five-second connect timeout with
 `S3 HTTP request failed`, and the peer should record a corresponding DNS query.
 A successful read with a nonzero counter must also fail the zero-query check.

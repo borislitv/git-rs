@@ -57,7 +57,7 @@ def wait_until(check, message, seconds=20):
 class Process:
     def __init__(self, fixture, env, name):
         self.log = (fixture.base / f"{name}.stderr").open("xb")
-        self.child = subprocess.Popen([fixture.process_binary], env=env, stdin=subprocess.PIPE,
+        self.child = subprocess.Popen([fixture.process_binary], env=env, cwd=fixture.base, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=self.log, start_new_session=True)
         self.lines = queue.Queue()
         self.thread = threading.Thread(target=self.read, daemon=True)
@@ -82,6 +82,15 @@ class Process:
     def ask(self, command):
         self.send(command)
         return self.receive()
+
+    def finish(self):
+        """Drain a healthy cost worker; close() remains the crash/failure fallback."""
+        try:
+            self.send("quit")
+            if self.child.wait(timeout=5) != 0:
+                raise AssertionError("cache fixture failed during shutdown")
+        finally:
+            self.close()
 
     def close(self):
         if self.child.poll() is None:
@@ -170,7 +179,15 @@ class Fixture:
         args = ["curl", "--disable", "--silent", "--show-error", "--fail", "--max-time", "5", "--config", "-", "--request", method]
         if data is not None:
             args += ["--upload-file", str(data)]
-        return run(args, data=config.encode(), ok=ok)
+        # All negative GETs, including the inherited artifact late-PUT probe,
+        # use curl's nonzero exit as evidence of deletion. Only 404 qualifies.
+        missing = method == "GET" and not ok
+        if missing:
+            args += ["--output", os.devnull, "--write-out", "%{http_code}"]
+        result = run(args, data=config.encode(), ok=ok)
+        if missing and (result.returncode != 22 or result.stdout != b"404"):
+            raise AssertionError(f"expected missing S3 object (404), got curl={result.returncode} HTTP={result.stdout[:3]!r}")
+        return result
 
     def environment(self, mode="same", **settings):
         env = dict(self.env, GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()))
@@ -297,6 +314,28 @@ class Fixture:
             locker.stdin.flush()
             assert process.receive() == "false", "renewal must check DB time after acquiring its row lock"
             assert locker.wait(timeout=5) == 0
+            # Delay only the directory write, after the last pre-write check.
+            # The server clock is the oracle; no race against lock_timeout.
+            self.sql(f"""CREATE FUNCTION git_rs_cache.delay_ready() RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE expiry timestamptz;
+                BEGIN
+                    SELECT lease_until INTO STRICT expiry FROM git_rs_cache.jobs
+                        WHERE namespace=NEW.namespace AND key_hash=NEW.key_hash;
+                    PERFORM pg_sleep_until(expiry + interval '10 milliseconds');
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER delay_ready AFTER INSERT ON git_rs_cache.directory FOR EACH ROW
+                    WHEN (NEW.namespace='{ns}'::uuid) EXECUTE FUNCTION git_rs_cache.delay_ready();""")
+            try:
+                assert process.ask("claim late") == "claimed"
+                failed = process.ask("publish late 32 65")
+                assert failed.startswith("error ") and "SQLSTATE P0001" in failed, failed
+                assert self.sql(f"SELECT count(*) FROM git_rs_cache.directory WHERE namespace='{ns}'") == "0"
+                assert self.sql("SELECT count(*) FROM git_rs_cache.payloads p JOIN git_rs_cache.jobs j "
+                                "ON j.namespace=p.namespace AND j.staged_payload=p.id "
+                                f"WHERE p.namespace='{ns}' AND p.state='staged' AND j.state='computing'") == "1"
+            finally:
+                self.sql("DROP TRIGGER delay_ready ON git_rs_cache.directory; DROP FUNCTION git_rs_cache.delay_ready()")
             self.results["cases"]["expiry_after_lock_wait"] = "passed"
         finally:
             if locker.poll() is None:
@@ -378,10 +417,16 @@ class Fixture:
             proxy.arm("git_rs_cache.publish_v4(", "commit")
             assert process.ask("publish publication 65536 74") == "true"
             assert proxy.hit.wait(timeout=5), "publication COMMIT fault did not fire"
-            self.assert_hit(process.ask("get publication"), 65536, 74)
+            original = self.assert_hit(process.ask("get publication"), 65536, 74)
             proxy.arm("SELECT p.body FROM", "truncate")
             assert process.ask("get publication") == "miss", "partial binary payload must not escape"
             assert proxy.hit.wait(timeout=5), "binary response fault did not fire"
+            assert self.assert_hit(process.ask("get publication"), 65536, 74) == original
+            # The truncated wire reply did not change storage. Damage the actual
+            # stored bytes before requiring a new claim and verified replacement.
+            self.sql("UPDATE git_rs_cache.payloads SET body=set_byte(body,0,get_byte(body,0) # 1) "
+                     f"WHERE namespace='{env['GIT_RS_CACHE_NAMESPACE']}' AND id='{original}'")
+            assert process.ask("get publication") == "miss", "stored corruption must not escape"
             assert process.ask("claim publication") == "claimed"
             assert process.ask("publish publication 65536 75") == "true"
             for _ in range(8):
@@ -408,6 +453,24 @@ class Fixture:
             proxy.release.set()
             for _ in range(3):
                 self.assert_hit(reader.ask("get deadline"), 65536, 76)
+            # Stall the positive DataRow on the *exit* check, after the callback.
+            # An entry-only delay could be caught by the next check even without
+            # enforcing the local validity of this reply.
+            held = self.process(dict(env, GIT_RS_CACHE_READ_SECONDS="2"), "late-read-hold")
+            payload = self.assert_hit(held.ask("hold deadline"), 65536, 76)
+            proxy.arm("SELECT EXISTS(SELECT 1 FROM git_rs_cache.read_holds", "stall", skip=1)
+            held.send("consume deadline")
+            assert proxy.hit.wait(timeout=5), "positive hold reply was not intercepted"
+            alive = ("SELECT count(*) FROM git_rs_cache.read_holds "
+                     f"WHERE namespace='{env['GIT_RS_CACHE_NAMESPACE']}' AND payload='{payload}' "
+                     "AND lease_until>clock_timestamp()")
+            assert self.sql(alive) == "1"
+            wait_until(lambda: self.sql(alive) == "0", "exit hold expired while reply in flight", seconds=4)
+            proxy.release.set()
+            assert held.receive(seconds=4).startswith("error "), "late positive exit fence exposed success"
+            assert held.ask("release deadline") == "ok"
+            assert self.assert_hit(held.ask("get deadline"), 65536, 76) == payload
+            held.close()
             writer.close()
             reader.close()
             self.results["cases"]["binary_payload_deadline_and_single_connection_pool_recovery"] = "passed"
@@ -427,7 +490,13 @@ class Fixture:
                 self.object_request("DELETE", "derived-test", object_key)
             else:
                 body = self.base / ("body-" + name)
-                body.write_bytes(bytes([84]) * (524289 if name == "oversized" else 524288))
+                stored = self.assert_stored_object(ns, object_key, bytes([83]) * 524288)
+                assert 0 < len(stored) < 524288, "expected a compressed S3 object"
+                if name == "corrupt":
+                    body.write_bytes(stored[:-1] + bytes([stored[-1] ^ 1]))
+                else:
+                    # Preserve a valid prefix so silently truncating the GET would pass verification.
+                    body.write_bytes(stored + bytes(524289 - len(stored)))
                 self.object_request("PUT", "derived-test", object_key, data=body)
             assert process.ask(f"get {name}") == "miss", f"{name} S3 bytes must never escape verification"
             assert process.ask(f"claim {name}") == "claimed"
@@ -442,6 +511,10 @@ class Fixture:
             process = self.process(env, "s3-expired-reader")
             assert process.ask("claim expiring") == "claimed"
             assert process.ask("publish expiring 524288 86") == "true"
+            original = self.assert_hit(process.ask("get expiring"), 524288, 86)
+            proxy.arm("GET", f"/derived-test/cache/{ns}/", "unavailable")
+            assert process.ask("get expiring") == "miss" and proxy.hit.is_set()
+            assert self.assert_hit(process.ask("get expiring"), 524288, 86) == original
             proxy.arm("GET", f"/derived-test/cache/{ns}/")
             process.send("get expiring")
             assert proxy.hit.wait(timeout=5)
@@ -449,6 +522,7 @@ class Fixture:
             proxy.release.set()
             reply = process.receive()
             assert reply == "miss", f"expired read hold must be a cache miss before consumption, got {reply!r}"
+            assert self.assert_hit(process.ask("get expiring"), 524288, 86) == original
             process.close()
             self.results["cases"]["s3_missing_corrupt_oversized_and_read_expiry"] = "passed"
         finally:

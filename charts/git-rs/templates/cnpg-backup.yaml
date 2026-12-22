@@ -17,7 +17,7 @@ spec:
   backupOwnerReference: self
   schedule: {{ .Values.cnpg.backup.schedule | quote }}
   cluster:
-    name: {{ include "git-rs.pgName" . }}
+    name: {{ include "git-rs.pgName" . | quote }}
   method: plugin
   pluginConfiguration:
     name: barman-cloud.cloudnative-pg.io

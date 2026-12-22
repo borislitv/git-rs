@@ -166,8 +166,7 @@ fn service_initialization_error_exits_with_undrained_stderr() {
             Command::new(env!("CARGO_BIN_EXE_git-rs"))
                 .env_clear()
                 .env("GIT_RS_DEBUG_TIMINGS", timings)
-                // Conflict is checked after service diagnostics initialize but
-                // before sockets, database, credentials or object stores open.
+                // This conflict is checked before service diagnostics initialize.
                 .args([
                     "serve",
                     "--http",
@@ -181,6 +180,49 @@ fn service_initialization_error_exits_with_undrained_stderr() {
                 .unwrap(),
         );
         assert_eq!(child.exit().code(), Some(1));
+    }
+}
+
+#[test]
+fn service_bind_failure_reports_one_closed_event_and_never_waits_for_stderr() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = Root(std::env::temp_dir().join(format!(
+        "git-rs-bind-{}",
+        git_rs::scratch::identifier().unwrap()
+    )));
+    fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+    for blocked in [false, true] {
+        let socket = root.0.join(format!("occupied-{blocked}.sock"));
+        fs::write(&socket, b"occupied").unwrap();
+        let (_reader, stderr) = if blocked {
+            let (read, write) = full_pipe();
+            (Some(read), Stdio::from(write))
+        } else {
+            (None, Stdio::piped())
+        };
+        let mut child = Running(
+            Command::new(env!("CARGO_BIN_EXE_git-rs"))
+                .env_clear()
+                .env("GIT_RS_S3_ENDPOINT", "https://unused.example.invalid")
+                .env("GIT_RS_S3_BUCKET", "synthetic")
+                .env("GIT_RS_S3_ACCESS_KEY", "synthetic")
+                .env("GIT_RS_S3_SECRET_KEY", "synthetic")
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(child.exit().code(), Some(1));
+        assert!(socket.with_extension("lock").is_file(), "bind not reached");
+        assert_eq!(fs::read(&socket).unwrap(), b"occupied");
+        if !blocked {
+            let mut text = String::new();
+            let mut pipe = child.0.stderr.take().unwrap();
+            pipe.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "git_rs_error event=terminal_failure\n");
+        }
     }
 }
 

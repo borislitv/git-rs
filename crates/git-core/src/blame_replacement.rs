@@ -112,6 +112,20 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         {
             return Ok(None);
         }
+        // Check the actual computation, not just the caller's claimed profile.
+        // Only a finished seed, not a live attribution, may cross generations.
+        let Some(identity) = complete.admitted.completed_identity() else {
+            return Ok(None);
+        };
+        let scopes = completed::scopes(self, options)?;
+        let path_digest: [u8; 32] = Sha256::digest(request.path).into();
+        if identity.scope != scopes.immutable
+            || complete.live_scope != scopes.live
+            || identity.tuning != options.tuning()
+            || complete.path_digest != path_digest
+        {
+            return Ok(None);
+        }
         let Some(lines) = distinct_lines(complete.blob()) else {
             return Ok(None);
         };

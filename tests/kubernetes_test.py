@@ -54,6 +54,41 @@ class DependencyImageContracts(unittest.TestCase):
         self.assertEqual(images, before)
 
 
+class DatabaseControlContracts(unittest.TestCase):
+    def test_failed_exec_or_configuration_cannot_supply_a_database_observation(self):
+        expected = b"git-rs: PostgreSQL connection acquisition failed\ncommand terminated with exit code 1\n"
+
+        def endpoint(*args, **kwargs):
+            if args[-1] == "--version":
+                return SimpleNamespace(stdout=b"git-rs fixture\n")
+            if args[0] == "get":
+                return SimpleNamespace(stdout=b'{"spec":{"clusterIP":"192.0.2.1"}}')
+            self.assertEqual(args[-1], "migrate")
+            self.assertFalse(kwargs["ok"])
+            return SimpleNamespace(returncode=1, stderr=next(errors))
+
+        cluster = SimpleNamespace(kubectl=endpoint)
+        errors = iter([expected, expected])
+        kubernetes.check_pg_controls(cluster, "fixture")
+        for pair in ((b"unable to upgrade connection", expected), (expected, b"git-rs: PostgreSQL configuration invalid")):
+            errors = iter(pair)
+            with self.subTest(errors=pair), self.assertRaisesRegex(AssertionError, "expected PostgreSQL"):
+                kubernetes.check_pg_controls(cluster, "fixture")
+
+
+class SuccessorContracts(unittest.TestCase):
+    def test_only_the_observed_successor_can_supply_the_single_success(self):
+        elected = {"live": True, "owner": "successor/campaign", "fence": 2}
+        observations = iter([elected, {"live": False, "owner": "", "fence": 2}])
+        leader = kubernetes.wait_for_leader(lambda: next(observations), previous=1)
+        self.assertEqual(leader, elected)
+        job = "11111111-2222-3333-4444-555555555555"
+        kubernetes.require_cleanup_result(lambda _: "2", job, leader["fence"])
+        for result in ("", "1", "3", "2\n2", "2\n3"):
+            with self.subTest(result=result), self.assertRaisesRegex(AssertionError, "elected fence"):
+                kubernetes.require_cleanup_result(lambda _: result, job, leader["fence"])
+
+
 class ColdRestartContracts(unittest.TestCase):
     def test_both_old_pods_are_gone_before_either_new_replica_is_started(self):
         state = {"replicas": 2, "pods": ["old-a", "old-b"]}

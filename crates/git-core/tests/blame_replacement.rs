@@ -354,6 +354,12 @@ fn candidate_walk_is_lazy_bounded_and_stops_on_cancellation() {
         )
         .unwrap()
     };
+    // The same guarded provider must also see no parent reads from a
+    // physical lineage producer with room for just the starting commit.
+    assert!(matches!(
+        session(1, 1).lineage_block(request(&tip), 1),
+        Err(BlameError::WorkLimit)
+    ));
     for (objects, edges) in [(2, 3), (3, 1)] {
         let bounded = session(objects, edges);
         let mut parents = bounded.completed_candidates(request(&tip)).unwrap();
@@ -388,7 +394,8 @@ fn replacement_declines_uncertifiable_base_or_suffix() {
     let renamed = commit(b"other", b"first\nnew\nlast\n", &[base], 7);
 
     let budget = CapacityBudget::new(64 * 1024 * 1024);
-    let session = fixture.session(budget.clone(), control());
+    let stop = control();
+    let session = fixture.session(budget.clone(), stop.clone());
     let options = BlameOptions::default();
     for (case, tip) in [("duplicate base lines", duplicate), ("merge base", merge)] {
         assert!(
@@ -397,6 +404,40 @@ fn replacement_declines_uncertifiable_base_or_suffix() {
                 .unwrap()
                 .is_none(),
             "accepted {case}"
+        );
+    }
+    {
+        let req = request(&base);
+        let conservative = BlameOptions::native_root(Default::default());
+        let other_profile = session.blame_complete(req, &conservative).unwrap();
+        assert!(
+            session
+                .certify_replacement_seed(req, &options, &other_profile)
+                .unwrap()
+                .is_none()
+        );
+        let local = session.blame_complete(req, &options).unwrap();
+        assert!(
+            session
+                .certify_replacement_seed(req, &options, &local)
+                .unwrap()
+                .is_some()
+        );
+        let mut provider = fixture.provider();
+        provider.identity.generation = b"new-generation".to_vec();
+        let identity = provider.identity.clone();
+        let next = SnapshotSession::open(
+            provider,
+            &identity,
+            stop,
+            budget.clone(),
+            options.read_limits(),
+        )
+        .unwrap();
+        assert!(
+            next.certify_replacement_seed(req, &options, &local)
+                .unwrap()
+                .is_none()
         );
     }
     let seed = session

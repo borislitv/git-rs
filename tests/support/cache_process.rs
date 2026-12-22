@@ -160,6 +160,9 @@ fn run() -> Result<()> {
                         .to_string())
                 }
                 ["compute-file", name, path] => {
+                    // This one-shot hit must release the coordinator's completed
+                    // flight and read hold before the sustained direct reads.
+                    let coordinator = Coordinator::new(cache.clone(), 2)?;
                     let path = path.to_string();
                     let loaded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                     let computed = Arc::new(AtomicBool::new(false));
@@ -184,6 +187,7 @@ fn run() -> Result<()> {
                     report(&payload)
                 }
                 ["file-stats"] => Ok(format!("files {file_loads} {file_loaded_bytes}")),
+                ["allocated"] => Ok(cache.allocated().to_string()),
                 ["get", name] => cache
                     .get_verified(&key(name)?, access.clone())?
                     .as_ref()

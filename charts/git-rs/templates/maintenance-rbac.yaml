@@ -19,8 +19,8 @@ metadata:
     {{- include "git-rs.maintenanceLabels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "git-rs.maintenanceServiceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "git-rs.maintenanceServiceAccount" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

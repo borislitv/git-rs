@@ -2,7 +2,7 @@
 
 Experimental stateless Git backend in safe Rust, backed by PostgreSQL and S3-compatible storage.
 
-Ordinary Git clients connect through OpenSSH or authenticated Smart HTTP behind a TLS gateway.
+Ordinary Git clients connect through SSH or Smart HTTP behind a TLS gateway.
 Application replicas have no persistent repository
 volume: PostgreSQL stores authoritative refs/permissions and S3 stores immutable native Git
 pack/idx objects. Requests use bounded Rust-owned buffers and immutable object-store ranges. Optional
@@ -57,8 +57,9 @@ OpenSSH sidecar -- restricted principal + private Unix socket --> safe Rust back
   preserve leased source ownership. Source cleanup is a durable job run by a separately elected
   same-binary maintenance Deployment, never synchronous serving-path deletion.
 - Supported fetch behavior includes Git protocol v0/v1/v2, shallow clones, tags and notes.
-  Smart HTTP verifies Secret-backed credentials for each request and applies the same repository
-  permissions as SSH. An optional HTTPRoute attaches to an existing Istio Gateway API listener.
+  SSH and authenticated Smart HTTP share [user, service and group grants](OPERATIONS.md#repository-administration).
+  A separate, optional listener supports [anonymous clone and fetch](OPERATIONS.md#anonymous-http-listener)
+  only for explicitly selected repositories.
 
 ### Path history and imported repositories
 
@@ -74,6 +75,12 @@ can share signed parent and changed-path blocks across processes. The query stil
 verifies the full commit inventory; it can skip tree comparisons for known misses.
 
 ## Releases and Helm
+
+**0.1.10** adds group membership, multiple write prefixes and `git-rs access` for
+operators and automation. Anonymous HTTP and the custom SSH adapter default to off.
+Drain old processes and [migrate the source database to layout 3](OPERATIONS.md#source-layout-3)
+before enabling the new runtime. Refresh dedicated warmer bindings and rewarm with
+the new producer. This release also fixes shallow fetches across merges.
 
 **0.1.9** keeps clone, fetch and history snapshots usable across concurrent
 pushes. A `large-v1` server with an explicit memory limit reserves one ordinary
@@ -123,17 +130,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-For example, the **0.1.0-rc.3** release provides:
+Use the **0.1.10** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Published runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.0-rc.3` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.10` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.0-rc.3
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,
@@ -148,8 +155,10 @@ HTTPS remains the default.
 
 Pull requests run focused HTTP/S3 and Helm checks. Tags run those checks, build the exact runtime
 image and exercise a synthetic authenticated native push and clone at `/` with PostgreSQL and S3.
-The release workflow publishes both GHCR packages and creates a draft GitHub Release; it publishes
-the release only after anonymous pulls succeed. The full runtime qualification stays available
+The release workflow creates or resumes a single draft for the verified tag before pushing
+either GHCR package. It publishes the draft with the current checksums and notes only after
+anonymous pulls succeed. Leave the draft and tag under the workflow's sole control until it
+finishes; GitHub Releases and GHCR do not share an atomic update. The full runtime qualification stays available
 via **Run workflow** in the CI workflow (`gh workflow run ci.yaml --ref <branch>`); it does not
 run on each push or tag. First-time GHCR
 packages may require their owner to select **public** visibility in package settings and rerun the
@@ -159,7 +168,7 @@ and [current package billing](https://docs.github.com/en/billing/concepts/produc
 
 ## Native client usage
 
-Use the shared OpenSSH account `git-rs`; server-managed public-key mappings select each logical
+The default sidecar uses the shared OpenSSH account `git-rs`; server-managed public-key mappings select each logical
 principal. Existing OpenSSH agents and hardware-backed keys work through normal SSH authentication.
 Verify the server host key through a trusted channel before connecting.
 
@@ -232,7 +241,8 @@ A package manifest binds inputs; release qualification evidence is separate.
 
 ## Developer build and verification
 
-Requires Linux, Rust **1.99+**, Python **3.13+** and OpenSSL development headers/pkg-config for builds/checks.
+Requires Linux, Rust **1.99+**, Python **3.13+** with `venv` and OpenSSL development headers/pkg-config for builds/checks.
+`make check` imports PyYAML for the Kubernetes controller contracts.
 External compatibility fixtures use Git **2.56.0** and OpenSSH server/client in the
 separate `test` image. The production runtime does not install native Git or GNU timeout.
 Bounded-memory Rust tests also require util-linux **`/usr/bin/prlimit`**.
@@ -244,6 +254,9 @@ from security freshness; scheduled rebuilds are still necessary.
 ```sh
 cargo fetch --locked
 cargo build --release --offline --locked
+python3 -m venv .local/check-python
+. .local/check-python/bin/activate
+python3 -m pip install PyYAML==6.0.3
 make check
 docker build --build-arg "VCS_REF=$(git rev-parse HEAD)" --target release -t git-rs:dev .
 ```
@@ -257,7 +270,7 @@ independent systemd bounds, serial SQL contracts, Kubernetes 1.37 and exact clea
 
 ```sh
 make bench                 # release-mode RAM-cache microbenchmark
-python3 -m pip install PyYAML==6.0.3 jsonschema==4.26.0
+python3 -m pip install jsonschema==4.26.0  # same virtual environment as make check
 make chart                 # Helm 4.3.1 and 3.22.1 compatibility in CI
 python3 tests/chart.py --operator-schemas  # opt-in network check of public pinned CRD schemas
 ```
@@ -280,7 +293,8 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   admission; exceeding a bound is an error, not a native fallback or whole-pack allocation.
 - Git SHA-1 repositories only; four admitted requests per serving process; operation deadline
   defaults to 120 seconds and is configurable from 1 to 3600 seconds;
-  incoming pack/body up to 4 GiB. Durable holds cover the remaining operation plus a
+  incoming pack/body up to 4 GiB on the baseline profile. [HTTP bootstrap profiles](docs/large-receive.md)
+  have separate body, pack and memory limits. Durable holds cover the remaining operation plus a
   30-second cleanup margin; longer operations also extend crash-recovery maintenance delays.
 - `GIT_RS_PACK_THREADS` and `GIT_RS_BLAME_WORKER` are obsolete and rejected.
   `GIT_RS_BLAME_CONCURRENCY`/`GIT_RS_BLAME_WAITERS` configure the shared CPU runtime:
@@ -289,14 +303,15 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   limit and a 256 MiB complete-output limit. Optional complete-body/checkpoint reuse
   still requires source holds and fresh fences. Jobs have finite independent lifetimes;
   waiters retain their individual deadlines. Warming is disabled by default.
-- Default RAM range cache 64 MiB, maximum cacheable entry 8 MiB, 4 KiB accounting increments
-  and at most 256 lookup slots. Fills, metadata and evicted-but-live pins retain their charges.
+- The serving RAM range cache defaults to 64 MiB with at most 256 lookup slots. The entry
+  limit is 8 MiB for `baseline-v1`; `large-v1` uses half the configured capacity clamped
+  to 8–128 MiB. Fills, metadata and evicted-but-live pins retain their byte charges.
   This is backing-capacity accounting, not a process/pod RSS or allocator-overhead guarantee.
 - Default branch `main` is protected from deletion/rewind, including owner pushes. Read access
   is repository-wide; ref write prefixes do not hide objects or branches from readers.
-- Source schema v2 adds durable maintenance fencing, jobs, result journals and permanent retired
-  identities. Upgrade it with maintenance disabled before enabling the separate worker Deployment;
-  downgrade to a schema-v1 binary is unsupported. Derived-cache migrations remain independent.
+- Source schema v3 preserves the existing grants, maintenance fences, jobs, journals and retired
+  identities. Upgrade with maintenance disabled. Downgrading the source layout is unsupported.
+  Derived-cache migrations remain independent.
 - No Git LFS service, filtered clone promises, operator-managed
   coordinated PITR, version-aware object purge or automatic serving-path garbage collection.
 - Local integration tests do not prove CNPG synchronous failover, Ceph durability or recovery

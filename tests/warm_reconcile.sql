@@ -10,7 +10,9 @@ GRANT EXECUTE ON FUNCTION git_rs.warm_slots(), git_rs.warm_acquire(integer,uuid,
 TO warm_fixture_a, warm_fixture_b;
 
 INSERT INTO git_rs.repositories(id,slug) VALUES ('ac000000-0000-0000-0000-000000000001','warm-example');
-INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES ('ac000000-0000-0000-0000-000000000001','warm-reader','reader');
+INSERT INTO git_rs.acl_subjects(id,kind) VALUES ('warm-reader','service'),('group:warmers','group');
+INSERT INTO git_rs.acl_members VALUES ('group:warmers','warm-reader');
+INSERT INTO git_rs.acl_grants(repo_id,principal,role) VALUES ('ac000000-0000-0000-0000-000000000001','group:warmers','reader');
 INSERT INTO git_rs.refs VALUES
     ('ac000000-0000-0000-0000-000000000001',convert_to('refs/heads/main','UTF8'),decode(repeat('11',20),'hex')),
     ('ac000000-0000-0000-0000-000000000001',convert_to('refs/heads/unconfigured','UTF8'),decode(repeat('22',20),'hex'));
@@ -75,24 +77,40 @@ RESET SESSION AUTHORIZATION;
 UPDATE git_rs.repositories SET storage_epoch=1 WHERE id='ac000000-0000-0000-0000-000000000001';
 SET SESSION AUTHORIZATION warm_fixture_a;
 DO $$ BEGIN
-    IF git_rs.warm_check('ac000000-0000-0000-0000-000000000011','ac000000-0000-0000-0000-000000000001',2,0,decode(repeat('55',20),'hex')) THEN
+    IF git_rs.warm_check('ac000000-0000-0000-0000-000000000011','ac000000-0000-0000-0000-000000000001',2,0,decode(repeat('55',20),'hex')) IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'stale epoch was accepted';
+    END IF;
+    IF git_rs.warm_check('ac000000-0000-0000-0000-000000000011','ac000000-0000-0000-0000-000000000001',2,1,decode(repeat('55',20),'hex')) IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'missing live hold before revocation';
     END IF;
 END $$;
 
 RESET SESSION AUTHORIZATION;
-DELETE FROM git_rs.permissions WHERE repo_id='ac000000-0000-0000-0000-000000000001';
+DELETE FROM git_rs.acl_members WHERE group_id='group:warmers' AND principal='warm-reader';
 SET SESSION AUTHORIZATION warm_fixture_a;
 DO $$
 DECLARE hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';
 BEGIN
     IF EXISTS (SELECT FROM git_rs.warm_snapshot(hold)) OR
-       git_rs.warm_check(hold,'ac000000-0000-0000-0000-000000000001',2,1,decode(repeat('55',20),'hex')) THEN
+       git_rs.warm_check(hold,'ac000000-0000-0000-0000-000000000001',2,1,decode(repeat('55',20),'hex')) IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'revoked ACL still authorized source';
     END IF;
-    PERFORM git_rs.warm_release(hold);
 END $$;
 
+RESET SESSION AUTHORIZATION;
+-- Denial must not remove the storage fence. A release of a missing
+-- lease is a no-op, so check the live pair before the worker releases it.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM git_rs.repository_leases l JOIN git_rs.warm_reader_holds h ON h.lease_id=l.id
+        WHERE l.id='ac000000-0000-0000-0000-000000000011' AND l.repo_id='ac000000-0000-0000-0000-000000000001'
+          AND NOT l.exclusive AND l.expires_at>clock_timestamp() AND h.worker='warm_fixture_a' AND h.slot=1) THEN
+        RAISE EXCEPTION 'revocation released the in-flight storage fence';
+    END IF;
+END $$;
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$ BEGIN
+    PERFORM git_rs.warm_release('ac000000-0000-0000-0000-000000000011');
+END $$;
 RESET SESSION AUTHORIZATION;
 DO $$ BEGIN
     IF EXISTS (SELECT FROM git_rs.repository_leases WHERE repo_id='ac000000-0000-0000-0000-000000000001') THEN

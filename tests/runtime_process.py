@@ -37,9 +37,18 @@ def run(arguments, *, timeout=20, ok=True, **kwargs):
     return result
 
 
-def inspect_image(reference, revision, role):
+def work_timeout(deadline, limit=None):
+    if deadline is None:
+        return limit  # Standalone callers retain the per-command cap.
+    remaining = deadline - time.monotonic()
+    if not remaining > 0:
+        raise ValueError("runtime work deadline expired")
+    return remaining if limit is None else min(remaining, limit)
+
+
+def inspect_image(reference, revision, role, *, deadline=None):
     assert re.fullmatch(r"[0-9a-f]{40}", revision), "exact source revision required"
-    rows = json.loads(run(["docker", "image", "inspect", reference]).stdout)
+    rows = json.loads(run(["docker", "image", "inspect", reference], timeout=work_timeout(deadline, 20)).stdout)
     assert len(rows) == 1
     image = rows[0]
     assert re.fullmatch(IMAGE_ID, image["Id"]), "immutable local image ID required"
@@ -50,22 +59,25 @@ def inspect_image(reference, revision, role):
     return image["Id"]
 
 
-def cluster_cgroups(cluster, root):
+def cluster_cgroups(cluster, root, *, deadline=None):
     """Attest actual CRI task placement, not only the outer k3s container limits."""
+    def execute(*args):
+        return run(["docker", "exec", cluster, *args], timeout=work_timeout(deadline, 20)).stdout
+
     assert root.startswith("/") and ".." not in Path(root).parts
     observations = []
     for listing, inspecting, key, state in (("ps", "inspect", "containers", "CONTAINER_RUNNING"),
                                           ("pods", "inspectp", "items", "SANDBOX_READY")):
-        rows = json.loads(run(["docker", "exec", cluster, "crictl", listing, "-o", "json"]).stdout)[key]
+        rows = json.loads(execute("crictl", listing, "-o", "json"))[key]
         assert len(rows) <= 128, "fixture CRI inventory exceeded its bound"
         for row in rows:
             if row["state"] != state:
                 continue
             assert re.fullmatch(r"[0-9a-f]{64}", row["id"])
-            info = json.loads(run(["docker", "exec", cluster, "crictl", inspecting, row["id"]]).stdout)["info"]
+            info = json.loads(execute("crictl", inspecting, row["id"]))["info"]
             pid = int(info["pid"])
             assert 0 < pid < 2**31
-            group = run(["docker", "exec", cluster, "cat", f"/proc/{pid}/cgroup"]).stdout.decode().strip()
+            group = execute("cat", f"/proc/{pid}/cgroup").decode().strip()
             assert group.startswith("0::" + root + "/"), "CRI task escaped the owned aggregate cgroup"
             observations.append({"id": row["id"], "cgroup": group[3:]})
     return observations

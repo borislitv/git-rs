@@ -30,7 +30,7 @@ def compare_blame(path, commit, output, url):
     start = time.monotonic()
     server = command("curl", "--disable", "--fail-with-body", "--silent", "--show-error",
                      "--max-time", "120", "--get", "--data-urlencode", "path=hello.txt",
-                     url + "/blame/" + commit)
+                     url.rstrip("/") + "/blame/" + commit)
     elapsed = time.monotonic() - start
     native = git(path, "blame", "--root", "--line-porcelain", "--diff-algorithm=myers",
                  "--no-textconv", commit, "--", "hello.txt")

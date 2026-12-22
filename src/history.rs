@@ -8,7 +8,8 @@ use crate::{
     engine::Engine,
     invalid,
     metadata::{self, Barrier, Pack, Snapshot, bytes, text},
-    object_source::{RangeStore, Source},
+    metrics,
+    object_source::{RangeStore, Reader, Source},
     process,
     protocol::Oid,
 };
@@ -24,7 +25,7 @@ use std::{
 
 fn owner(snapshot: &Snapshot, principal: &str) -> Result<()> {
     let permission = metadata::sql(&format!(
-        "SELECT 1 FROM permissions WHERE repo_id={}::uuid AND principal={} AND role='owner';",
+        "SELECT 1 FROM permissions WHERE repo_id={}::uuid AND principal={} AND role='owner' LIMIT 1;",
         text(&snapshot.id),
         text(principal)
     ))?;
@@ -80,7 +81,7 @@ impl Drop for PrivateBundle {
         if let Err(error) = fs::remove_file(&self.temporary)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("backup temporary cleanup failed: {error}");
+            metrics::service_event(metrics::ServiceEvent::BackupCleanupFailed);
         }
     }
 }
@@ -259,7 +260,12 @@ pub fn list_filtered(
     }
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire_snapshot(slug, principal, operation()?, admitted.budget())?;
+    let source = Source::acquire_snapshot(
+        slug,
+        Reader::Principal(principal),
+        operation()?,
+        admitted.budget(),
+    )?;
     let branch = branch.unwrap_or(&source.snapshot.default_ref);
     if !branch.starts_with(b"refs/heads/") {
         return Err(invalid("history requires a full branch ref"));
@@ -289,7 +295,12 @@ pub fn list_filtered(
 pub fn backup(engine: &Engine, slug: &str, principal: &str, destination: &Path) -> Result<()> {
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire_snapshot(slug, principal, operation()?, admitted.budget())?;
+    let source = Source::acquire_snapshot(
+        slug,
+        Reader::Principal(principal),
+        operation()?,
+        admitted.budget(),
+    )?;
     source.check()?;
     let job = Backup {
         file: PrivateBundle::create(destination)?,
@@ -422,13 +433,14 @@ pub fn truncate(
         metadata_capacity,
     )?;
     source.check()?;
+    let file = PrivateBundle::create(destination)?;
     let plan = UploadPlan::begin(
         engine.store.clone(),
         &source.snapshot.id,
         &crate::scratch::identifier()?,
     )?;
     let job = Truncate {
-        file: PrivateBundle::create(destination)?,
+        file,
         source,
         store: engine.store.clone(),
         cache: engine.cache.clone(),
@@ -450,7 +462,9 @@ pub fn truncate(
         &prepared.pack,
     )?;
     drop(prepared);
-    let _queued = crate::maintenance::queue::request_cleanup(slug, principal)?;
+    // Retirement already enqueued retire_gc in the confirmed transaction.
+    // An additional orphan scan is best effort, never a truncation failure.
+    let _ = crate::maintenance::queue::request_cleanup(slug, principal);
     Ok(())
 }
 

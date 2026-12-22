@@ -66,7 +66,55 @@ def resource(documents, kind, name=None):
     return found[0]
 
 
-def repository_ha_contracts(helm):
+def access_contracts(helm, reject):
+    image = "example.invalid/ssh-adapter@sha256:" + "a" * 64
+    process = {"image": image, "volumeMounts": [{"name": "adapter-config", "mountPath": "/config",
+                                                "readOnly": True}]}
+    adapter = {"container": process, "init": dict(process, args=["check"]),
+               "volumes": [{"name": "adapter-config", "configMap": {"name": "ssh-settings"}}]}
+    public = {"anonymousHttp": {"enabled": True}}
+    docs = render(helm, public | {"listenHost": "[::]", "ssh": {"adapter": adapter},
+                                  "http": {"enabled": True, "credentialsSecret": "http-basic"}})
+    spec = resource(docs, "Deployment")["spec"]["template"]["spec"]
+    backend, ssh = spec["containers"]
+    init = spec["initContainers"][-1]
+    assert init["name"] == "ssh-adapter-init" and init["args"] == ["check"]
+    assert ssh["name"] == "ssh" and ssh["ports"] == [{"name": "ssh", "containerPort": 2222}]
+    assert not any(d["kind"] == "ConfigMap" for d in docs)
+    assert not {"host-keys", "host-keys-source", "authorized-keys", "ssh-config"}.intersection(
+        v["name"] for v in spec["volumes"])
+    for item in (init, ssh):
+        assert item["image"] == image and "env" not in item and "envFrom" not in item
+        assert item["securityContext"] == backend["securityContext"]
+    assert init["volumeMounts"] == process["volumeMounts"]
+    assert ssh["volumeMounts"] == [{"name": "bridge", "mountPath": "/run/git-rs", "readOnly": True},
+                                   *process["volumeMounts"]]
+    assert not any(v["name"].startswith("adapter-") for v in backend["volumeMounts"])
+    assert backend["args"][-2:] == ["--anonymous-http", "[::]:8082"]
+    assert "[::]:8080" in backend["args"]
+    assert [p["port"] for p in resource(docs, "Service")["spec"]["ports"]] == [22, 8080, 8082]
+    docs = render(helm, public | {"ssh": {"enabled": False}})
+    assert resource(docs, "Service")["spec"]["ports"] == [{"name": "http-anon", "port": 8082,
+                                                         "targetPort": "http-anon"}]
+    assert not any(doc["kind"] in ("ConfigMap", "HTTPRoute") for doc in docs)
+    assert "ListenAddress ::" in resource(render(helm, {"listenHost": "[::]"}), "ConfigMap")["data"]["sshd_config"]
+    for values, error in [
+        ({"ssh": {"adapter": adapter, "enabled": False}}, "requires ssh.enabled"),
+        ({"ssh": {"adapter": {"container": process}}}, "unknown ssh.adapter volume"),
+        ({"ssh": {"adapter": dict(adapter, volumes=adapter["volumes"] * 2)}}, "duplicate ssh.adapter volume"),
+        ({"ssh": {"adapter": {"container": {"image": image, "envFrom": []}}}}, "envFrom"),
+        ({"ssh": {"adapter": {"container": {"image": image, "volumeMounts": [
+            {"name": "http-credentials", "mountPath": "/credentials"}]}}}}, "volumeMounts"),
+        (public | {"service": {"type": "LoadBalancer"}}, "requires ClusterIP"),
+        (public | {"http": {"enabled": True, "credentialsSecret": "creds", "port": 8082}}, "collide"),
+        (public | {"service": {"sshPort": 8082}}, "collide"),
+        ({"anonymousHttp": {"enabled": True, "port": 8081}}, "collide"),
+        ({"anonymousHttp": {"enabled": True, "port": 2222}}, "collide"),
+    ]:
+        reject(values, error=error)
+
+
+def repository_ha_contracts(helm, reject):
     values = CHART / "examples/repository-ha.yaml"
     digest = "sha256:" + "1" * 64  # render-only: no network or image pulls
     profile = {"image": {"digest": digest}}
@@ -103,6 +151,9 @@ def repository_ha_contracts(helm):
     serve = resource(docs, "Deployment", "git-rs")["spec"]
     worker = resource(docs, "Deployment", "git-rs-warmer")["spec"]
     assert serve["replicas"] == 3 and worker["replicas"] == 1 and worker["strategy"] == {"type": "Recreate"}
+    assert serve["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+    anti = serve["template"]["spec"]["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert anti[0]["topologyKey"] == "kubernetes.io/hostname"
     assert len(workloads) == 3
     bootstrap = resource(docs, "Job")
     assert "helm.sh/hook" not in bootstrap["metadata"].get("annotations", {})
@@ -137,7 +188,31 @@ def repository_ha_contracts(helm):
             assert "GIT_RS_WARM_SEGMENT_EDGES" not in env
         assert env["GIT_RS_CACHE_PERSISTENT"] == "1"
         assert not {"GIT_RS_CACHE_TTL_SECONDS", "GIT_RS_CACHE_NAMESPACE_BYTES", "GIT_RS_CACHE_NAMESPACE_ROWS"} & env.keys()
-    render(helm, file=values, error="requires image.digest")
+    # A YAML-looking release name, resource name and Secret fields must stay strings.
+    scalars = render(helm, profile | {
+        "fullnameOverride": "null", "maintenance": {"enabled": True, "leaseName": "false",
+                                                  "serviceAccount": {"name": "yes"}},
+        "http": {"credentialsSecret": "no", "credentialsKey": "123"},
+        "postgresql": {"passwordSecret": "off", "passwordKey": "456"},
+    }, file=values, release="true")
+    instance = "app.kubernetes.io/instance"
+    assert resource(scalars, "Service", "null")["spec"]["selector"][instance] == "true"
+    assert resource(scalars, "HTTPRoute", "null")["spec"]["rules"][0]["backendRefs"][0]["name"] == "null"
+    for name in ("null", "null-maintenance", "null-warmer"):
+        deploy = resource(scalars, "Deployment", name)["spec"]
+        assert deploy["selector"]["matchLabels"][instance] == deploy["template"]["metadata"]["labels"][instance] == "true"
+    assert resource(scalars, "Lease")["metadata"]["name"] == "false"
+    assert resource(scalars, "RoleBinding")["subjects"][0]["name"] == "yes"
+    pod = resource(scalars, "Deployment", "null")["spec"]["template"]["spec"]
+    credentials = next(v["secret"] for v in pod["volumes"] if v["name"] == "http-credentials")
+    assert credentials["secretName"] == "no" and credentials["items"][0]["key"] == "123"
+    pg_env = resource(scalars, "Job")["spec"]["template"]["spec"]["initContainers"][0]["env"]
+    assert next(e for e in pg_env if e["name"] == "PGPASSWORD")["valueFrom"]["secretKeyRef"] == {
+        "name": "off", "key": "456"}
+    principal = "A_.@-" + "x" * 123
+    boundary = render(helm, profile | {"repositoryWarmer": {"principal": principal}}, file=values)
+    assert resource(boundary, "Job")["spec"]["template"]["spec"]["initContainers"][0]["args"][-1] == principal
+    reject(file=values, error="requires image.digest")
     # Argo/Helm consumers get a working HA install with only their site values.
     # The release-build digest, not a local tag, must reach every init and sidecar.
     with tempfile.TemporaryDirectory() as dist:
@@ -146,7 +221,7 @@ def repository_ha_contracts(helm):
         package, = Path(dist).glob("git-rs-*.tgz")
         no_route = {"httpRoute": {"enabled": False}, "listenHost": "[::]",
                     "pgClusters": {"git-source": {"backup": {"enabled": False}}},
-                     "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+                     "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": 1},
                      "repositoryWarmer": {"segmentEdges": 32}}
         packaged = render(helm, no_route, file=values, chart=package)
         warmer, = resource(packaged, "Deployment", "git-rs-warmer")["spec"]["template"]["spec"]["containers"]
@@ -216,9 +291,9 @@ def repository_ha_contracts(helm):
         assert not {"GIT_RS_WARM_INITIAL_LANES", "GIT_RS_WARM_INITIAL_RANGE_MIB"} & sizes.keys()
         assert resource(scaled, "Job") == job
         assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
-        render(helm, root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
+        reject(root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
                chart=package, release="git-rs", error="multiple repository warmers require adaptive mode")
-        render(helm, {"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
+        reject({"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
                error="allReadable requires an empty repository")
         generated = {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret",
                      "metadata": {"name": "external-credentials"}, "spec": {
@@ -248,12 +323,12 @@ def repository_ha_contracts(helm):
             assert not ({"PGSSLCERT", "PGSSLKEY"} & env.keys())
         for secret in ("pgSecret", "s3Secret"):
             auth = shared_values["repositoryWarmer"] | {secret: "unexpected-secret"}
-            render(helm, shared_values | {"repositoryWarmer": auth}, file=values, chart=package,
+            reject(shared_values | {"repositoryWarmer": auth}, file=values, chart=package,
                    error="useAppCredentials cannot be combined with pgSecret or s3Secret")
         for kind in ("Secret", "List", "SecretList"):
-            render(helm, {"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
+            reject({"extraObjects": [{"apiVersion": "v1", "kind": kind, "metadata": {"name": "invalid"}}]},
                    error="extraObjects")
-        render(helm, {"image": {"tag": "other"}}, file=values, chart=package,
+        reject({"image": {"tag": "other"}}, file=values, chart=package,
                error="requires image.digest")
     for override, message in (({"migration": {"enabled": True}}, "migration.enabled=false"),
                               ({"cpu": {"concurrency": 2}}, "large-v1 serving requires cpu.concurrency=1"),
@@ -262,10 +337,13 @@ def repository_ha_contracts(helm):
                               ({"haCache": {"namespaceBytes": 8388608}}, "haCache.persistent conflicts"),
                               ({"haCache": {"ttlSeconds": 1}}, "haCache.persistent conflicts"),
                               ({"haCache": {"namespaceRows": 16}}, "haCache.persistent conflicts"),
+                              ({"repositoryWarmer": {"principal": ""}}, "set repositoryWarmer.principal"),
+                              ({"repositoryWarmer": {"principal": "Alice Smith"}}, "principal"),
+                              ({"repositoryWarmer": {"principal": principal + "x"}}, "principal"),
                               ({"repositoryWarmer": {"pgSecret": "git-source-app"}}, "read-only source credentials"),
                               ({"cnpg": {"backup": {"enabled": True}}}, "cnpg.backup requires"),
                               ({"repositoryWarmer": {"repository": "/team"}}, "repository")):
-        render(helm, profile | override, file=values, error=message)
+        reject(profile | override, file=values, error=message)
     return docs
 
 
@@ -290,6 +368,12 @@ def maintenance_contracts(helm):
     assert len(pod["containers"]) == 1
     assert backend["image"] == serving_pod["spec"]["containers"][0]["image"]
     assert backend["args"] == ["maintenance", "--scratch", "/scratch/private", "--health", "0.0.0.0:8081"]
+    ipv6 = render(helm, {"maintenance": {"enabled": True}, "listenHost": "[::]"})
+    for name in ("contract-git-rs", "contract-git-rs-maintenance"):
+        container = resource(ipv6, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+        assert container["args"][container["args"].index("--health") + 1] == "[::]:8081"
+        for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+            assert container[probe]["httpGet"]["port"] == "health"
     assert backend["securityContext"]["readOnlyRootFilesystem"]
     assert backend["securityContext"]["capabilities"]["drop"] == ["ALL"]
     assert backend["readinessProbe"]["httpGet"]["path"] == "/readyz"
@@ -350,15 +434,23 @@ def validate_operator_schemas(profiles):
                     continue
                 spec = crd["spec"]
                 for version in spec["versions"]:
-                    schemas[(spec["group"] + "/" + version["name"], spec["names"]["kind"])] = version["schema"]["openAPIV3Schema"]
+                    if version.get("served") is True:
+                        schemas[(spec["group"] + "/" + version["name"], spec["names"]["kind"])] = version["schema"]["openAPIV3Schema"]
+    validate_operator_documents(profiles, schemas)
+
+
+def validate_operator_documents(profiles, schemas):
+    required = {"Cluster", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"}
     checked = set()
     for documents in profiles:
         for doc in documents:
             key = (doc["apiVersion"], doc["kind"])
+            if doc["kind"] in required:
+                assert key in schemas, ("no served operator schema", key, doc["metadata"]["name"])
             if key in schemas:
                 jsonschema.Draft4Validator(schemas[key]).validate(doc)
                 checked.add(doc["kind"])
-    assert {"Cluster", "ScheduledBackup", "ObjectStore", "ObjectBucketClaim", "HTTPRoute"} <= checked, checked
+    assert required <= checked, checked
     print("Operator CRD schemas passed: " + ", ".join(sorted(checked)))
 
 
@@ -404,6 +496,7 @@ def main():
         "name": "contract-git-rs-packs", "key": "AWS_ACCESS_KEY_ID"}
     assert env["GIT_RS_S3_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["key"] == "AWS_SECRET_ACCESS_KEY"
     assert "--http" not in backend["args"]
+    assert "--anonymous-http" not in backend["args"]
     assert not any(doc["kind"] == "HTTPRoute" for doc in defaults)
     assert not pod["automountServiceAccountToken"]
     assert backend["securityContext"]["runAsNonRoot"]
@@ -422,6 +515,11 @@ def main():
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == "Prune=false,Delete=false"
     assert resource(defaults, "ObjectBucketClaim")["metadata"]["namespace"] == "git-test"
+    no_argo = render(args.helm, {"objectBucket": {"annotations": {"argocd.argoproj.io/sync-options": None}}})
+    assert resource(no_argo, "ObjectBucketClaim")["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}
+    for limit in ("maxSurge", "maxUnavailable"):
+        partial = render(args.helm, {"rollingUpdate": {limit: 0}})
+        assert resource(partial, "Deployment")["spec"]["strategy"]["rollingUpdate"] == {limit: 0}
     assert "AuthorizedKeysFile none" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
     assert "AuthorizedKeysCommandUser git-rs" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
     assert resource(defaults, "Job")["metadata"]["annotations"]["helm.sh/hook"] == "post-install,post-upgrade"
@@ -515,8 +613,16 @@ def main():
     scheduled = resource(backed_up, "ScheduledBackup")["spec"]
     assert scheduled["method"] == "plugin" and scheduled["cluster"]["name"] == pg["metadata"]["name"]
 
+    rejected = 0
+
+    def reject(values=None, *, error, **options):
+        nonlocal rejected
+        render(args.helm, values, error=error, **options)
+        rejected += 1
+
+    access_contracts(args.helm, reject)
     maintenance_contracts(args.helm)
-    repository_ha = repository_ha_contracts(args.helm)
+    repository_ha = repository_ha_contracts(args.helm, reject)
 
     bootstrap = {"receiveProfile": "large-bootstrap-v1", "http": {"enabled": True, "credentialsSecret": "creds"}}
     invalid = [
@@ -533,6 +639,10 @@ def main():
         (bootstrap | {"cpu": {"concurrency": 2}}, "large-bootstrap-v1 requires"),
         (bootstrap | {"cpu": {"waiters": 1}}, "large-bootstrap-v1 requires"),
         ({"replicaCount": 0}, "replicaCount"),
+        ({"rollingUpdate": {"maxSurge": 0, "maxUnavailable": 0}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": "0%", "maxUnavailable": 0}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": 0, "maxUnavailable": "0%"}}, "rollingUpdate"),
+        ({"rollingUpdate": {"maxSurge": "0%", "maxUnavailable": "0%"}}, "rollingUpdate"),
         ({"operationSeconds": 0}, "operationSeconds"),
         ({"operationSeconds": 3601}, "operationSeconds"),
         ({"packThreads": 0}, "packThreads"),
@@ -591,8 +701,8 @@ def main():
         ({"cnpg": {"backup": backup, "spec": {"plugins": [{"name": "other", "isWALArchiver": True}]}}}, "another WAL archiver"),
     ]
     for values, message in invalid:
-        render(args.helm, values, error=message)
-    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA; {len(invalid) + 6} invalid profiles rejected")
+        reject(values, error=message)
+    print(f"Helm contracts passed: defaults, external, OBC, HTTP, Gateway, Barman, maintenance, repository HA, access; {rejected} invalid profiles rejected")
     if args.operator_schemas:
         validate_operator_schemas([defaults, routed, backed_up, repository_ha])
 

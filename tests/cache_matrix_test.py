@@ -178,8 +178,11 @@ class EvidenceContracts(unittest.TestCase):
         self.row = {"placement": "all-pg", "profile": "derivation", "source_probe_errors": [],
                     "foreground_source_instances": {"receive": "1" * 64, "upload": "2" * 64},
                     "source_sample_count": 3, "source_snapshot_ms": {"p99": 12}, "requests": [],
-                    "mixed": {"before": {"generation": 8, "epoch": 0, "packs": 8, "operations": []},
-                              "after": {"generation": 10, "epoch": 1, "packs": 1, "operations": [{
+                    "replica_catchup_seconds": 1,
+                    "mixed": {"tip": "a" * 40, "fetched": "a" * 40, "pushed": "b" * 40,
+                              "before": {"mixed_oid": None, "generation": 8, "epoch": 0, "packs": 8, "operations": []},
+                              "received": {"mixed_oid": "b" * 40, "packs": 9, "operations": []},
+                              "after": {"mixed_oid": "b" * 40, "generation": 10, "epoch": 1, "packs": 1, "operations": [{
                                   "operation": "synthetic-operation", "job": "synthetic-job", "state": "succeeded",
                                   "attempt": 1, "current_attempt": 1, "input_generation": 9,
                                   "result_generation": 10, "input_epoch": 0, "result_epoch": 1}]}}}
@@ -230,6 +233,27 @@ class EvidenceContracts(unittest.TestCase):
         self.matrix.score(self.row)
         self.assertAlmostEqual(self.row["build_plus_reads_seconds"], .32)
         self.assertEqual(self.row["daemon_cpu_ns_by_phase"]["restart"], 4000)
+
+    def test_successful_final_replay_observed_after_the_budget_is_rejected(self):
+        replica = object.__new__(cache_matrix.Replica)
+        replica.f = self.matrix.f
+        seconds = self.matrix.limits["replica_catchup_seconds"]
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, seconds - .25, seconds + .01]))
+        with patch.object(cache_matrix, "time", clock), \
+                patch.object(cache_matrix, "sql", side_effect=["0/1234", "1"]) as query:
+            self.row["replica_catchup_seconds"] = replica.fence(seconds)
+        self.assertEqual(query.call_args.kwargs["timeout"], .25)
+        with self.assertRaisesRegex(AssertionError, "replica final catchup"):
+            self.matrix.score(self.row)
+
+    def test_mixed_requires_the_expected_fetch_and_a_new_pack_before_compaction(self):
+        for field, update in ((None, {"fetched": "c" * 40}), ("received", {"packs": 8}),
+                              ("received", {"mixed_oid": None}), ("after", {"mixed_oid": "c" * 40})):
+            row = copy.deepcopy(self.row)
+            mixed = row["mixed"]
+            (mixed[field] if field else mixed).update(update)
+            with self.subTest(field=field, update=update), self.assertRaisesRegex(AssertionError, "mixed (fetch|receive)"):
+                self.matrix.score(row)
 
     def test_successful_stale_job_without_catalog_publication_is_not_compaction(self):
         before = self.row["mixed"]["before"]
@@ -295,7 +319,7 @@ class EvidenceContracts(unittest.TestCase):
             with patch.object(cache_matrix, "sql", side_effect=database), \
                     patch.object(cache_matrix, "command", side_effect=RuntimeError("foreground migration failure")):
                 with self.assertRaisesRegex(RuntimeError, "foreground migration failure"):
-                    matrix.cell(0, 0, "disabled", "derivation", None, None, None, None, None)
+                    matrix.cell(0, 0, "disabled", "derivation", None, None, None, None, None, None)
             self.assertEqual(dropped, created)
             self.assertEqual(len(roles), 1)
             self.assertEqual(fixture.env, {"PGDATABASE": "original"})

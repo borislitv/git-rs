@@ -119,51 +119,51 @@ struct Plan {
 }
 
 impl Plan {
-    fn full(size: usize, limits: ReadLimits) -> Result<Self> {
-        if size > limits.max_object_bytes {
+    // Bootstrap bounds working space, not the sum of reused intermediate
+    // results. Apply exactly the inventory policy again for a tighter reader.
+    fn checked(self, limits: ReadLimits) -> Result<Self> {
+        if self.max_object > limits.max_object_bytes {
             return Err(InventoryFailure::ObjectBytes.into());
         }
-        if size > limits.max_decode_bytes {
-            return Err(InventoryFailure::ChainWorkspace.into());
-        }
-        Ok(Self {
-            depth: 0,
-            max_object: size,
-            instructions: 0,
-            expanded: size as u64,
-        })
-    }
-
-    fn child(self, size: usize, instructions: usize, limits: ReadLimits) -> Result<Self> {
-        if size > limits.max_object_bytes {
-            return Err(InventoryFailure::ObjectBytes.into());
-        }
-        let depth = self.depth + 1;
-        if depth > limits.max_delta_depth {
+        if self.depth > limits.max_delta_depth {
             return Err(InventoryFailure::ChainDepth.into());
         }
-        let max_object = self.max_object.max(size);
-        let instructions = self
-            .instructions
-            .checked_add(instructions)
-            .ok_or(InventoryFailure::ChainWorkspace)?;
-        if max_object
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(instructions))
+        if self
+            .max_object
+            .checked_mul(if self.depth == 0 { 1 } else { 2 })
+            .and_then(|n| n.checked_add(self.instructions))
             .is_none_or(|n| n > limits.max_decode_bytes)
         {
             return Err(InventoryFailure::ChainWorkspace.into());
         }
-        Ok(Self {
-            depth,
-            max_object,
-            instructions,
+        Ok(self)
+    }
+
+    fn full(size: usize, limits: ReadLimits) -> Result<Self> {
+        Self {
+            depth: 0,
+            max_object: size,
+            instructions: 0,
+            expanded: size as u64,
+        }
+        .checked(limits)
+    }
+
+    fn child(self, size: usize, instructions: usize, limits: ReadLimits) -> Result<Self> {
+        Self {
+            depth: self.depth + 1,
+            max_object: self.max_object.max(size),
+            instructions: self
+                .instructions
+                .checked_add(instructions)
+                .ok_or(InventoryFailure::ChainWorkspace)?,
             expanded: self
                 .expanded
-                .checked_add((instructions - self.instructions) as u64)
+                .checked_add(instructions as u64)
                 .and_then(|n| n.checked_add(size as u64))
                 .ok_or(InventoryFailure::LogicalBytes)?,
-        })
+        }
+        .checked(limits)
     }
 }
 
@@ -776,6 +776,16 @@ impl<'a> Packed<'a> {
         )
     }
 
+    pub(super) fn checked_entries(
+        &self,
+        limits: ReadLimits,
+    ) -> impl Iterator<Item = Result<(ObjectId, gix_object::Kind)>> + '_ {
+        self.physical.as_slice().iter().map(move |entry| {
+            entry.plan.checked(limits)?;
+            Ok((entry.id, entry.kind))
+        })
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = (ObjectId, gix_object::Kind)> + '_ {
         self.physical
             .as_slice()
@@ -808,6 +818,23 @@ impl VerifiedObjectProvider for &Packed<'_> {
         }))
     }
 
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        limits: ReadLimits,
+    ) -> Result<Option<gix_object::Header>> {
+        control.check()?;
+        let Some(record) = self.record(id) else {
+            return Ok(None);
+        };
+        record.plan.checked(limits)?;
+        Ok(Some(gix_object::Header {
+            kind: record.kind,
+            size: record.size,
+        }))
+    }
+
     fn object(
         &self,
         id: &oid,
@@ -817,7 +844,10 @@ impl VerifiedObjectProvider for &Packed<'_> {
     ) -> Result<Option<Object>> {
         control.check()?;
         self.record(id)
-            .map(|r| self.at(r.offset, control, budget, limits))
+            .map(|r| {
+                r.plan.checked(limits)?;
+                self.at(r.offset, control, budget, limits)
+            })
             .transpose()
     }
 }

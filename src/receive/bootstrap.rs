@@ -17,28 +17,35 @@ pub(super) enum Body {
 /// holding a transaction while reading the client or contacting storage.
 pub(super) fn check_staging<'a>(
     source: &Source,
-    names: impl Iterator<Item = &'a [u8]>,
+    names: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
     control: &Control,
+    capacity: &CapacityBudget,
 ) -> Result<()> {
     source.check()?;
-    let row = metadata::sql(&format!(
-        "SELECT encode(write_prefix,'hex') FROM permissions WHERE repo_id={}::uuid \
-         AND principal={} AND role IN ('writer','maintainer','owner') \
-         AND octet_length(write_prefix) <= {};",
+    control.check()?;
+    // Both callers supply the same bounded command batch (up to 10,000
+    // names of 1,024 bytes each). Never materialize the whole ACL here.
+    if names.len() == 0 {
+        return Err(invalid("missing staging commands"));
+    }
+    let bytes = 1024 + names.clone().map(|name| 2 * name.len() + 18).sum::<usize>();
+    let mut reservation = capacity.reservation(bytes)?;
+    let mut query = String::with_capacity(bytes);
+    reservation.resize(query.capacity())?;
+    use std::fmt::Write as _;
+    write!(
+        query,
+        "SELECT 1 WHERE 0 < ALL(ref_write_levels({}::uuid,{},",
         metadata::text(&source.snapshot.id),
         metadata::text(&source.principal),
-        CommandLimits::default().max_ref_bytes,
-    ))?;
-    let encoded = row
-        .strip_suffix('\n')
-        .ok_or_else(|| invalid("write denied"))?;
-    let prefix = crate::protocol::unhex(encoded.as_bytes())?;
-    for name in names {
-        control.check()?;
-        if !name.starts_with(&prefix) {
-            return Err(invalid("ref write denied"));
-        }
+    )?;
+    metadata::append_bytea_array(&mut query, names)?;
+    query.push_str("));");
+    control.check()?;
+    if metadata::sql(&query)?.trim() != "1" {
+        return Err(invalid("ref write denied"));
     }
+    control.check()?;
     Ok(())
 }
 
@@ -102,7 +109,12 @@ pub(super) fn run_http(
             {
                 return Err(invalid("bootstrap requires new refs and incoming objects"));
             }
-            check_staging(source, commands.iter().map(|cmd| cmd.name()), control)?;
+            check_staging(
+                source,
+                commands.iter().map(|cmd| cmd.name()),
+                control,
+                capacity,
+            )?;
             let plan = crate::blob::UploadPlan::begin(
                 source.store.clone(),
                 &source.snapshot.id,
@@ -155,7 +167,6 @@ impl CpuJob for Job {
             CommandSection::Commands(commands) => commands,
             CommandSection::Noop(token) => return noop(self.source, token, control, capacity),
         };
-        let capabilities = commands.capabilities();
         let projection = CommandProjection::from_batch(&commands, capacity, control)?;
         let validation = validate(
             &self.source,
@@ -170,7 +181,6 @@ impl CpuJob for Job {
         Ok(Prepared {
             validation,
             commands: projection,
-            capabilities,
             control: control.clone(),
             capacity: capacity.clone(),
             source: self.source,
@@ -282,19 +292,7 @@ fn validate(
     );
     let validated = validated?;
     validated.check()?;
-    let accepted = validated.commands().commands();
-    if accepted.len() != projection.updates().len() {
-        return Err(invalid("bootstrap command projection length changed"));
-    }
-    for (core, sql) in accepted.iter().zip(projection.updates()) {
-        control.check()?;
-        if oid(core.old())? != sql.old
-            || oid(core.new())? != sql.new
-            || core.name() != sql.name.as_slice()
-        {
-            return Err(invalid("bootstrap command projection changed"));
-        }
-    }
+    projection.check(validated.commands(), control)?;
     let count = validated.incoming_objects();
     if count == 0 {
         return Err(invalid("bootstrap updates require incoming objects"));

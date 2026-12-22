@@ -1,6 +1,8 @@
 # Install the released OCI chart, or supply a matching digest for a source checkout.
 fullnameOverride: git-rs
 replicaCount: 3
+# Required hostname anti-affinity leaves no surge slot on three nodes.
+rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
 podLabels: {sidecar.istio.io/inject: "true"}
 resources:
   requests: {cpu: "4", memory: 4Gi, ephemeral-storage: 256Mi}

@@ -302,6 +302,43 @@ class ImageHandoffContracts(unittest.TestCase):
         self.assertTrue(daemons.exports[0].stdout.closed)
         self.assertEqual(daemons.exports[0].returncode, 0)
 
+    def test_named_dependency_checks_docker_and_cri_against_the_same_manifest(self):
+        reference = "example.invalid/pg@" + MANIFEST
+        for docker_id in (IMAGE, MANIFEST):
+            for cri_id in (IMAGE, MANIFEST, FOREIGN):
+                daemons = ImageDaemons(docker_id=docker_id)
+                daemons.tags[reference] = docker_id
+                daemons.cri_id = cri_id
+                with self.subTest(docker_id=docker_id, cri_id=cri_id), \
+                        patch.object(kubernetes, "command", side_effect=daemons.command), \
+                        patch.object(kubernetes.subprocess, "Popen", side_effect=daemons.save), \
+                        patch.object(kubernetes.subprocess, "run", side_effect=daemons.import_stream):
+                    if cri_id == FOREIGN:
+                        with self.assertRaisesRegex(AssertionError, "dependency image identity changed"):
+                            kubernetes.bound_dependency("owned-cluster", reference)
+                    else:
+                        result = kubernetes.bound_dependency("owned-cluster", reference)
+                        self.assertEqual((result["docker_id"], result["cri_id"]), (docker_id, cri_id))
+
+    def test_named_index_needs_one_verified_linux_amd64_manifest(self):
+        media = "application/vnd.oci.image.index.v1+json"
+        selected = {"platform": {"os": "linux", "architecture": "amd64"}, "digest": MANIFEST,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json"}
+        for count in (0, 1, 2):
+            raw = json.dumps({"schemaVersion": 2, "manifests": [selected] * count}).encode()
+            index = "sha256:" + hashlib.sha256(raw).hexdigest()
+
+            def read(argv):
+                return SimpleNamespace(stdout={index: raw, MANIFEST: MANIFEST_BYTES}[argv[-1]])
+
+            with self.subTest(matches=count):
+                if count == 1:
+                    _, ids = kubernetes.imported_ids("cluster", ["tag", media, index], read, named=True)
+                    self.assertEqual(ids, {index, MANIFEST, IMAGE})
+                else:
+                    with self.assertRaisesRegex(AssertionError, "one linux/amd64"):
+                        kubernetes.imported_ids("cluster", ["tag", media, index], read, named=True)
+
     def test_missing_or_multiple_digest_candidates_are_rejected(self):
         for candidates in ([], [MANIFEST, "sha256:" + "5" * 64]):
             with self.subTest(candidates=candidates):

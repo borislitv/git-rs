@@ -74,10 +74,31 @@ CREATE TABLE repository_leases (
     expires_at timestamptz NOT NULL
 );
 CREATE INDEX ON repository_leases (repo_id, expires_at);
-ELSIF NOT (SELECT count(*)=1 AND min(version) IN (1,2) FROM schema_version) THEN
+ELSIF NOT (SELECT count(*)=1 AND min(version) IN (1,2,3) FROM schema_version) THEN
     RAISE EXCEPTION 'unsupported metadata schema version';
 END IF;
 END $initialize$;
+
+-- Resolve a batch in command order: 0 denied, 1 fast-forward, 2 maintain.
+-- Read the caller's grants once, then match exact byte prefixes at the lengths
+-- that actually occur. A broad writer never inherits a narrower maintainer.
+CREATE OR REPLACE FUNCTION ref_write_levels(p_repo uuid, p_principal text, p_names bytea[])
+RETURNS integer[] LANGUAGE sql STABLE SET search_path = pg_catalog, git_rs, pg_temp AS $$
+    WITH rules AS MATERIALIZED (
+        SELECT write_prefix, CASE WHEN role='writer' THEN 1 ELSE 2 END AS permission
+        FROM permissions WHERE repo_id=p_repo AND principal=p_principal
+          AND role IN ('writer','maintainer','owner') AND octet_length(write_prefix)<=1024
+    ), lengths AS MATERIALIZED (
+        SELECT DISTINCT octet_length(write_prefix) AS size FROM rules
+    )
+    SELECT ARRAY(
+        SELECT coalesce(max(permission),0)
+        FROM unnest(p_names) WITH ORDINALITY AS n(name,ordinal)
+        LEFT JOIN lengths l ON l.size<=octet_length(n.name)
+        LEFT JOIN rules g ON g.write_prefix=substring(n.name FROM 1 FOR l.size)
+        GROUP BY n.ordinal ORDER BY n.ordinal
+    );
+$$;
 
 -- Refresh the implementation for initialized version-1 databases as well.
 CREATE OR REPLACE FUNCTION publish(
@@ -86,11 +107,9 @@ CREATE OR REPLACE FUNCTION publish(
 ) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE
     r repositories%ROWTYPE;
-    permission permissions%ROWTYPE;
     previous operations%ROWTYPE;
-    current_oid bytea;
+    cmd record;
     zero_oid bytea := decode(repeat('00', 20), 'hex');
-    i integer;
     g bigint;
 BEGIN
     SELECT * INTO STRICT r FROM repositories WHERE id = p_repo FOR UPDATE;
@@ -108,8 +127,6 @@ BEGIN
         UPDATE operations SET confirmations = confirmations + 1 WHERE id = p_operation;
         RETURN previous.generation;
     END IF;
-    SELECT * INTO permission FROM permissions WHERE repo_id = p_repo AND principal = p_principal;
-    IF NOT FOUND OR permission.role = 'reader' THEN RAISE EXCEPTION 'write denied'; END IF;
     IF cardinality(p_names) IS NULL OR cardinality(p_names) NOT BETWEEN 1 AND 10000
        OR cardinality(p_old) IS DISTINCT FROM cardinality(p_names)
        OR cardinality(p_new) IS DISTINCT FROM cardinality(p_names)
@@ -120,31 +137,35 @@ BEGIN
        OR array_ndims(p_fast_forward) IS DISTINCT FROM 1 OR array_lower(p_fast_forward,1) IS DISTINCT FROM 1
        OR EXISTS (SELECT 1 FROM unnest(p_names) n GROUP BY n HAVING count(*) > 1)
     THEN RAISE EXCEPTION 'invalid command list'; END IF;
-    FOR i IN 1..cardinality(p_names) LOOP
-        IF p_names[i] IS NULL OR p_old[i] IS NULL OR p_new[i] IS NULL OR p_fast_forward[i] IS NULL
-           OR octet_length(p_old[i])<>20 OR octet_length(p_new[i])<>20
+    -- Unnest variable-length arrays together. Repeated subscripting scans
+    -- from the beginning of each bytea[] for every command in a large push.
+    FOR cmd IN
+        SELECT c.*, f.oid AS current_oid FROM unnest(p_names,p_old,p_new,p_fast_forward,
+            ref_write_levels(p_repo,p_principal,p_names)) WITH ORDINALITY
+            AS c(name,old_oid,new_oid,ff,permission,ordinal)
+        LEFT JOIN refs f ON f.repo_id=p_repo AND f.name=c.name ORDER BY c.ordinal
+    LOOP
+        IF cmd.name IS NULL OR cmd.old_oid IS NULL OR cmd.new_oid IS NULL OR cmd.ff IS NULL
+           OR octet_length(cmd.old_oid)<>20 OR octet_length(cmd.new_oid)<>20
         THEN RAISE EXCEPTION 'invalid command fields'; END IF;
-        IF substring(p_names[i] FROM 1 FOR octet_length(permission.write_prefix)) <> permission.write_prefix
-        THEN RAISE EXCEPTION 'ref write denied'; END IF;
-        SELECT oid INTO current_oid FROM refs WHERE repo_id = p_repo AND name = p_names[i];
-        IF coalesce(current_oid, zero_oid) <> p_old[i] THEN RAISE EXCEPTION 'stale old OID'; END IF;
-        IF p_names[i] = r.default_ref AND (p_new[i] = zero_oid OR p_fast_forward[i] IS NOT TRUE)
+        IF coalesce(cmd.permission,0)=0 THEN RAISE EXCEPTION 'ref write denied'; END IF;
+        IF coalesce(cmd.current_oid, zero_oid) <> cmd.old_oid THEN RAISE EXCEPTION 'stale old OID'; END IF;
+        IF cmd.name = r.default_ref AND (cmd.new_oid = zero_oid OR NOT cmd.ff)
         THEN RAISE EXCEPTION 'default branch protected'; END IF;
-        IF permission.role = 'writer' AND
-           (p_new[i] = zero_oid OR p_fast_forward[i] IS NOT TRUE OR
-            (substring(p_names[i] FROM 1 FOR 10) = convert_to('refs/tags/', 'UTF8') AND p_old[i] <> zero_oid))
+        IF cmd.permission = 1 AND
+           (cmd.new_oid = zero_oid OR NOT cmd.ff OR
+            (substring(cmd.name FROM 1 FOR 10) = convert_to('refs/tags/', 'UTF8') AND cmd.old_oid <> zero_oid))
         THEN RAISE EXCEPTION 'maintainer permission required'; END IF;
     END LOOP;
     g := r.generation + 1;
     INSERT INTO operations(id, repo_id, principal, commands, generation)
         VALUES(p_operation, p_repo, p_principal, p_commands, g);
-    FOR i IN 1..cardinality(p_names) LOOP
-        DELETE FROM refs WHERE repo_id = p_repo AND name = p_names[i];
-        IF p_new[i] <> zero_oid THEN
-            INSERT INTO refs VALUES(p_repo, p_names[i], p_new[i]);
-        END IF;
-        INSERT INTO ref_updates VALUES(p_operation, i, p_names[i], nullif(p_old[i], zero_oid), nullif(p_new[i], zero_oid));
-    END LOOP;
+    DELETE FROM refs f USING unnest(p_names) AS c(name) WHERE f.repo_id=p_repo AND f.name=c.name;
+    INSERT INTO refs(repo_id,name,oid)
+        SELECT p_repo,name,oid FROM unnest(p_names,p_new) AS c(name,oid) WHERE oid<>zero_oid;
+    INSERT INTO ref_updates(operation_id,ordinal,name,old_oid,new_oid)
+        SELECT p_operation,ordinal,name,nullif(old_oid,zero_oid),nullif(new_oid,zero_oid)
+        FROM unnest(p_names,p_old,p_new) WITH ORDINALITY AS c(name,old_oid,new_oid,ordinal);
     -- Validate the complete post-image while holding the same repository lock.
     IF EXISTS (
         -- A descendant lies in [name || '/', name || '0') in bytea order.

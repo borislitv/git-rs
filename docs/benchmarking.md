@@ -44,8 +44,10 @@ Docker build context. Do not enable CI, LFS smudging or client filters merely by
   separate profile at the same aggregate budget; report any increased total allocation explicitly.
 - Inspect SSH cgroup throttling, including authentication and bridge processes sharing its quota.
   A mostly idle backend does not prove that the SSH sidecar has spare CPU available.
-- Use [internal Prometheus metrics](metrics.md) to distinguish snapshot, materialization, native
-  Git, graph validation, upload and publication costs. Inclusive nested timings overlap.
+- Use [internal Prometheus metrics](metrics.md) for `snapshot`, receive (`receive_pack_prepare`,
+  `graph`, `upload`, `publish`) and fetch/clone (`upload_serve`). Inclusive wall times overlap.
+  The Rust server does not observe the legacy `materialize` and `git` phases. Measure native Git
+  separately on the client.
 - Inspect actual executable paths and subprocess counts. Distribution command launchers can add
   startup overhead even when the application itself is Rust. Attribute native-client launch cost
   separately from database execution, network RTT and object-transfer throughput.

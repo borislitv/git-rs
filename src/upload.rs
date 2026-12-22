@@ -8,7 +8,7 @@ use crate::{
     cpu_jobs::{CpuAdmission, CpuIoJob, CpuJob},
     engine::Engine,
     http, invalid,
-    object_source::{RangeStore, Source},
+    object_source::{RangeStore, Reader, Source},
     process,
     protocol::Framed,
     receive::transport::{self, Encoding, MemoryOutput},
@@ -47,7 +47,7 @@ pub fn ssh(
         .try_admit(operation)?
         .ok_or_else(|| invalid("upload CPU admission busy"))?;
     let io = admitted.io_control();
-    let source = acquire(slug, principal, &admitted)?;
+    let source = acquire(slug, Reader::Principal(principal), &admitted)?;
     let job = Upload {
         source,
         store: engine.store.clone(),
@@ -65,7 +65,7 @@ pub fn ssh(
 pub(crate) fn http(
     engine: &Engine,
     request: &http::Request,
-    principal: &str,
+    reader: Reader<'_>,
     input: &mut impl BufRead,
     output: &TcpStream,
 ) -> Result<()> {
@@ -87,7 +87,7 @@ pub(crate) fn http(
         .try_admit(operation)?
         .ok_or_else(|| invalid("upload CPU admission busy"))?;
     let io = admitted.io_control();
-    let source = acquire(&request.slug, principal, &admitted)?;
+    let source = acquire(&request.slug, reader, &admitted)?;
     let mut body = admitted.budget().buffer(0)?;
     if !discovery {
         let mut destination = MemoryOutput {
@@ -124,13 +124,14 @@ pub(crate) fn http(
     Ok(())
 }
 
-fn acquire(slug: &str, principal: &str, admitted: &CpuAdmission<'_>) -> Result<Arc<Source>> {
+fn acquire(slug: &str, reader: Reader<'_>, admitted: &CpuAdmission<'_>) -> Result<Arc<Source>> {
     auth::repository(slug)?;
-    auth::principal(principal)?;
+    if let Reader::Principal(id) = reader {
+        auth::principal(id)?;
+    }
     let io = admitted.io_control();
     io.control().check()?;
-    let source =
-        Source::acquire_snapshot(slug, principal, io.operation().clone(), admitted.budget())?;
+    let source = Source::acquire_snapshot(slug, reader, io.operation().clone(), admitted.budget())?;
     source.check()?;
     Ok(source)
 }

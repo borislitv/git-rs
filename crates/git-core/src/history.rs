@@ -299,6 +299,10 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 retained.insert(id, &self.control)?;
             }
             let mut rewritten = Map::new(self.capacity.clone(), keep)?;
+            // Removing parents or signatures can make distinct retained commits
+            // byte-identical. Sharing across branches is fine; collapsing vertices
+            // within a single branch would silently change its retained topology.
+            let mut branch_ids = Set::new(self.capacity.clone(), keep)?;
             let mut metadata_bytes = 0usize;
             for id in history.ids.as_slice().iter().rev() {
                 self.control.check()?;
@@ -318,6 +322,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     hash.update(chunk);
                 }
                 let new = hash.try_finalize()?;
+                if !branch_ids.insert(new, &self.control)? {
+                    return Err(invalid("history rewrite would merge retained commits"));
+                }
                 rewritten.insert(*id, new, &self.control)?;
                 if lookup.get(&new).is_none() {
                     let position = objects.as_slice().len();
@@ -468,6 +475,17 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for RewrittenProvider<P> 
         }
         self.base.transfer_header(id, control)
     }
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        limits: crate::ReadLimits,
+    ) -> Result<Option<Header>> {
+        if self.lookup.get(&id.to_owned()).is_some() {
+            return self.header(id, control);
+        }
+        self.base.transfer_header_with_limits(id, control, limits)
+    }
     fn object(
         &self,
         id: &oid,
@@ -504,6 +522,17 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for RewrittenProvider<P> 
         }
         self.base.packed_object(id, control)
     }
+    fn packed_object_for_output(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: &crate::selection::ObjectSelection,
+    ) -> Result<Option<crate::pack::ranges::PackedObject>> {
+        if self.lookup.get(&id.to_owned()).is_some() {
+            return Ok(None);
+        }
+        self.base.packed_object_for_output(id, control, output)
+    }
 }
 
 fn check(control: &Control) -> gix_error::Result {
@@ -526,7 +555,7 @@ mod tests {
 
     struct Source {
         identity: SnapshotIdentity,
-        commits: BTreeMap<ObjectId, Vec<u8>>,
+        objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
     }
 
     impl VerifiedObjectProvider for Source {
@@ -536,8 +565,8 @@ mod tests {
 
         fn header(&self, id: &oid, control: &Control) -> Result<Option<Header>> {
             control.check()?;
-            Ok(self.commits.get(id).map(|bytes| Header {
-                kind: Kind::Commit,
+            Ok(self.objects.get(id).map(|(kind, bytes)| Header {
+                kind: *kind,
                 size: bytes.len() as u64,
             }))
         }
@@ -549,15 +578,12 @@ mod tests {
             budget: &CapacityBudget,
             limits: ReadLimits,
         ) -> Result<Option<Object>> {
-            let Some(bytes) = self.commits.get(id) else {
+            let Some((kind, bytes)) = self.objects.get(id) else {
                 return Ok(None);
             };
             let mut data = budget.buffer(bytes.len())?;
             data.extend_controlled(bytes, limits.max_object_bytes, control)?;
-            Ok(Some(Object {
-                kind: Kind::Commit,
-                data,
-            }))
+            Ok(Some(Object { kind: *kind, data }))
         }
     }
 
@@ -606,6 +632,71 @@ mod tests {
     }
 
     #[test]
+    fn path_history_stops_inside_one_long_tree_name() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CancelScan(Control, AtomicUsize);
+
+        impl TestObserver for CancelScan {
+            fn observe(&self, checkpoint: TestCheckpoint) {
+                if matches!(checkpoint, TestCheckpoint::TreeEntryScan)
+                    && self.1.fetch_add(1, Ordering::Relaxed) == 2
+                {
+                    self.0.cancel();
+                }
+            }
+        }
+
+        let hash = gix_hash::Kind::Sha1;
+        let identity = SnapshotIdentity {
+            source: b"history-long-entry".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: hash,
+        };
+        let blob = gix_object::compute_hash(hash, Kind::Blob, b"")?;
+        let mut bytes = b"100644 ".to_vec();
+        bytes.resize(bytes.len() + (1 << 20), b'z');
+        bytes.push(0);
+        bytes.extend_from_slice(blob.as_slice());
+        let tree = gix_object::compute_hash(hash, Kind::Tree, &bytes)?;
+        let commit = format!(
+            "tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\nsynthetic\n"
+        )
+        .into_bytes();
+        let tip = gix_object::compute_hash(hash, Kind::Commit, &commit)?;
+        let source = Source {
+            identity: identity.clone(),
+            objects: BTreeMap::from([
+                (tip, (Kind::Commit, commit)),
+                (tree, (Kind::Tree, bytes)),
+                (blob, (Kind::Blob, Vec::new())),
+            ]),
+        };
+        let budget = CapacityBudget::new(4 << 20);
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let observer = Arc::new(CancelScan(control.clone(), AtomicUsize::new(0)));
+        let session = SnapshotSession::open(
+            source,
+            &identity,
+            control.with_observer(observer.clone()),
+            budget.clone(),
+            ReadLimits::default(),
+        )?;
+        let error = session
+            .path_history(tip, 1, b"short")
+            .err()
+            .expect("a cancelled scan must not report a path miss");
+        assert_eq!(
+            error.downcast_ref::<StopReason>(),
+            Some(&StopReason::Cancelled)
+        );
+        assert_eq!(observer.1.load(Ordering::Relaxed), 3);
+        assert_eq!(budget.used(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn history_cancellation_during_header_relocation_preserves_polled_cleanup() -> Result<()> {
         let mut source = Source {
             identity: SnapshotIdentity {
@@ -613,7 +704,7 @@ mod tests {
                 generation: b"one".to_vec(),
                 object_hash: gix_hash::Kind::Sha1,
             },
-            commits: BTreeMap::new(),
+            objects: BTreeMap::new(),
         };
         let mut parent = None;
         // The 65th retained header grows the already populated 64-owner vector.
@@ -624,7 +715,7 @@ mod tests {
             }
             bytes.extend_from_slice(b"author A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\nsynthetic\n");
             let id = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Commit, &bytes)?;
-            source.commits.insert(id, bytes);
+            source.objects.insert(id, (Kind::Commit, bytes));
             parent = Some(id);
         }
         let tip = parent.expect("65 physical commits");

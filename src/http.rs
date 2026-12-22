@@ -4,16 +4,19 @@ use crate::{
     engine::{Cgi, Engine},
     invalid,
     metrics::{self, Metric, Outcome, RequestTimer, Stage, Transport},
+    object_source::Reader,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::os::fd::AsFd;
+use std::time::Instant;
 
 mod groups;
 
 pub const MAX_BODY: u64 = 4 * 1024 * 1024 * 1024;
+// Longest supported GET: full slug, SHA-1 hex and an entirely escaped path.
+const MAX_REQUEST_LINE: usize = b"GET /.git/blame/?path= HTTP/1.1\r\n".len() + 200 + 40 + 3 * 4096;
 
 pub struct Request {
     pub slug: String,
@@ -53,8 +56,8 @@ impl Request {
         input: &mut impl BufRead,
         profile: crate::receive::ResourceProfile,
     ) -> Result<Self> {
-        let request_line = line(input, 4096)?;
-        let parts: Vec<_> = request_line.split(' ').collect();
+        let request_line = line(input, MAX_REQUEST_LINE)?;
+        let parts: Vec<_> = request_line.splitn(4, ' ').collect();
         let [method, uri, version] = parts.as_slice() else {
             return Err(invalid("invalid HTTP request"));
         };
@@ -279,9 +282,16 @@ pub fn handle_authenticated(
     handle_with_auth(&mut stream, engine, Authentication::Basic(credentials))
 }
 
+/// Separate, explicitly enabled upload-pack listener. There is no fallback
+/// between an authentication failure and anonymous access in either direction.
+pub fn handle_anonymous(mut stream: TcpStream, engine: &Engine) -> Result<()> {
+    handle_with_auth(&mut stream, engine, Authentication::Anonymous)
+}
+
 enum Authentication<'a> {
     Development(&'a str),
     Basic(&'a HttpCredentials),
+    Anonymous,
 }
 
 fn handle_with_auth(
@@ -327,6 +337,23 @@ fn handle_bounded(
             }
         };
     let principal = match authentication {
+        Authentication::Anonymous => {
+            // Return the same response for missing and private repositories.
+            // The lease, snapshot and ongoing checks independently enforce ACLs.
+            if request.authorization.is_some()
+                || request.service != Service::Upload
+                || !matches!(request.action, Action::Git(_))
+                || !crate::metadata::anonymous_allowed(&request.slug)?
+            {
+                // Reserve Unauthorized for a Basic challenge (HTTP 401).
+                timer.outcome(Outcome::Error);
+                stream.write_all(b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            crate::upload::http(engine, &request, Reader::Anonymous, &mut input, stream)?;
+            timer.outcome(Outcome::Success);
+            return Ok(());
+        }
         Authentication::Development(principal) => principal,
         Authentication::Basic(credentials) => match request.authenticate(credentials) {
             Some(principal) => principal,
@@ -355,11 +382,47 @@ fn handle_bounded(
         }
         return result;
     }
-    let result = crate::upload::http(engine, &request, principal, &mut input, stream);
+    let result = crate::upload::http(
+        engine,
+        &request,
+        Reader::Principal(principal),
+        &mut input,
+        stream,
+    );
     if result.is_ok() {
         timer.outcome(Outcome::Success);
     }
     result
+}
+
+// Closing the local writer wakes poll even when a client is waiting quietly.
+// This one-request connection expects no further data after the blame GET.
+fn watch_blame(peer: &impl AsFd, finished: &impl AsFd, operation: &crate::process::Operation) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    use rustix::net::{RecvFlags, recv};
+    let mut descriptors = [
+        PollFd::new(peer, PollFlags::IN),
+        PollFd::new(finished, PollFlags::IN),
+    ];
+    loop {
+        let remaining = operation
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let Ok(timeout) = Timespec::try_from(remaining) else {
+            break;
+        };
+        match poll(&mut descriptors, Some(&timeout)) {
+            Err(Errno::INTR) => continue,
+            Ok(_) if !descriptors[1].revents().is_empty() => return,
+            Ok(0) | Err(_) => break,
+            Ok(_) => match recv(peer, &mut [0u8][..], RecvFlags::DONTWAIT) {
+                Err(Errno::INTR | Errno::AGAIN) => continue,
+                _ => break,
+            },
+        }
+    }
+    operation.cancel();
 }
 
 fn handle_blame(
@@ -373,33 +436,12 @@ fn handle_blame(
 ) -> Result<()> {
     let operation = crate::process::Operation::current()
         .ok_or_else(|| invalid("blame requires a bounded operation"))?;
-    let mut peer = stream.try_clone()?;
-    peer.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let finished = AtomicBool::new(false);
+    let (finished, complete) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let response = std::thread::scope(|scope| {
-        struct Finish<'a>(&'a AtomicBool);
-        impl Drop for Finish<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        scope.spawn(|| {
-            let mut byte = [0];
-            while !finished.load(Ordering::Acquire) {
-                match peer.read(&mut byte) {
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        ) => {}
-                    _ => {
-                        operation.cancel();
-                        break;
-                    }
-                }
-            }
-        });
-        let _finish = Finish(&finished);
+        // Drop before scope joins the watcher, including on unwind.
+        let _complete = complete;
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || watch_blame(stream, &finished, &operation))?;
         match groups {
             Some(selection) => engine.blame(slug, principal, &selection.query(query)),
             None => engine.blame(slug, principal, query),
@@ -461,4 +503,30 @@ pub fn loopback(address: &str) -> Result<SocketAddr> {
         ));
     }
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::watch_blame;
+    use crate::process::Operation;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn blame_completion_wakes_a_quiet_peer_without_cancelling_output() {
+        use rustix::pipe::{PipeFlags, pipe_with};
+        let (peer, client) = UnixStream::pair().unwrap();
+        let (finished, complete) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let operation = Operation::new(2);
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| watch_blame(&peer, &finished, &operation));
+            drop(complete);
+            watcher.join().unwrap();
+        });
+        operation.check().unwrap();
+        let (finished, _complete) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        drop(client);
+        watch_blame(&peer, &finished, &operation);
+        assert!(std::time::Instant::now() < operation.deadline());
+        assert!(operation.check().is_err());
+    }
 }

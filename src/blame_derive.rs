@@ -358,6 +358,9 @@ pub(super) fn derive_source(
         let (build, phase) = classify(claim);
         (build, Some(phase))
     };
+    // Both attempts share one opportunity to import and roll a checkpoint.
+    // A setup failure before open leaves it available to the fallback.
+    let mut checkpoint_pending = env.reuse;
     let Attempt {
         outcome,
         publishable,
@@ -378,6 +381,7 @@ pub(super) fn derive_source(
                 open_session,
                 candidate,
                 attempt_map,
+                &mut checkpoint_pending,
                 body_build.as_ref(),
                 claim_phase,
             )
@@ -493,6 +497,7 @@ fn run_attempt(
     open_session: impl FnOnce(Option<WorkSet>) -> Result<SnapshotSession<LazySnapshot>>,
     mut imported: Option<completed::Imported>,
     attempt_map: bool,
+    checkpoint_pending: &mut bool,
     body_build: Option<&BuildLease>,
     claim_phase: Option<Phase>,
 ) -> Result<Attempt> {
@@ -538,7 +543,7 @@ fn run_attempt(
             budget,
             control,
             env.observer.clone(),
-            env.reuse,
+            std::mem::take(checkpoint_pending),
         )?)
     } else {
         None
@@ -561,12 +566,10 @@ fn run_attempt(
             let cold = env.resources == super::ResourceProfile::LargeV1
                 && !speculative
                 && match &work {
-                    Some(work) => {
-                        work.lock()
-                            .map_err(|_| invalid("blame workset poisoned"))?
-                            .revision
-                            == 0
-                    }
+                    Some(work) => work
+                        .lock()
+                        .map_err(|_| invalid("blame workset poisoned"))?
+                        .is_empty(),
                     None => true,
                 };
             let segmented = if cold {

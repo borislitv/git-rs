@@ -240,6 +240,8 @@ def schema():
     families[bootstrap + "inventory_progress_total"] = ("counter", {"unit": ("objects", "logical_bytes", "decoder_checkpoints")})
     for unit in ("pack_bytes", "objects", "logical_bytes", "decoder_checkpoints"):
         families[bootstrap + unit + "_total"] = ("counter", {})
+    families["git_rs_blame_group_reuses_total"] = ("counter", {})
+    families["git_rs_blame_lineage_extension_steps_total"] = ("counter", {"kind": ("fresh", "reused")})
     segment = "git_rs_blame_segment_"
     stages = ("planning", "execute", "reduce", "encode", "fallback")
     results = {"stage": stages, "outcome": ("completed", "declined", "failed", "stopped")}
@@ -355,10 +357,15 @@ def exposition(body, expected_version, now, skew):
 def timestamp(value):
     if not isinstance(value, str) or len(value) > 64:
         fail("invalid_last_scrape")
+    # Go emits RFC3339Nano. Python 3.10 accepts only 3 or 6 fractional digits.
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?"
+                         r"(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value, re.ASCII)
+    if not match:
+        fail("invalid_last_scrape")
+    seconds, fraction, zone = match.groups("")
+    micros = fraction[:6].ljust(6, "0")
     try:
-        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            fail("invalid_last_scrape")
+        parsed = datetime.datetime.fromisoformat(f"{seconds}.{micros}" + zone.replace("Z", "+00:00"))
         return number(parsed.timestamp())
     except (ValueError, OverflowError):
         fail("invalid_last_scrape")

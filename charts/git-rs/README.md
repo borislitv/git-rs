@@ -64,6 +64,10 @@ three instances of `git-source` and three of `git-cache` (required host anti-aff
 request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance requests
 2 CPU/4 GiB and has limits of 8 CPU/16 GiB.
 
+Serving replicas require three distinct hostnames. The example uses `maxSurge: 0`
+and `maxUnavailable: 1` so a rollout can free one of those hosts before scheduling
+its replacement. A zero-unavailable rollout needs room on a fourth eligible host.
+
 1. Copy the example values; set real endpoint, CA, Gateway, classes, bucket names, repository
    slug and Git principal. Provide distinct, stable installation UUIDs for `haCache.namespace`
    and `haCache.owner`. Provision the namespace, operators and HTTPS/mTLS path. The pack bucket
@@ -77,21 +81,40 @@ request 4 CPU/4 GiB and have limits of 16 CPU/16 GiB. Each PostgreSQL instance r
    `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.0-rc.4` or later OCI release. The package pins the matching server
+3. Use the `0.1.10` OCI chart with these example values. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.0-rc.4 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.10 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
    One normal Job initializes empty source and cache schemas, registers the cache namespace and
-   binds the dedicated worker login. `serve` starts after `schema-ready` succeeds. There is no
-   post-install hook waiting on a pod that itself needs migrations. On an existing older database
-   run the appropriate explicit migrations with compatible writers quiesced before upgrading.
+   binds the dedicated worker login. There is no post-install hook waiting on a pod that itself
+   needs migrations. On an existing older database run the appropriate explicit migrations
+   with compatible writers quiesced before upgrading.
+
+   With `repositoryWarmer.enabled`, **every new serving pod** runs `schema-ready` before
+   `serve`, even after bootstrap has completed. Both PostgreSQL primaries must be reachable.
+   The source schema must support warming; the cache layout, active namespace, owner, role
+   and quota or persistent policy must match. A cache outage therefore blocks replacements
+   and a full cold start. Avoid recycling serving pods during an outage. Their readiness
+   probe checks the source primary; it does not repeat the startup checks or wait for
+   cached results. Keep a restored or rebuilt cache isolated from live consumers until
+   it is initialized or migrated and `schema-ready` passes with the serving configuration.
+
+   If bootstrap fails, inspect the Job and its pod logs and fix the cause first. The same
+   pod template produces the same Job name. If the Job still exists with condition
+   `Failed=True`, confirm the namespace and Helm release ownership. Set `job` to that failed
+   Job's exact `<name>-init-<hash>` name, run the following command and repeat the Helm command
+   above. Do not delete a running or successful Job.
+
+   ```bash
+   kubectl -n git-prod delete job "${job:?set the failed bootstrap Job name}" --cascade=foreground --wait=true
+   ```
 4. Create the actual repository and grant the configured Git principal at least read access
    through normal administration. With `rc.4` or later, use `repositoryWarmer.repository: /`
    for a single repository at the Smart HTTP origin root. `/` is an exact slug, not a wildcard.
@@ -209,13 +232,15 @@ establish HA; test partitions, primary loss, fencing and recovery before a produ
 
 ## Authenticated HTTP and Gateway API
 
-HTTP is opt-in. `http.enabled: true` requires an existing `http.credentialsSecret`;
+Authenticated HTTP is opt-in. `http.enabled: true` requires an existing `http.credentialsSecret`;
 `http.credentialsKey` defaults to `credentials`. The Secret file contains one `PRINCIPAL TOKEN`
 mapping per line. Tokens are 32–128 base64url characters; use independent high-entropy tokens
 and keep the file out of values and version control. HTTP Basic uses the principal as username
 and token as password. Authorization is checked on every request, not taken from identity headers.
-The chart mounts the Secret read-only at `/etc/git-rs/http/credentials` (directory projection,
-not subPath, so rotation propagates). `http.port` defaults to 8080 and controls both Service and
+The chart mounts the Secret read-only at `/etc/git-rs/http/credentials`. Kubernetes updates
+the projected file, but `serve` loads it only at startup. After changing the Secret, restart
+the serving Deployment and wait for the rollout to finish. Old replicas retain the previous
+mapping until they stop. `http.port` defaults to 8080 and controls both Service and
 backend listener; 8081 is reserved for health and metrics. HTTP does not disable SSH.
 
 The internal `health` port also serves Prometheus metrics at `/metrics`; see
@@ -276,6 +301,25 @@ An isolated local fixture may use plaintext solely to test the authenticated bac
 not as a deployable external profile. Gateway attachment, `Accepted`/`ResolvedRefs` conditions,
 TLS trust and real native Git through Istio require runtime verification; Helm rendering proves
 none of them. The example uses reserved domains and must be configured before installation.
+
+### Anonymous clone and fetch
+
+`anonymousHttp.enabled` defaults to `false`. To allow unauthenticated Git reads
+on a separate port, configure the same serving Deployment:
+
+```yaml
+service: {type: ClusterIP}
+anonymousHttp: {enabled: true, port: 8082}
+```
+
+This adds a Service port named `http-anon`. It can coexist with SSH and Basic
+or run alone. The chart's `httpRoute` always targets Basic. Configure a separate
+HTTPS route to the anonymous port and restrict its network reachability before
+granting [anonymous access](../../OPERATIONS.md#anonymous-http-listener). No
+repository is public by default. Keep the Service internal; route only the desired
+ports. `listenHost: "[::]"` selects IPv6 for HTTP, health and built-in OpenSSH.
+In particular, the built-in SSH listener now follows `listenHost`; a separate
+IPv4 listener is not implied by `[::]`. Use the default `0.0.0.0` for IPv4.
 
 ### Real Istio verification
 
@@ -360,6 +404,54 @@ listener uses root only for authentication/privilege separation, with `SETUID`, 
 capability-free root init container copies the host key to a root-private RAM volume so `fsGroup`
 does not make its live key group-readable. Account for this in namespace admission policy.
 
+### Trusted SSH adapter
+
+With `ssh.enabled: true`, leaving `ssh.adapter: {}` uses the built-in OpenSSH
+configuration. Set `ssh.adapter.container` to replace it with an authentication
+server you trust to assert **any** login. The built-in configuration, host-key
+copy and key map are then omitted. For example, with a site-supplied image:
+
+```yaml
+ssh:
+  enabled: true
+  adapter:
+    container:
+      image: registry.example.invalid/git-ssh:1
+      args: ["--listen=:2222", "--config=/config/server.yaml"]
+      resources:
+        requests: {cpu: 100m, memory: 64Mi}
+        limits: {cpu: "1", memory: 128Mi}
+      volumeMounts:
+        - {name: adapter-settings, mountPath: /config, readOnly: true}
+    volumes:
+      - name: adapter-settings
+        secret: {secretName: ssh-settings}
+```
+
+Pin trusted images by digest. Both `container` and optional `init` accept
+`image`, `command`, `args`, `resources` and `volumeMounts`. Specify requests
+and limits on each adapter process; `ssh.resources` applies only to built-in
+OpenSSH. Use distinct
+`adapter-` volumes backed by Secret, ConfigMap or size-limited emptyDir. Neither
+inherits backend credentials. Both run as UID/GID 10001, without capabilities,
+with a read-only root filesystem. Only the server gets the read-only bridge
+mount; the server must listen on TCP 2222 for the Service and readiness probe.
+
+Authenticate the key or certificate, map it to one stable user or service ID,
+and reject unknown or ambiguous identities. Disable interactive sessions,
+forwarding and arbitrary environment variables. Pass the original command as
+`SSH_ORIGINAL_COMMAND`, optionally `GIT_PROTOCOL`, and connect session streams
+to the matching `git-rs` binary included in your image. Execute directly:
+
+```text
+git-rs ssh --socket /run/git-rs/private/ssh.sock --principal ID
+```
+
+Never evaluate the requested command with a shell. The shared SSH username and
+client-supplied fields cannot select `ID`. The private `git-rs-ssh-1` Unix socket
+accepts trusted assertions; keep it private to the pod. Configure repository
+roles through [backend administration](../../OPERATIONS.md#repository-administration).
+
 ## TLS PostgreSQL/S3 Secrets
 
 CNPG normally creates `<cluster>-app` (password) and `<cluster>-ca` (`ca.crt`) Secrets. External
@@ -396,9 +488,9 @@ Edit `.local/values.yaml` for the selected profile and precreate the required Se
 
 ```sh
 helm upgrade --install git-rs oci://ghcr.io/borislitv/charts/git-rs \
-  --version 0.1.0-rc.2 --namespace git-backend -f .local/values.yaml \
+  --version 0.1.10 --namespace git-backend -f .local/values.yaml \
   --wait --timeout 10m
-kubectl -n git-backend exec deployment/git-rs-git-rs -c backend -- \
+kubectl -n git-backend exec deployment/git-rs -c backend -- \
   git-rs create team/project alice
 ```
 
@@ -409,7 +501,7 @@ migrations. Do not route client traffic until the Helm operation and migration J
 ### Separate elected maintenance
 
 Maintenance is disabled by default. First upgrade the source schema with
-`maintenance.enabled=false` and verify committed schema v2. Then apply the same
+`maintenance.enabled=false` and [verify committed schema v3](../../OPERATIONS.md#source-layout-3). Then apply the same
 image digest with `examples/maintenance.yaml` and the configured platform values.
 The post-upgrade migration hook runs after ordinary resources; do not enable
 workers in the first upgrade and wait for them to migrate their own schema.
@@ -447,7 +539,7 @@ Use a TCP load balancer for SSH or a controlled local port-forward for evaluatio
 to sidecar port 2222. Verify the server host key before using the shared account:
 
 ```sh
-kubectl -n git-backend port-forward service/git-rs-git-rs 2222:22
+kubectl -n git-backend port-forward service/git-rs 2222:22
 # In another terminal, after provisioning trusted known_hosts:
 GIT_SSH_COMMAND='ssh -p 2222 -o StrictHostKeyChecking=yes' \
   git clone git-rs@127.0.0.1:team/project.git
@@ -460,8 +552,9 @@ to bind HTTP and kubelet probes on IPv6. `rollingUpdate` and `podLabels` configu
 the serving Deployment without changing which pods the Service selects.
 Changing host keys requires a controlled pod rollout because the init container makes a private
 copy. Identity-map Secrets are read by the authorization helper on authentication; Secret projection
-updates follow Kubernetes propagation delays. Rotate database/S3 credentials with a controlled
-rollout because they are process environment values.
+updates follow Kubernetes propagation delays. Rotate HTTP credentials with a serving rollout
+because `serve` reads them once. Rotate database/S3 credentials with a controlled rollout
+because they are process environment values.
 
 See [operations and recovery](../../OPERATIONS.md)
 for backup/truncation semantics, resource limits and unverified production properties.

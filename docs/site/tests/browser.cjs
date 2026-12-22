@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright-core');
 
 const site = path.resolve(process.env.SITE_DIRECTORY || path.join(__dirname, '..'));
@@ -38,18 +39,32 @@ const evidence = {
 async function exercise(page, address) {
   const errors = [];
   const externalRequests = [];
-  const base = new URL('.', address);
-  const allowed = new Set([address, ...['app.js', 'architecture-data.js', 'guide-data.js', 'style.css', 'graph.js', 'graph.css', 'evidence.js', 'local-evidence.js', 'favicon.svg'].map((file) => new URL(file, base).href)]);
-  page.setDefaultTimeout(10000);
-  page.on('pageerror', (error) => errors.push(error.message));
-  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  page.on('request', (request) => {
-    if (!allowed.has(request.url())) externalRequests.push(request.url());
+  const entry = new URL(address);
+  entry.hash = '';
+  const companionURL = new URL('graphs/git-rs.html', entry).href;
+  const assets = ['app.js', 'architecture-data.js', 'guide-data.js', 'style.css', 'graph.js',
+    'graph.css', 'evidence.js', 'local-evidence.js', 'favicon.svg'];
+  const allowed = new Set([entry.href, ...assets.map((file) => new URL(file, entry).href)]);
+  let openingCompanion = false;
+  // The popup's first request and early script errors can precede the popup event.
+  const context = page.context();
+  context.setDefaultTimeout(10000);
+  context.on('weberror', (event) => errors.push(event.error().message));
+  context.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  context.on('request', (request) => {
+    const url = request.url().split('#', 1)[0];
+    if (openingCompanion && url === companionURL && request.isNavigationRequest() && request.resourceType() === 'document') {
+      openingCompanion = false;
+      return;
+    }
+    if (!allowed.has(url) || request.serviceWorker() || request.frame() !== page.mainFrame()) {
+      externalRequests.push(request.url());
+    }
   });
   await page.goto(address, { waitUntil: 'load' });
   await page.waitForSelector('.grg-node');
-  const bundledItems = await page.evaluate(() => globalThis.GIT_RS_LOCAL_EVIDENCE?.items.length || 0);
-  if (bundledItems) {
+  const bundledItems = await page.evaluate(() => globalThis.GIT_RS_LOCAL_EVIDENCE?.items.length ?? null);
+  if (bundledItems !== null) {
     assert.equal(await page.locator('#evidence-content .imported-evidence').count(), bundledItems);
     const conclusions = await page.evaluate(() => globalThis.GIT_RS_LOCAL_EVIDENCE.items.filter((item) => item.takeaways?.length).length);
     assert.equal(await page.locator('.performance-observation').count(), conclusions);
@@ -60,16 +75,25 @@ async function exercise(page, address) {
       await page.locator('#performance-observations').evaluate((node) => node.scrollIntoView({ block: 'start' }));
       await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIRECTORY, `measurements-${page.viewportSize().width}.png`) });
     }
+    await page.locator('#clear-evidence').click();
+    assert.equal(await page.evaluate(() => Object.hasOwn(globalThis, 'GIT_RS_LOCAL_EVIDENCE')), false);
+    assert.equal(await page.locator('.imported-evidence, .performance-observation').count(), 0);
+    assert.match(await page.locator('#deployment-scope').innerText(), /Локальная сборка/);
+    await page.reload({ waitUntil: 'load' });
+    assert.equal(await page.evaluate(() => globalThis.GIT_RS_LOCAL_EVIDENCE.items.length), bundledItems);
+    assert.equal(await page.locator('#evidence-content .imported-evidence').count(), bundledItems);
     await page.locator('#tab-overview').click();
   }
   assert.ok(await page.locator('#component-map button').count() >= 16);
   assert.ok(await page.locator('#flow-select option').count() >= 8);
   if (await page.locator('#archify-link').count()) {
+    openingCompanion = true;
     const [companion] = await Promise.all([
       page.waitForEvent('popup'), page.locator('#archify-link').click(),
     ]);
     await companion.waitForLoadState('load');
-    assert.ok(companion.url().endsWith('/graphs/git-rs.html'));
+    openingCompanion = false;
+    assert.equal(companion.url(), companionURL);
     assert.equal(await companion.locator('html').getAttribute('lang'), 'ru');
     assert.ok(await companion.locator('svg').count() > 0);
     assert.ok((await companion.locator('body').innerText()).includes('Source PostgreSQL'));
@@ -177,6 +201,7 @@ async function exercise(page, address) {
     name: 'synthetic.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(evidence)),
   });
   await page.waitForFunction(() => document.querySelector('#evidence-status').textContent.includes('загружено'));
+  assert.equal(await page.evaluate(() => Object.hasOwn(globalThis, 'GIT_RS_LOCAL_EVIDENCE')), false);
   const content = page.locator('#evidence-content');
   assert.equal(await content.locator('img').count(), 0);
   assert.equal(await content.locator('script').count(), 0);
@@ -283,7 +308,7 @@ async function exercise(page, address) {
     await exercise(desktop, process.env.BASE_URL || `http://127.0.0.1:${server.address().port}/`);
     await desktop.close();
     const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true });
-    await exercise(mobile, process.env.BASE_URL || `file://${site}/index.html`);
+    await exercise(mobile, process.env.BASE_URL || pathToFileURL(path.join(site, 'index.html')).href);
     await mobile.close();
     console.log('PASS: desktop/mobile graph, 8 flows, 35 steps, cache layers, parameters, evidence and offline request checks');
   } finally {

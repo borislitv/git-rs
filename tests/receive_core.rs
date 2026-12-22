@@ -496,9 +496,10 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     let budget = CapacityBudget::new(64 * 1024 * 1024);
     let vendor = budget::Budget::new(budget.clone())?;
     let read = limits();
-    // These are independent requests. In debug builds the combined work can
-    // exhaust one request's deadline before the workspace check even starts.
-    let serial_control = control();
+    // Give each inventory and the full independent readback its own deadline.
+    // In debug builds decoding and rehashing all 108 objects is substantial.
+    let inventory_control = || Control::new(Instant::now() + Duration::from_secs(30));
+    let serial_control = inventory_control();
     let old = Packed::open_with_reuse(
         &bytes,
         &identity,
@@ -512,7 +513,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     )?;
     let mut serial = Vec::new();
     old.write_index(&mut serial, &serial_control)?;
-    let forest_control = control();
+    let forest_control = inventory_control();
     let new = Packed::open_forest(
         &bytes,
         &identity,
@@ -541,7 +542,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     assert_eq!(idx, serial);
     drop((old, new));
     let source = Ranges(&bytes);
-    let staged_control = control();
+    let staged_control = inventory_control();
     let staged = Packed::open_ranges(
         &source,
         &identity,
@@ -555,10 +556,9 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     let mut index = Vec::new();
     staged.write_index(&mut index, &staged_control)?;
     assert_eq!(index, serial);
+    let readback = inventory_control();
     for id in ids {
-        let object = (&staged)
-            .object(&id, &staged_control, &budget, read)?
-            .unwrap();
+        let object = (&staged).object(&id, &readback, &budget, read)?.unwrap();
         assert_eq!(object_id(object.kind, object.data.as_slice()), id);
     }
     drop(staged);

@@ -442,20 +442,82 @@ fn row_unit_and_actual_backing_caps_evict_without_unbounded_growth() {
 }
 
 #[test]
+fn mixed_workset_reuses_imports_but_only_exports_local_units() {
+    let budget = CapacityBudget::new(4 << 20);
+    let control = control();
+    let scope = scope(&[7; 32], b"alice");
+    let mapping = |n: u8| UnitKey::Mapping {
+        before: ObjectId::from([n; 20]),
+        after: ObjectId::from([n + 1; 20]),
+        tuning: 0,
+        producer: scope.producer,
+        options: scope.options,
+    };
+    {
+        let mut original = BatchSnapshot::new(budget.clone()).unwrap();
+        assert!(original.is_empty());
+        original.insert(hello(), b"hello\n", &control).unwrap();
+        original.insert(mapping(1), b"A", &control).unwrap();
+        let wire = original.encode(&scope, &control).unwrap();
+        drop(original);
+        let mut live =
+            BatchSnapshot::decode(&[wire.as_slice()], &scope, budget.clone(), &control).unwrap();
+        assert!(!live.is_empty());
+        assert_eq!(live.revision, 0);
+        assert!(!live.can_checkpoint());
+        let UnitKey::Object { oid, kind } = hello() else {
+            unreachable!()
+        };
+        let object = live.object(oid, kind, &control).unwrap().unwrap();
+        assert_eq!(object.data.as_slice(), b"hello\n");
+        let mut out = [0; 1];
+        assert_eq!(live.load(mapping(1), &mut out, &control).unwrap(), Some(1));
+        assert_eq!(&out, b"A");
+        let empty = UnitKey::Object {
+            oid: ObjectId::from(openssl::sha::sha1(b"blob 0\0")),
+            kind: Kind::Blob,
+        };
+        assert!(live.insert(empty, b"", &control).unwrap());
+        assert!(!live.can_checkpoint(), "metadata would displace mappings");
+        assert!(live.insert(mapping(2), b"B", &control).unwrap());
+        assert!(live.can_checkpoint());
+        let next = live.encode(&scope, &control).unwrap();
+        let mut saved =
+            BatchSnapshot::decode(&[next.as_slice()], &scope, budget.clone(), &control).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.load(mapping(1), &mut out, &control).unwrap(), None);
+        assert!(saved.object(oid, kind, &control).unwrap().is_none());
+        assert_eq!(saved.load(mapping(2), &mut out, &control).unwrap(), Some(1));
+        assert_eq!(&out, b"B");
+        assert_eq!(saved.load(empty, &mut out, &control).unwrap(), Some(0));
+        assert_eq!(live.load(mapping(1), &mut out, &control).unwrap(), Some(1));
+        assert_eq!(&out, b"A");
+        assert_eq!(live.imported_mapping_loads, 2);
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn source_metadata_stream_cannot_evict_imported_mappings_before_the_seam() {
     let budget = CapacityBudget::new(4 * 1024 * 1024);
     let control = control();
-    let mut batch = BatchSnapshot::new(budget.clone()).unwrap();
+    let scope = scope(&[7; 32], b"alice");
+    let mut original = BatchSnapshot::new(budget.clone()).unwrap();
     let mapping = UnitKey::Mapping {
         before: ObjectId::from([1; 20]),
         after: ObjectId::from([2; 20]),
         tuning: 0,
-        producer: [3; 32],
-        options: [4; 32],
+        producer: scope.producer,
+        options: scope.options,
     };
-    batch
+    original
         .insert(mapping, b"complete mapping store fixture", &control)
         .unwrap();
+    let frame = original.encode(&scope, &control).unwrap();
+    drop(original);
+    let mut batch =
+        BatchSnapshot::decode(&[frame.as_slice()], &scope, budget.clone(), &control).unwrap();
+    drop(frame);
     for n in 0..8192 {
         let bytes = format!("physical metadata fixture {n}");
         // Generate independent valid physical fixture identities with OpenSSL.
@@ -473,13 +535,15 @@ fn source_metadata_stream_cannot_evict_imported_mappings_before_the_seam() {
             )
             .unwrap();
     }
+    assert_eq!(batch.len(), RECORDS);
+    assert_eq!(batch.imported_mapping_loads, 0);
     let mut out = [0; 64];
     let size = batch
         .load(mapping, &mut out, &control)
         .unwrap()
         .expect("metadata erased a not-yet-consumed mapping");
     assert_eq!(&out[..size], b"complete mapping store fixture");
-    assert!(batch.len() <= RECORDS);
+    assert_eq!(batch.imported_mapping_loads, 1);
     drop(batch);
     assert_eq!(budget.used(), 0);
 }

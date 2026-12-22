@@ -59,8 +59,9 @@ subject to the full decode checks.
 object identity. The root `Source`/`RangeStore` adapter preserves source authority,
 budget identity and reader pins through byte paths and cross-pack delta resolution.
 An absent physical empty tree stays absent. Typed object selection distinguishes
-commit reachability from complete tree/blob/tag closure. Compaction enumerates the
-complete catalog, including physically present unreachable objects.
+commit reachability from complete tree/blob/tag closure. Compaction preserves the
+complete catalog, including unreachable objects: it retains a proven bootstrap
+pack in place and enumerates every object in the packs being replaced.
 
 `CpuExecutor` has a fixed worker count, bounded queue and request-local `Control`.
 Dropping a completion `Ticket` does not cancel independently owned work; explicit
@@ -109,7 +110,7 @@ linear-history optimizations need complete semantic alternatives. Test varied
 history shapes and unrelated-path changes as well as large-file stress cases.
 
 Data-plane paths use demand-driven indexes and 4 MiB immutable ranges, bounded by
-4096 refs, 1 MiB ref names, 4096 packs and 128 MiB aggregate index bytes. An
+10,000 refs, 1,024 bytes per ref name, 4,096 packs and 128 MiB aggregate index bytes. An
 individual source pack is at most 12 GiB; it is not loaded as one buffer. Encoded
 pack reuse first authenticates its full catalogued byte stream in bounded ranges
 and retains proof only for that job. Metadata has a separate <=128 MiB bound.

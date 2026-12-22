@@ -12,19 +12,80 @@ use git_rs::{
     protocol, serving_socket,
 };
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn option(args: &[String], key: &str) -> Result<String> {
     args.windows(2)
         .find(|pair| pair[0] == key)
         .map(|pair| pair[1].clone())
         .ok_or_else(|| invalid(&format!("missing {key}")))
+}
+
+// Every serve/ssh option takes exactly one value. A path or a principal may
+// itself be spelled like a flag, so only inspect keys at option boundaries.
+fn paired_options<'a>(
+    args: &'a [String],
+    allowed: &[&str],
+) -> Result<std::collections::BTreeMap<&'a str, &'a str>> {
+    let mut options = std::collections::BTreeMap::new();
+    for pair in args.chunks(2) {
+        let [key, value] = pair else {
+            return Err(invalid("missing option value"));
+        };
+        if !allowed.contains(&key.as_str())
+            || options.insert(key.as_str(), value.as_str()).is_some()
+        {
+            return Err(invalid("unknown or duplicate HTTP or socket option"));
+        }
+    }
+    Ok(options)
+}
+
+fn truncate_options(args: &[String]) -> Result<(usize, &Path, bool)> {
+    // Both REPO and PRINCIPAL can legally be named like an option.
+    let mut options = args.iter().skip(4).map(String::as_str);
+    let (mut keep, mut backup, mut drop_other_refs) = (None, None, false);
+    while let Some(key) = options.next() {
+        match key {
+            "--keep" if keep.is_none() => {
+                let count = options.next().ok_or_else(|| invalid("missing count"))?;
+                keep = Some(count.parse()?);
+            }
+            "--backup" if backup.is_none() => {
+                let path = options
+                    .next()
+                    .ok_or_else(|| invalid("missing backup path"))?;
+                backup = Some(Path::new(path));
+            }
+            "--drop-other-refs" if !drop_other_refs => drop_other_refs = true,
+            _ => return Err(invalid("unknown or duplicate truncate option")),
+        }
+    }
+    Ok((
+        keep.ok_or_else(|| invalid("missing --keep"))?,
+        backup.ok_or_else(|| invalid("missing --backup"))?,
+        drop_other_refs,
+    ))
+}
+
+fn cleanup_wait(options: &[String]) -> Result<Option<u64>> {
+    match options {
+        [] => Ok(None),
+        [key, value] if key == "--wait" => {
+            let seconds = value.parse()?;
+            if !(1..=300).contains(&seconds) {
+                return Err(invalid("cleanup wait must be in 1..=300 seconds"));
+            }
+            Ok(Some(seconds))
+        }
+        _ => Err(invalid("expected cleanup REPO PRINCIPAL [--wait SECONDS]")),
+    }
 }
 
 fn source_cache_bytes() -> Result<usize> {
@@ -52,33 +113,75 @@ fn blame_capacity(name: &str, default: usize) -> Result<usize> {
     })
 }
 
+fn connect_bridge(path: &Path, operation: &git_rs::process::Operation) -> Result<UnixStream> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let address = SocketAddrUnix::new(path)?;
+    loop {
+        operation.check()?;
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        match connect(&fd, &address) {
+            Ok(()) => {
+                let socket = UnixStream::from(fd);
+                socket.set_nonblocking(false)?;
+                operation.check()?;
+                return Ok(socket);
+            }
+            // Linux AF_UNIX reports a full listen queue as EAGAIN. No
+            // connection is pending on this fd: retry with a fresh socket.
+            Err(Errno::AGAIN | Errno::INTR) => {
+                drop(fd);
+                let remaining = operation
+                    .deadline()
+                    .saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn bridge(args: &[String]) -> Result<()> {
-    let principal = option(args, "--principal")?;
-    auth::principal(&principal)?;
+    let options = paired_options(&args[2..], &["--principal", "--socket"])?;
+    let principal = *options
+        .get("--principal")
+        .ok_or_else(|| invalid("missing --principal"))?;
+    auth::principal(principal)?;
     let original = std::env::var("SSH_ORIGINAL_COMMAND")?;
     let (service, slug) = auth::ssh_command(&original)?;
-    let mut socket = UnixStream::connect(option(args, "--socket")?)?;
     // The backend enforces its configured absolute budget. The independent
     // bridge must admit any supported backend budget, even without its config.
-    let maximum = Duration::from_secs(git_rs::process::MAX_OPERATION_SECONDS);
-    socket.set_read_timeout(Some(maximum))?;
-    socket.set_write_timeout(Some(maximum))?;
+    let operation = git_rs::process::Operation::new(git_rs::process::MAX_OPERATION_SECONDS);
+    let path = options
+        .get("--socket")
+        .ok_or_else(|| invalid("missing --socket"))?;
+    let mut socket = connect_bridge(Path::new(path), &operation)?;
+    let control = git_rs::receive_io::IoControl::new(operation.clone())?;
+    let mut handshake =
+        git_rs::receive_io::StreamOutput::new(socket.try_clone()?.into(), control.clone())?;
     for field in [
         "git-rs-ssh-1",
-        &principal,
+        principal,
         slug,
         service.name(),
         &std::env::var("GIT_PROTOCOL").unwrap_or_default(),
     ] {
-        protocol::write_packet(&mut socket, field.as_bytes())?;
+        protocol::write_packet(&mut handshake, field.as_bytes())?;
     }
-    socket.flush()?;
-    let operation = git_rs::process::Operation::new(git_rs::process::MAX_OPERATION_SECONDS);
-    let control = git_rs::receive_io::IoControl::new(operation.clone())?;
+    handshake.flush()?;
+    drop(handshake);
     let input = git_rs::receive_io::ReceiveInput::stdin(control.clone())?;
     let writer = socket.try_clone()?;
     let interrupt = socket.try_clone()?;
-    let mut output = BridgeOutput::new(operation.clone())?;
+    let mut output = PollOutput::stdout(operation.clone())?
+        .ok_or_else(|| invalid("SSH bridge stdout must be an exclusive pipe or stream socket"))?;
     std::thread::scope(|scope| {
         let sender = scope.spawn(move || {
             let result = input.forward_to(&writer);
@@ -104,19 +207,26 @@ fn bridge(args: &[String]) -> Result<()> {
     })
 }
 
-/// Exclusive bridge stdout. No global stdio lock survives a blocked client.
+/// Exclusive bridge or history stdout. No global stdio lock survives a blocked client.
 /// Pipe writes are <= PIPE_BUF after writable readiness; sockets use per-call
 /// nonblocking sends. Arbitrary devices/files lack this stop contract.
-struct BridgeOutput {
+struct PollOutput {
     fd: std::os::fd::OwnedFd,
     socket: bool,
     operation: Arc<git_rs::process::Operation>,
 }
 
-impl BridgeOutput {
-    fn new(operation: Arc<git_rs::process::Operation>) -> Result<Self> {
+impl PollOutput {
+    fn stdout(operation: Arc<git_rs::process::Operation>) -> Result<Option<Self>> {
         use std::os::fd::AsFd;
         let fd = std::io::stdout().as_fd().try_clone_to_owned()?;
+        Self::from_fd(fd, operation)
+    }
+
+    fn from_fd(
+        fd: std::os::fd::OwnedFd,
+        operation: Arc<git_rs::process::Operation>,
+    ) -> Result<Option<Self>> {
         let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode);
         let socket = match kind {
             rustix::fs::FileType::Fifo => false,
@@ -125,37 +235,36 @@ impl BridgeOutput {
             {
                 true
             }
-            _ => {
-                return Err(invalid(
-                    "SSH bridge stdout must be an exclusive pipe or stream socket",
-                ));
-            }
+            _ => return Ok(None),
         };
-        Ok(Self {
+        Ok(Some(Self {
             fd,
             socket,
             operation,
-        })
+        }))
     }
 }
 
-impl Write for BridgeOutput {
+impl Write for PollOutput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
         if bytes.is_empty() {
             return Ok(0);
         }
         loop {
             self.operation.check().map_err(std::io::Error::other)?;
-            let mut poll = [rustix::event::PollFd::new(
-                &self.fd,
-                rustix::event::PollFlags::OUT,
-            )];
-            let timeout = rustix::event::Timespec::try_from(Duration::from_millis(10))
-                .map_err(std::io::Error::other)?;
-            rustix::event::poll(&mut poll, Some(&timeout))?;
-            if poll[0].revents().is_empty() {
+            let mut descriptors = [PollFd::new(&self.fd, PollFlags::OUT)];
+            let remaining = self
+                .operation
+                .deadline()
+                .saturating_duration_since(Instant::now());
+            let interval = remaining.min(Duration::from_millis(10));
+            let timeout = Timespec::try_from(interval).map_err(std::io::Error::other)?;
+            poll(&mut descriptors, Some(&timeout))?;
+            if descriptors[0].revents().is_empty() {
                 continue;
             }
+            self.operation.check().map_err(std::io::Error::other)?;
             let bytes = &bytes[..bytes.len().min(4096)];
             let result = if self.socket {
                 rustix::net::send(
@@ -230,6 +339,7 @@ fn session_bounded(socket: &mut UnixStream, engine: &Engine) -> Result<()> {
         return Err(invalid("unsupported SSH bridge version"));
     }
     let principal = field(socket)?;
+    auth::principal(&principal)?;
     let slug = field(socket)?;
     let service = Service::parse(&field(socket)?)?;
     let protocol = field(socket)?;
@@ -258,6 +368,23 @@ fn session_bounded(socket: &mut UnixStream, engine: &Engine) -> Result<()> {
 enum HttpIdentity {
     Development(String),
     Basic(auth::HttpCredentials),
+    Anonymous,
+}
+
+// TcpListener::incoming never ends. A failed accept concerns one attempt,
+// not the lifetime of the listener. Pace retries even under fd pressure.
+fn accepted<T>(
+    incoming: impl Iterator<Item = std::io::Result<T>>,
+    failure: ServiceEvent,
+) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |stream| match stream {
+        Ok(stream) => Some(stream),
+        Err(_) => {
+            metrics::service_event(failure);
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        }
+    })
 }
 
 fn serve(args: &[String]) -> Result<()> {
@@ -324,44 +451,67 @@ fn serve(args: &[String]) -> Result<()> {
     metrics::global();
     // Validate credentials before opening any serving listener. Production and
     // fixed-principal development HTTP can never be enabled in the same process.
-    let production_http = args
-        .iter()
-        .any(|arg| arg == "--http" || arg == "--http-credentials");
-    let development_http = args
-        .iter()
-        .any(|arg| arg == "--dev-http" || arg == "--dev-principal");
-    if production_http && development_http {
+    let options = paired_options(
+        &args[2..],
+        &[
+            "--socket",
+            "--health",
+            "--http",
+            "--http-credentials",
+            "--anonymous-http",
+            "--dev-http",
+            "--dev-principal",
+        ],
+    )?;
+    let production_http =
+        options.contains_key("--http") || options.contains_key("--http-credentials");
+    let development_http =
+        options.contains_key("--dev-http") || options.contains_key("--dev-principal");
+    let anonymous = options
+        .get("--anonymous-http")
+        .map(|address| (address.to_string(), HttpIdentity::Anonymous));
+    if (production_http || anonymous.is_some()) && development_http {
         return Err(invalid(
             "production and development HTTP are mutually exclusive",
         ));
     }
     let http = if production_http {
-        for flag in ["--http", "--http-credentials"] {
-            if args.iter().filter(|arg| arg.as_str() == flag).count() != 1 {
-                return Err(invalid(
-                    "production HTTP requires one address and one credential file",
-                ));
-            }
-        }
+        let (Some(address), Some(path)) =
+            (options.get("--http"), options.get("--http-credentials"))
+        else {
+            return Err(invalid(
+                "production HTTP requires one address and one credential file",
+            ));
+        };
         Some((
-            option(args, "--http")?,
-            HttpIdentity::Basic(auth::HttpCredentials::load(Path::new(&option(
-                args,
-                "--http-credentials",
-            )?))?),
+            address.to_string(),
+            HttpIdentity::Basic(auth::HttpCredentials::load(Path::new(path))?),
         ))
     } else if development_http {
-        let address = http::loopback(&option(args, "--dev-http")?)?;
-        let principal = option(args, "--dev-principal")?;
-        auth::principal(&principal)?;
-        Some((address.to_string(), HttpIdentity::Development(principal)))
+        let (Some(address), Some(principal)) =
+            (options.get("--dev-http"), options.get("--dev-principal"))
+        else {
+            return Err(invalid(
+                "development HTTP requires one address and one principal",
+            ));
+        };
+        let address = http::loopback(address)?;
+        auth::principal(principal)?;
+        Some((
+            address.to_string(),
+            HttpIdentity::Development(principal.to_string()),
+        ))
     } else {
         None
     };
     if receive.is_bootstrap() && http.is_none() {
         return Err(invalid("bootstrap receive requires a Smart HTTP listener"));
     }
-    let socket = PathBuf::from(option(args, "--socket")?);
+    let socket = PathBuf::from(
+        options
+            .get("--socket")
+            .ok_or_else(|| invalid("missing --socket"))?,
+    );
     if receive.is_bootstrap() && cache_bytes > 64 * 1024 * 1024 {
         return Err(invalid(
             "bootstrap receive requires GIT_RS_CACHE_BYTES <= 67108864",
@@ -381,56 +531,50 @@ fn serve(args: &[String]) -> Result<()> {
     let _diagnostics = metrics::init_service_logs()?;
     let listener = serving_socket::ServingSocket::bind(&socket)?;
     let active = Admission::new(4);
-    if let Ok(address) = option(args, "--health") {
-        health(&address, engine.clone(), active.clone())?;
+    if let Some(address) = options.get("--health") {
+        health(address, engine.clone(), active.clone())?;
     }
-    if let Some((address, identity)) = http {
+    for (address, identity) in http.into_iter().chain(anonymous) {
         let http = TcpListener::bind(address)?;
         let label = match &identity {
             HttpIdentity::Development(_) => "development HTTP",
             HttpIdentity::Basic(_) => "HTTP",
+            HttpIdentity::Anonymous => "anonymous HTTP",
         };
         eprintln!("{label} {}", http.local_addr()?);
         let identity = Arc::new(identity);
         let engine = engine.clone();
         let active = active.clone();
         std::thread::Builder::new().spawn(move || {
-            for stream in http.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        if let Some(slot) = active.try_admit() {
-                            let engine = engine.clone();
-                            let identity = identity.clone();
-                            // An OS thread rejection drops the closure's socket
-                            // and admission slot, without killing the listener.
-                            if std::thread::Builder::new()
-                                .spawn(move || {
-                                    let _slot = slot;
-                                    let result = match identity.as_ref() {
-                                        HttpIdentity::Development(principal) => {
-                                            http::handle(stream, &engine, principal)
-                                        }
-                                        HttpIdentity::Basic(credentials) => {
-                                            http::handle_authenticated(stream, &engine, credentials)
-                                        }
-                                    };
-                                    if result.is_err() {
-                                        metrics::service_event(ServiceEvent::HttpOperationFailed);
-                                    }
-                                })
-                                .is_err()
-                            {
-                                metrics::global().reject(Listener::Http);
-                                metrics::service_event(ServiceEvent::RequestThreadStartFailed);
+            for stream in accepted(http.incoming(), ServiceEvent::HttpAcceptFailed) {
+                if let Some(slot) = active.try_admit() {
+                    let engine = engine.clone();
+                    let identity = identity.clone();
+                    // An OS thread rejection drops the closure's socket
+                    // and admission slot, without killing the listener.
+                    if std::thread::Builder::new()
+                        .spawn(move || {
+                            let _slot = slot;
+                            let result = match identity.as_ref() {
+                                HttpIdentity::Development(principal) => {
+                                    http::handle(stream, &engine, principal)
+                                }
+                                HttpIdentity::Basic(credentials) => {
+                                    http::handle_authenticated(stream, &engine, credentials)
+                                }
+                                HttpIdentity::Anonymous => http::handle_anonymous(stream, &engine),
+                            };
+                            if result.is_err() {
+                                metrics::service_event(ServiceEvent::HttpOperationFailed);
                             }
-                        } else {
-                            metrics::global().reject(Listener::Http);
-                        }
+                        })
+                        .is_err()
+                    {
+                        metrics::global().reject(Listener::Http);
+                        metrics::service_event(ServiceEvent::RequestThreadStartFailed);
                     }
-                    Err(_) => {
-                        metrics::service_event(ServiceEvent::HttpAcceptFailed);
-                        break;
-                    }
+                } else {
+                    metrics::global().reject(Listener::Http);
                 }
             }
         })?;
@@ -467,7 +611,7 @@ fn health(address: &str, engine: Arc<Engine>, active: Arc<Admission>) -> Result<
     std::thread::Builder::new().spawn(move || {
         loop {
             let check = git_rs::process::Operation::new(5)
-                .enter(|| metadata::sql("SELECT NOT pg_is_in_recovery();"));
+                .enter(|| metadata::sql(git_rs::health::WRITABLE_PRIMARY_SQL));
             updated.store(
                 check.is_ok_and(|value| value.trim() == "t"),
                 Ordering::Release,
@@ -477,10 +621,7 @@ fn health(address: &str, engine: Arc<Engine>, active: Arc<Admission>) -> Result<
     })?;
     std::thread::Builder::new().spawn(move || {
         let health_active = Admission::new(8);
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else {
-                break;
-            };
+        for stream in accepted(listener.incoming(), ServiceEvent::HealthAcceptFailed) {
             // Health requests cannot queue behind one slow peer. Keep a separate
             // bounded budget, so Git admission cannot starve probes either.
             let Some(slot) = health_active.try_admit() else {
@@ -568,7 +709,14 @@ fn run() -> Result<()> {
                 .map_err(|_| invalid("expected UTF-8 argument"))
         })
         .collect::<Result<Vec<_>>>()?;
-    match args.get(1).map(String::as_str) {
+    let command = args.get(1).map(String::as_str);
+    let _cleanup_logs = match command {
+        Some(
+            "warm-repository" | "warm-reconcile" | "history" | "backup" | "truncate" | "cleanup",
+        ) => metrics::init_cleanup_logs(),
+        _ => None,
+    };
+    match command {
         Some("--version") => {
             println!("git-rs {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -606,25 +754,23 @@ fn run() -> Result<()> {
         }
         Some("cache-migrate") if args.len() == 2 => git_rs::process::Operation::new(30)
             .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.migrate()),
+        Some("access") => git_rs::access::run(&args[2..]),
         Some("create") if args.len() == 4 => metadata::create(&args[2], &args[3]),
         Some("grant") if args.len() == 7 => {
             metadata::grant(&args[2], &args[3], &args[4], &args[5], args[6].as_bytes())
         }
         Some("cleanup") if args.len() >= 4 => git_rs::process::Operation::new(operation_seconds()?)
             .enter(|| {
-                let queued = history::cleanup(&args[2], &args[3])?;
-                let state = if args.iter().any(|arg| arg == "--wait") {
-                    git_rs::maintenance::queue::wait(&queued.id, option(&args, "--wait")?.parse()?)?
-                } else {
-                    queued
-                };
+                let wait = cleanup_wait(&args[4..])?;
+                let mut state = history::cleanup(&args[2], &args[3])?;
+                let result = git_rs::maintenance::queue::wait_queued(&mut state, wait.unwrap_or(0));
                 println!(
                     "{}\t{}\t{}",
                     state.id,
                     state.state,
                     state.error_code.as_deref().unwrap_or("")
                 );
-                Ok(())
+                result
             }),
         Some(action @ ("history" | "backup" | "truncate")) if args.len() >= 4 => {
             let engine = Engine {
@@ -637,7 +783,8 @@ fn run() -> Result<()> {
                 }),
                 operation_seconds: operation_seconds()?,
             };
-            git_rs::process::Operation::new(engine.operation_seconds).enter(|| match action {
+            let operation = git_rs::process::Operation::new(engine.operation_seconds);
+            operation.enter(|| match action {
                 "history" => {
                     // Consume pairs so that a literal filename like '--ref' is data.
                     let (mut branch, mut max, mut path) = (None, None, None);
@@ -664,7 +811,11 @@ fn run() -> Result<()> {
                         max.unwrap_or(1_000_000),
                         path,
                     )?;
-                    let mut output = std::io::stdout().lock();
+                    let sink = PollOutput::stdout(operation.clone())?;
+                    let mut output: Box<dyn Write> = match sink {
+                        Some(sink) => Box::new(BufWriter::with_capacity(4096, sink)),
+                        None => Box::new(std::io::stdout().lock()),
+                    };
                     for id in history.iter() {
                         git_rs::process::check_operation()?;
                         writeln!(output, "{id}")?;
@@ -672,25 +823,21 @@ fn run() -> Result<()> {
                     output.flush()?;
                     history.check()
                 }
-                "backup" => history::backup(
-                    &engine,
-                    &args[2],
-                    &args[3],
-                    Path::new(&option(&args, "--output")?),
-                ),
-                "truncate" => history::truncate(
-                    &engine,
-                    &args[2],
-                    &args[3],
-                    option(&args, "--keep")?.parse()?,
-                    Path::new(&option(&args, "--backup")?),
-                    args.iter().any(|a| a == "--drop-other-refs"),
-                ),
+                "backup" => match &args[4..] {
+                    [key, path] if key == "--output" => {
+                        history::backup(&engine, &args[2], &args[3], Path::new(path))
+                    }
+                    _ => Err(invalid("expected backup REPO PRINCIPAL --output PATH")),
+                },
+                "truncate" => {
+                    let (keep, backup, drop_other_refs) = truncate_options(&args)?;
+                    history::truncate(&engine, &args[2], &args[3], keep, backup, drop_other_refs)
+                }
                 _ => Err(invalid("unsupported administration action")),
             })
         }
         _ => Err(invalid(
-            "usage: git-rs serve --socket PATH [--http ADDRESS --http-credentials FILE | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | history REPO PRINCIPAL [--ref refs/heads/NAME] [--max-commits COUNT] [--path PATH] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
+            "usage: git-rs serve --socket PATH [[--http ADDRESS --http-credentials FILE] [--anonymous-http ADDRESS] | --dev-http 127.0.0.1:PORT --dev-principal NAME] | warm-reconcile [--once] | maintenance --scratch PATH --health ADDRESS [--once --wait SECONDS] | ssh --socket PATH --principal NAME | migrate | cache-migrate | create REPO OWNER | grant REPO ACTOR SUBJECT ROLE PREFIX | access COMMAND | history REPO PRINCIPAL [--ref refs/heads/NAME] [--max-commits COUNT] [--path PATH] | backup REPO PRINCIPAL --output PATH | truncate REPO PRINCIPAL --keep COUNT --backup PATH [--drop-other-refs] | cleanup REPO PRINCIPAL [--wait SECONDS]",
         )),
     }
 }
@@ -702,17 +849,20 @@ fn report_terminal_failure(error: Box<dyn std::error::Error + Send + Sync>) {
     // Exit follows immediately. Even thread-start failure must not run an
     // arbitrary error destructor on the exiting caller.
     let error = std::mem::ManuallyDrop::new(error);
-    if metrics::service_event(ServiceEvent::TerminalFailure) {
-        return;
-    }
+    let service_record = metrics::terminal_service_record();
     let (done, finished) = std::sync::mpsc::sync_channel(1);
     if std::thread::Builder::new()
         .name("git-rs-terminal-error".into())
         .spawn(move || {
             // Formatting is off-thread too: an error's Display implementation is
             // not a bounded operation. Never join this process-lifetime helper.
-            let error = std::mem::ManuallyDrop::into_inner(error);
-            eprintln!("git-rs: {error}");
+            if let Some(record) = service_record {
+                // Both serve and maintenance have already stopped their queue.
+                let _ = std::io::stderr().write_all(record);
+            } else {
+                let error = std::mem::ManuallyDrop::into_inner(error);
+                eprintln!("git-rs: {error}");
+            }
             let _ = done.send(());
         })
         .is_ok()
@@ -732,5 +882,133 @@ fn main() {
     if let Err(error) = result {
         report_terminal_failure(error);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git_rs::process::Operation;
+
+    #[test]
+    fn serve_options_keep_flag_shaped_principals_and_paths_literal() {
+        let allowed = [
+            "--dev-principal",
+            "--anonymous-http",
+            "--socket",
+            "--health",
+        ];
+        let args = [
+            "--socket",
+            "--health",
+            "--dev-principal",
+            "--anonymous-http",
+        ]
+        .map(String::from);
+        let options = paired_options(&args, &allowed).unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options["--socket"], "--health");
+        assert_eq!(options["--dev-principal"], "--anonymous-http");
+        assert!(paired_options(&args[..3], &allowed).is_err());
+        let duplicate = ["--socket", "one", "--socket", "two"].map(String::from);
+        assert!(paired_options(&duplicate, &allowed).is_err());
+    }
+
+    #[test]
+    fn full_history_pipe_expires_with_the_original_operation() {
+        use rustix::io::Errno;
+        use rustix::pipe::{PipeFlags, pipe_with};
+        let (_reader, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+        loop {
+            match rustix::io::write(&writer, &[0; 4096]) {
+                Ok(n) => assert!(n > 0),
+                Err(Errno::AGAIN) => break,
+                Err(error) => panic!("fill pipe: {error}"),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let operation = Operation::until(deadline);
+        let sink = PollOutput::from_fd(writer, operation).unwrap().unwrap();
+        let mut output = BufWriter::with_capacity(4096, sink);
+        writeln!(output, "{:040x}", 1).unwrap();
+        assert!(output.flush().is_err());
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_unix_backlog_uses_the_bridge_deadline() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(git_rs::scratch::identifier().unwrap());
+        let listener = UnixListener::bind(&path).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        // On Linux a zero backlog accepts one connection, then returns EAGAIN
+        // on a nonblocking connect until the listener accepts that connection.
+        let _first = connect_bridge(&path, &Operation::new(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let operation = Operation::until(deadline);
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| send.send(connect_bridge(&path, &operation)).unwrap());
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            // Release even a regressed blocking connect before joining it.
+            drop(listener.accept().unwrap());
+            result
+        });
+        let expired = operation.check().is_err();
+        let connected = connect_bridge(&path, &Operation::new(1));
+        fs::remove_file(path).unwrap();
+        assert!(result.unwrap().is_err() && expired);
+        connected.unwrap();
+    }
+
+    #[test]
+    fn accept_error_does_not_discard_the_next_connection() {
+        for event in [
+            ServiceEvent::HttpAcceptFailed,
+            ServiceEvent::HealthAcceptFailed,
+        ] {
+            let incoming = [Err(std::io::ErrorKind::ConnectionAborted.into()), Ok(42)];
+            assert_eq!(accepted(incoming.into_iter(), event).next(), Some(42));
+        }
+    }
+
+    #[test]
+    fn cleanup_validates_the_whole_option_tail() {
+        assert_eq!(cleanup_wait(&[]).unwrap(), None);
+        for seconds in [1, 300] {
+            let options = ["--wait".into(), seconds.to_string()];
+            assert_eq!(cleanup_wait(&options).unwrap(), Some(seconds));
+        }
+        for tail in [
+            "--wait",
+            "--wait x",
+            "--wait 0",
+            "--wait 301",
+            "--wait 1 --wait 2",
+            "extra",
+        ] {
+            let options: Vec<_> = tail.split_whitespace().map(String::from).collect();
+            assert!(cleanup_wait(&options).is_err());
+        }
+    }
+
+    #[test]
+    fn truncate_only_consumes_explicit_options_after_the_owner() {
+        for (repo, owner) in [
+            ("--drop-other-refs", "alice"),
+            ("repo", "--drop-other-refs"),
+            ("--keep", "1"),
+        ] {
+            let mut args = vec!["git-rs", "truncate", repo, owner];
+            args.extend(["--keep", "100", "--backup", "/new"]);
+            let mut args: Vec<_> = args.into_iter().map(String::from).collect();
+            let expected = (100, Path::new("/new"), false);
+            assert_eq!(truncate_options(&args).unwrap(), expected);
+            args.push("--drop-other-refs".into());
+            assert!(truncate_options(&args).unwrap().2);
+            args.push("--drop-other-refs".into());
+            assert!(truncate_options(&args).is_err());
+        }
     }
 }

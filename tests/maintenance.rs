@@ -241,6 +241,80 @@ fn qualified_catalog_writes_ignore_the_callers_search_path() -> Result<()> {
 
 #[test]
 #[ignore = "requires an exclusively owned disposable PostgreSQL database; run serially"]
+fn maintenance_carries_only_exact_bootstrap_proofs_and_confirms_the_whole_catalog() -> Result<()> {
+    Operation::new(120).enter(|| {
+        let leader = Leader::acquire()?;
+        let repo = text(&leader.repo);
+        let barrier = metadata::Barrier::acquire(&leader.repo, true)?;
+        let hold = format!("(SELECT id FROM repository_leases WHERE repo_id={repo}::uuid AND exclusive)");
+        // Only pack 1 is valid. Exercise old and future epochs, an unsupported
+        // validator, a different index and a different publication generation.
+        metadata::sql(&format!(
+            "UPDATE repositories SET generation=6,storage_epoch=1 WHERE id={repo}::uuid;
+             INSERT INTO operations(id,repo_id,principal,commands,generation)
+               SELECT gen_random_uuid(),{repo}::uuid,'alice',''::bytea,n FROM generate_series(1,6) n;
+             INSERT INTO packs
+               SELECT repo_id,id,repeat(generation::text,40),'p'||generation,'i'||generation,
+                 repeat('a',64),repeat('b',64),32,1096,generation FROM operations WHERE repo_id={repo}::uuid;
+             INSERT INTO receive_closed_packs
+               SELECT pack_key,operation_id,CASE generation WHEN 2 THEN 0 WHEN 3 THEN 2 ELSE 1 END,
+                 CASE WHEN generation=4 THEN 2 ELSE 1 END,1,native_hash,idx_key,pack_digest,
+                 CASE WHEN generation=5 THEN repeat('c',64) ELSE idx_digest END,pack_size,idx_size
+               FROM packs WHERE repo_id={repo}::uuid;
+             UPDATE packs SET generation=5 WHERE pack_key='p6';
+             INSERT INTO staged_objects(repo_id,operation_id,object_key,state)
+               VALUES({repo}::uuid,gen_random_uuid(),'private','planned');"
+        ))?;
+        let job = leader.enqueue("orphan_scan", 2)?;
+        let token = git_rs::scratch::identifier()?;
+        assert_eq!(leader.claim(&token)?, format!("{job}\t1\t1"));
+        let tuple = leader.job_args(&job, &token, 1);
+        let manifest = format!("maintenance_catalog_manifest({repo}::uuid)");
+        assert_eq!(metadata::sql(&format!(
+            "SELECT * FROM maintenance_inspect({tuple},{hold},6,1,{manifest},1);"
+        ))?.trim(), "7\t2");
+        let markers = || metadata::sql("SELECT pack_key,storage_epoch FROM receive_closed_packs WHERE storage_epoch>=2 ORDER BY pack_key;");
+        assert_eq!(markers()?.trim(), "p1\t2");
+        leader.finish(&job, &token, 1, "succeeded")?;
+
+        let job = leader.enqueue("compact", 2)?;
+        let token = git_rs::scratch::identifier()?;
+        assert_eq!(leader.claim(&token)?, format!("{job}\t1\t1"));
+        let tuple = leader.job_args(&job, &token, 1);
+        let op = text(&token);
+        metadata::sql(&format!(
+            "INSERT INTO staged_objects(repo_id,operation_id,object_key,state)
+               SELECT {repo}::uuid,{op}::uuid,k,'uploaded' FROM unnest(ARRAY['p7','i7']) k;"
+        ))?;
+        let input = metadata::sql(&format!("SELECT encode({manifest},'hex');"))?;
+        let input = format!("decode({},'hex')", text(input.trim()));
+        let entry = |n| format!("repeat('{n}',40),'p{n}','i{n}',repeat('a',64),repeat('b',64),32,1096");
+        let prefix = "convert_to('git-rs/catalog/v1','UTF8')||decode('00','hex')";
+        let partial = format!("sha256({prefix}||int8send(1::bigint)||maintenance_manifest_entry({}))", entry(7));
+        let full = format!("sha256({prefix}||int8send(2::bigint)||maintenance_manifest_entry({})||maintenance_manifest_entry({}))", entry(1), entry(7));
+        let swap = |output: &str| format!("SELECT * FROM maintenance_swap({tuple},{hold},7,2,{input},{output},{});", entry(7));
+        rejected(&swap(&partial));
+        assert_eq!(markers()?.trim(), "p1\t2");
+        assert_eq!(metadata::sql(&format!(
+            "SELECT {manifest}={input},(SELECT count(*) FROM staged_objects WHERE operation_id={op}::uuid),
+             (SELECT count(*) FROM retired_objects WHERE reason='compaction');"
+        ))?.trim(), "t\t2\t0");
+        assert_eq!(metadata::sql(&swap(&full))?.trim(), "8\t3");
+        assert_eq!(markers()?.trim(), "p1\t3");
+        assert_eq!(metadata::sql("SELECT pack_key FROM packs ORDER BY pack_key;")?.trim(), "p1\np7");
+        let confirm = |output: &str| metadata::sql(&format!(
+            "SELECT * FROM maintenance_confirm({op}::uuid,{}::uuid,1,{},7,2,{input},{output});",
+            text(&job), leader.fence
+        ));
+        assert!(confirm(&partial)?.trim().is_empty());
+        assert_eq!(confirm(&full)?.trim(), "8\t3");
+        barrier.check()?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires an exclusively owned disposable PostgreSQL database; run serially"]
 fn null_limits_cannot_disable_bounded_scans_or_change_a_live_tuple() -> Result<()> {
     Operation::new(120).enter(|| {
         let leader = Leader::acquire()?;
@@ -263,11 +337,22 @@ fn null_limits_cannot_disable_bounded_scans_or_change_a_live_tuple() -> Result<(
         rejected(&format!("SELECT maintenance_heartbeat({tuple},NULL);"));
         rejected(&format!("SELECT maintenance_finish({tuple},NULL,NULL,NULL,0);"));
         rejected(&format!("SELECT maintenance_finish({tuple},'retry',NULL,NULL,NULL);"));
-        // Reject NULL before LIMIT can become unbounded, including before the
-        // otherwise valid job tries to inspect its repository or source barrier.
-        rejected(&format!("SELECT * FROM maintenance_inspect({tuple},NULL,0,0,decode(repeat('00',32),'hex'),NULL);"));
+        // Isolate the batch guard: a missing barrier and a stale manifest
+        // would both produce the same P0001 even with no LIMIT validation.
+        let barrier = metadata::Barrier::acquire(&leader.repo, true)?;
+        let repo = text(&leader.repo);
+        let inspect = |batch: &str| {
+            format!(
+                "SELECT * FROM maintenance_inspect({tuple},
+                    (SELECT id FROM repository_leases WHERE repo_id={repo}::uuid AND exclusive),
+                    0,0,maintenance_catalog_manifest({repo}::uuid),{batch});"
+            )
+        };
+        rejected(&inspect("NULL"));
         assert_eq!(state()?, before, "invalid bounds cannot renew or finish the live job");
         assert_eq!(metadata::sql(&format!("SELECT count(*) FROM maintenance_job_results WHERE job_id={}::uuid;", text(&job)))?.trim(), "0");
+        assert_eq!(metadata::sql(&inspect("1"))?.trim(), "0\t0");
+        barrier.check()?;
         leader.finish(&job, &token, 1, "succeeded")?;
         Ok(())
     })

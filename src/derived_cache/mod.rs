@@ -23,10 +23,14 @@ pub use payload::Payload;
 pub(crate) use payload::Reservation;
 
 use crate::{Result, invalid, process};
+use codec::{Corrupt, corrupt};
 use payload::{Budget, Objects, OwnedBytes, ReadHold};
 use postgres::Postgres;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +46,43 @@ pub(crate) struct Inner {
     pg: Postgres,
     objects: Option<Objects>,
     budget: Arc<Budget>,
+    policy_checked: AtomicBool,
+}
+
+impl Inner {
+    // Opening a pool must also work before migration and with an offline cache.
+    // Policy is fixed for the lifetime of a deployment; conversion requires
+    // quiescence. Never cache failure or serialize first users behind another
+    // request's deadline. SQL guards still check owner and state on each use.
+    fn ensure_policy(&self) -> Result<()> {
+        if !self.policy_checked.load(Ordering::Acquire) {
+            self.check_namespace(false)?;
+            self.policy_checked.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn check_namespace(&self, require_active: bool) -> Result<()> {
+        let c = &self.config;
+        let rows = self.pg.query(
+            "SELECT 1 FROM git_rs_cache.namespaces WHERE id=$1::text::uuid AND owner=$2::text::uuid
+             AND owner_role=current_user AND (NOT $5::boolean OR state='active')
+             AND max_rows IS NOT DISTINCT FROM $3 AND max_bytes IS NOT DISTINCT FROM $4",
+            &[
+                &c.namespace,
+                &c.owner,
+                &(!c.persistent).then_some(c.namespace_rows),
+                &(!c.persistent).then_some(c.namespace_bytes),
+                &require_active,
+            ],
+            1,
+            16,
+        )?;
+        if rows.is_empty() {
+            return Err(invalid("cache namespace not initialized"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +101,12 @@ pub enum Lookup {
     Hit(Payload),
     Claimed(Claim),
     Pending,
+}
+
+enum Read {
+    Hit(Payload),
+    Miss,
+    Unavailable,
 }
 
 impl DerivedCache {
@@ -93,6 +140,7 @@ impl DerivedCache {
                 pg,
                 objects,
                 budget,
+                policy_checked: AtomicBool::new(false),
             }),
         })
     }
@@ -161,24 +209,7 @@ impl DerivedCache {
 
     pub fn initialized(&self) -> Result<()> {
         self.check_version()?;
-        let c = &self.inner.config;
-        let rows = self.inner.pg.query(
-            "SELECT 1 FROM git_rs_cache.namespaces WHERE id=$1::text::uuid AND owner=$2::text::uuid
-             AND owner_role=current_user AND state='active'
-             AND max_rows IS NOT DISTINCT FROM $3 AND max_bytes IS NOT DISTINCT FROM $4",
-            &[
-                &c.namespace,
-                &c.owner,
-                &(!c.persistent).then_some(c.namespace_rows),
-                &(!c.persistent).then_some(c.namespace_bytes),
-            ],
-            1,
-            16,
-        )?;
-        if rows.is_empty() {
-            return Err(invalid("cache namespace not initialized"));
-        }
-        Ok(())
+        self.inner.check_namespace(true)
     }
 
     pub fn allocated(&self) -> usize {
@@ -192,6 +223,7 @@ impl DerivedCache {
         if keys.len() > 68 {
             return Err(invalid("too many derived cache hints"));
         }
+        self.inner.ensure_policy()?;
         let hashes: Vec<&[u8]> = keys.iter().map(|key| key.hash.as_slice()).collect();
         let rows = self.inner.pg.query(
             "SELECT h.ordinality FROM unnest($2::bytea[]) WITH ORDINALITY h(hash, ordinality) JOIN git_rs_cache.directory d ON d.namespace=$1::text::uuid AND d.key_hash=h.hash WHERE d.state='ready' AND d.expires_at>clock_timestamp() ORDER BY h.ordinality LIMIT 1",
@@ -212,8 +244,16 @@ impl DerivedCache {
         key: &ArtifactKey,
         access: Arc<dyn Access>,
     ) -> Result<Option<Payload>> {
+        Ok(match self.read(key, access)? {
+            Read::Hit(payload) => Some(payload),
+            Read::Miss | Read::Unavailable => None,
+        })
+    }
+
+    fn read(&self, key: &ArtifactKey, access: Arc<dyn Access>) -> Result<Read> {
         process::check_operation()?;
         access.check(key)?;
+        self.inner.ensure_policy()?;
         let c = &self.inner.config;
         let reader = config::identifier()?;
         let started = Instant::now();
@@ -230,10 +270,10 @@ impl DerivedCache {
         reader: String,
         started: Instant,
         rows: Vec<tokio_postgres::Row>,
-    ) -> Result<Option<Payload>> {
+    ) -> Result<Read> {
         let c = &self.inner.config;
         let Some(row) = rows.first() else {
-            return Ok(None);
+            return Ok(Read::Miss);
         };
         let id: String = row.try_get(0)?;
         let lifetime = u64::try_from(row.try_get::<_, i64>(4)?.max(0))?;
@@ -282,9 +322,10 @@ impl DerivedCache {
                 let rows = self.inner.pg.query(
                     "SELECT p.body FROM git_rs_cache.payloads p JOIN git_rs_cache.read_holds h ON h.namespace=p.namespace AND h.payload=p.id WHERE p.namespace=$1::text::uuid AND p.id=$2::text::uuid AND h.reader=$3::text::uuid AND h.lease_until>clock_timestamp() AND octet_length(p.body)=$4",
                     &[&c.namespace, &id, &hold.reader, &stored_size], 1, metadata.stored_size)?;
-                let row = rows
-                    .first()
-                    .ok_or_else(|| invalid("cache payload absent or expired"))?;
+                let Some(row) = rows.first() else {
+                    hold.check()?;
+                    return Err(corrupt("cache payload absent under a live hold"));
+                };
                 codec::decode(row.try_get::<_, &[u8]>(0)?, &metadata, &self.inner.budget)?
             };
             hold.check()?;
@@ -293,7 +334,7 @@ impl DerivedCache {
         match loaded {
             Ok(data) => {
                 access.check(key)?;
-                Ok(Some(Payload {
+                Ok(Read::Hit(Payload {
                     data: Arc::new(data),
                     hold: Some(Arc::new(hold)),
                     access,
@@ -303,18 +344,24 @@ impl DerivedCache {
             Err(error) => {
                 process::check_operation()?;
                 access.check(key)?;
+                if !error.is::<Corrupt>() {
+                    return Ok(Read::Unavailable);
+                }
                 // Compare payload identity: an old corrupt read cannot invalidate
                 // a new owner's successful replacement.
                 let _ = self.invalidate(key, &id);
-                drop(error);
-                Ok(None)
+                Ok(Read::Miss)
             }
         }
     }
 
     pub fn get_or_claim(&self, key: &ArtifactKey, access: Arc<dyn Access>) -> Result<Lookup> {
-        if let Some(payload) = self.get_verified(key, access.clone())? {
-            return Ok(Lookup::Hit(payload));
+        match self.read(key, access.clone())? {
+            Read::Hit(payload) => return Ok(Lookup::Hit(payload)),
+            // A healthy ready row blocks claim. Let Coordinator fall back to
+            // local computation instead of polling it as a pending writer.
+            Read::Unavailable => return Err(invalid("cache read unavailable")),
+            Read::Miss => {}
         }
         access.check(key)?;
         let c = &self.inner.config;
@@ -467,6 +514,7 @@ impl DerivedCache {
         if !config::uuid(payload_id) {
             return Err(invalid("invalid cache payload identity"));
         }
+        self.inner.ensure_policy()?;
         let c = &self.inner.config;
         let rows = self.inner.pg.query(
             "SELECT git_rs_cache.invalidate($1::text::uuid,$2::text::uuid,$3,$4::text::uuid)",

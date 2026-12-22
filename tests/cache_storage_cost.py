@@ -31,6 +31,24 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def cell_plan(budget):
+    require(isinstance(budget, dict) and type(budget.get("version")) is int and budget["version"] == 1,
+            "unsupported storage budget version")
+    require(budget.get("profiles") == ["random", "repeated-block"]
+            and budget.get("sizes") == [16384, 262144, 1048576, 4194304]
+            and all(type(size) is int for size in budget["sizes"])
+            and type(budget.get("writes_per_cell")) is int and budget["writes_per_cell"] == 4
+            and type(budget.get("reuse_reads_per_artifact")) is int and budget["reuse_reads_per_artifact"] == 3,
+            "incomplete or changed v1 storage inventory")
+    return [(mode, profile, size) for profile in budget["profiles"] for size in budget["sizes"]
+            for mode in ("all-pg", "pg-s3")]
+
+
+def require_complete(plan, cells):
+    require([(cell["mode"], cell["profile"], cell["size"]) for cell in cells] == plan
+            and all(cell.get("passed") is True for cell in cells), "incomplete storage measurements")
+
+
 def distribution(values):
     require(bool(values), "empty latency sample")
     ordered = sorted(values)
@@ -217,10 +235,12 @@ class ResourceProbe:
 
 class CostFixture(Fixture):
     def __init__(self, args):
+        encoded = args.budget.read_bytes()
+        self.budget = json.loads(encoded)
+        self.plan = cell_plan(self.budget)
         super().__init__(args)
         if args.service_cpus:
             self.cpus = args.service_cpus
-        self.budget = json.loads(args.budget.read_text())
         self.proxies = []
         self.started = time.monotonic()
         self.results["phases"] = []
@@ -236,8 +256,7 @@ class CostFixture(Fixture):
                                    "cpu_affinity": self.cpus},
             "controller_envelope_required": "at most 1 CPU, 768 MiB, 64 tasks; independent RuntimeMax/ExecStopPost",
         }
-        self.results.update(budget=self.budget, budget_sha256=hashlib.sha256(
-            args.budget.read_bytes()).hexdigest(), cells=[], coverage={
+        self.results.update(budget=self.budget, budget_sha256=hashlib.sha256(encoded).hexdigest(), cells=[], coverage={
                 "local_hot_policy": "No retained L1; first read of each key, repeated process shared-cache reads, restarted reader; PG/OS buffers not flushed",
                 "wire": "Actual forwarded plaintext cache TCP bytes including protocol framing; excludes source, monitoring, replication, NIC retransmits and TLS",
                 "payload_io_bytes": ("Logical materialization/digest counts and metadata-derived stored "
@@ -382,7 +401,7 @@ class CostFixture(Fixture):
             require(publisher.ask("claim paused-replay") == "claimed", "replica fault claim failed")
             path = self.base / "replica-fault.bin"
             path.write_bytes(hashlib.shake_256(b"synthetic-replica-fault-v1").digest(16384))
-            require(publisher.ask(f"publish-file paused-replay {path}") == "true",
+            require(publisher.ask(f"publish-file paused-replay {path.name}") == "true",
                     "replica fault publication failed")
             backlog = self.lag()
             require(backlog > 0, "paused standby must have actual WAL backlog")
@@ -515,7 +534,7 @@ SELECT json_build_object(
                 name = "artifact-" + str(index)
                 t = time.monotonic()
                 require(writer.ask("claim " + name) == "claimed", "fresh namespace must claim")
-                require(writer.ask(f"publish-file {name} {path}") == "true", "cold publication failed")
+                require(writer.ask(f"publish-file {name} {path.name}") == "true", "cold publication failed")
                 writes.append((time.monotonic() - t) * 1000)
                 for n in range(1 + b["reuse_reads_per_artifact"]):
                     t = time.monotonic()
@@ -534,8 +553,11 @@ SELECT json_build_object(
             # A cache hit must not invoke the file loader (path deliberately absent).
             first_hit = ["hit", str(size), hashlib.sha256(
                 (self.base / f"input-{profile}-{size}-0.bin").read_bytes()).hexdigest()]
-            require(reader.ask("compute-file artifact-0 /nonexistent-synthetic-input").split()[:3]
-                    == first_hit, "reuse recomputed or corrupted")
+            t = time.monotonic()
+            require(reader.ask("compute-file artifact-0 /nonexistent-synthetic-input").split()
+                    == first_hit + [result["expected_payloads"][0]["id"]], "reuse recomputed or corrupted")
+            result["latency_ms"]["compute_file_hit"] = distribution([(time.monotonic() - t) * 1000])
+            require(reader.ask("allocated") == "0", "completed file hit retained cache RAM")
             require(reader.ask("file-stats") == "files 0 0", "reuse loaded input")
             require(writer.ask("file-stats") == f"files {b['writes_per_cell']} {b['writes_per_cell'] * size}",
                     "file materialization accounting mismatch")
@@ -544,7 +566,7 @@ SELECT json_build_object(
             require(fresh.ask("get artifact-0").split()[:3] == first_hit,
                     "restarted process lost artifact")
             restart.append((time.monotonic() - t) * 1000)
-            fresh.close()
+            fresh.finish()
             # Identical fixed extra stress in both modes, not a duration-driven
             # loop that would silently compare different numbers of cache hits.
             for _ in range(512):
@@ -573,15 +595,16 @@ SELECT json_build_object(
         if sustained:
             result["latency_ms"]["sustained_reuse_read"] = distribution(sustained)
         # Close processes before SQL stats snapshot, so final backend counters flush.
-        writer.close()
-        reader.close()
-        source.close()
+        writer.finish()
+        reader.finish()
+        source.finish()
         after = self.database_metrics(admin)
         result["payload_layout"] = json.loads(self.sql("SELECT json_build_object("
             "'rows',count(*),'inline_bytes',COALESCE(sum(octet_length(body)),0),"
             "'object_rows',count(object_key),'declared_bytes',COALESCE(sum(size),0),"
             "'stored_bytes',COALESCE(sum(coalesce(stored_size,size)),0),"
             "'capacity_bytes',(SELECT coalesce(sum(used_bytes),0) FROM git_rs_cache.namespaces),"
+            "'read_holds',(SELECT count(*) FROM git_rs_cache.read_holds),"
             "'payloads',coalesce(json_agg(json_build_object("
             "'id',id,'logical_size',size,'logical_digest',encode(digest,'hex'),"
             "'encoding',encoding,'stored_size',coalesce(stored_size,size),"
@@ -617,6 +640,7 @@ SELECT json_build_object(
         require(layout["rows"] == b["writes_per_cell"] and layout["declared_bytes"] == size,
                 "payload set incomplete or duplicated")
         require(layout["capacity_bytes"] == size, "logical capacity accounting mismatch")
+        require(layout["read_holds"] == 0, "cache read holds survived normal shutdown")
         require(row["mode"] in ("all-pg", "pg-s3"), "unknown storage policy")
         threshold = 8 * 1024 * 1024 if row["mode"] == "all-pg" else 0
         require(row["inline_threshold_bytes"] == threshold, "fixture physical threshold mismatch")
@@ -668,6 +692,8 @@ SELECT json_build_object(
         require(row["source_latency_ms"]["p99"] <= min(b["source_p99_ms_max"],
                 baseline["p99"] * b["source_p99_baseline_factor"] + b["source_p99_baseline_allowance_ms"]),
                 "authoritative source tail exceeded predetermined budget")
+        require(row["latency_ms"].get("compute_file_hit", {}).get("count") == 1,
+                "missing compute-file hit timing")
         require(all(x["max"] <= b["operation_ms_max"] for x in row["latency_ms"].values()),
                 "cache operation exceeded budget")
         require(max(row["lag_bytes"]) <= b["replica_lag_bytes_max"], "replica lag exceeded budget")
@@ -744,12 +770,11 @@ def main():
                 baseline.stop.wait(fixture.budget["minimum_cell_seconds"])
             require(not baseline.errors, "source-only baseline failed")
             fixture.results["source_baseline_ms"] = distribution(baseline.samples)
-            source.close()
-        for profile in fixture.budget["profiles"]:
-            for size in fixture.budget["sizes"]:
-                for mode in ("all-pg", "pg-s3"):
-                    with fixture.phase(f"cell/{mode}/{profile}/{size}"):
-                        fixture.cell(mode, profile, size, fixture.results["source_baseline_ms"])
+            source.finish()
+        for mode, profile, size in fixture.plan:
+            with fixture.phase(f"cell/{mode}/{profile}/{size}"):
+                fixture.cell(mode, profile, size, fixture.results["source_baseline_ms"])
+        require_complete(fixture.plan, fixture.results["cells"])
         fixture.results["completed"] = True
     except BaseException as error:
         fixture.results["error"] = str(error)

@@ -44,6 +44,18 @@ pub(super) struct Bundle {
     pub linkable: bool,
 }
 
+pub(super) enum BundleRead {
+    Complete(Bundle),
+    // Authenticated prefix, never a renderable answer. A warmer can rebuild
+    // the missing continuation without replacing any immutable prefix.
+    Gap {
+        prefix: CapacityBuffer,
+        steps: usize,
+        next: Id,
+    },
+    Miss,
+}
+
 pub(super) struct Store<'a> {
     cache: &'a DerivedCache,
     proof: &'a WriterProof,
@@ -264,7 +276,7 @@ impl<'a> Store<'a> {
         id: &Id,
         budget: &CapacityBudget,
         control: &Control,
-    ) -> Result<Option<Bundle>> {
+    ) -> Result<BundleRead> {
         let artifacts = BlameArtifacts::new(self.cache);
         let mut wire = budget.buffer(0)?;
         let mut cursor = *id;
@@ -275,7 +287,19 @@ impl<'a> Store<'a> {
         for depth in 1..=MAX_LAYERS {
             let access = self.access(&cursor, INDEX)?;
             let Some(blob) = artifacts.get_verified(&access.key, BUNDLE, access.clone())? else {
-                break;
+                // A miss can be local to this reader. It is not evidence
+                // against any of the preceding, successfully verified roots.
+                control.check()?;
+                self.source.check()?;
+                return Ok(if depth == 1 {
+                    BundleRead::Miss
+                } else {
+                    BundleRead::Gap {
+                        prefix: wire,
+                        steps,
+                        next: cursor,
+                    }
+                });
             };
             if let Some(payload) = blob.payload_id() {
                 roots.push((access.clone(), payload.to_owned()));
@@ -312,7 +336,7 @@ impl<'a> Store<'a> {
             }
             if cursor == TERMINAL {
                 self.source.check()?;
-                return Ok(Some(Bundle {
+                return Ok(BundleRead::Complete(Bundle {
                     bytes: wire,
                     steps,
                     linkable: self.cache.persistent() && depth < MAX_LAYERS,
@@ -324,7 +348,7 @@ impl<'a> Store<'a> {
         for (access, payload) in roots {
             self.cache.invalidate(&access.key, &payload)?;
         }
-        Ok(None)
+        Ok(BundleRead::Miss)
     }
     fn replay<'b>(
         &self,
@@ -452,10 +476,11 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
         return Ok(Some((super::Bytes::Resident(selection), 0)));
     }
     let base = ancestor.as_ref().map_or(id, |a| a.id);
-    let Some(wire) = super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
-        store.bundle(&base, budget, control)
-    })?
-    .flatten() else {
+    let Some(BundleRead::Complete(wire)) =
+        super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
+            store.bundle(&base, budget, control)
+        })?
+    else {
         source.check()?;
         return Ok(None);
     };

@@ -17,7 +17,7 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, Control, ReadLimits, SnapshotSession};
 use openssl::sha::Sha256;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct Input {
     pub generation: u64,
@@ -25,7 +25,7 @@ pub(super) struct Input {
     pub manifest: String,
 }
 
-fn manifest(packs: &[Pack]) -> String {
+fn manifest<'a>(packs: impl ExactSizeIterator<Item = &'a Pack>) -> String {
     let mut hash = Sha256::new();
     hash.update(b"git-rs/catalog/v1\0");
     hash.update(&(packs.len() as u64).to_be_bytes());
@@ -58,7 +58,7 @@ impl Input {
         Ok(Self {
             generation: snapshot.generation,
             epoch: snapshot.storage_epoch,
-            manifest: manifest(&snapshot.packs),
+            manifest: manifest(snapshot.packs.iter()),
         })
     }
 
@@ -119,6 +119,7 @@ fn result(row: &str) -> Result<Option<(u64, u64)>> {
 
 struct Build {
     source: Arc<Source>,
+    retained: BTreeSet<usize>,
     store: Store,
     cache: Arc<Cache>,
     plan: UploadPlan,
@@ -127,6 +128,7 @@ struct Build {
 
 struct Built {
     pack: Pack,
+    output: String,
     plan: UploadPlan,
     input: Input,
     // Drop the provider and this LAST hold before waiting for exclusive access.
@@ -152,11 +154,22 @@ impl CpuJob for Build {
         )?;
         let snapshot =
             SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)?;
-        let all_objects = snapshot.catalog_objects()?;
-        let pack = self.plan.write(&snapshot, &all_objects, control, budget)?;
+        // A validated bootstrap is a self-contained, immutable closure. Keep
+        // it in place and compact all other packs, including unreachable IDs.
+        let objects = snapshot.catalog_objects_except(&self.retained)?;
+        let pack = self.plan.write(&snapshot, &objects, control, budget)?;
+        let mut output: Vec<_> = self
+            .retained
+            .iter()
+            .map(|&p| &self.source.snapshot.packs[p])
+            .chain(std::iter::once(&pack))
+            .collect();
+        output.sort_unstable_by_key(|p| &p.hash);
+        let output = manifest(output.into_iter());
         control.check()?;
         Ok(Built {
             pack,
+            output,
             plan: self.plan,
             input: self.input,
             source: Some(self.source),
@@ -190,10 +203,15 @@ pub(super) fn run(
         return Ok(Outcome::Complete);
     }
     let input = Input::snapshot(&source.snapshot)?;
+    let retained = metadata::receive_closed_packs(&source.snapshot)?;
+    if source.snapshot.packs.len() <= retained.len() + 1 {
+        return Ok(Outcome::Complete);
+    }
     let plan = UploadPlan::begin_for_job(store.clone(), &job)?;
     let mut built = admitted
         .run(Build {
             source,
+            retained,
             store: store.clone(),
             cache: cache.clone(),
             plan,
@@ -221,7 +239,7 @@ pub(super) fn run(
         return Ok(Outcome::Complete);
     }
     let pack = &built.pack;
-    let output = manifest(std::slice::from_ref(pack));
+    let output = &built.output;
     let query = format!(
         "BEGIN; SET LOCAL synchronous_commit=on; SELECT * FROM maintenance_swap({},{}::uuid,{},{},{},{},{},{},{},{},{}); COMMIT;",
         job.args(),
@@ -238,7 +256,7 @@ pub(super) fn run(
     );
     let published = match metadata::sql(&query) {
         Ok(row) => result(&row)?,
-        Err(_) => built.input.confirm(&job, &output)?,
+        Err(_) => built.input.confirm(&job, output)?,
     };
     if published != Some((built.input.generation + 1, built.input.epoch + 1)) {
         return Err(invalid(

@@ -412,6 +412,11 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             self.control.check()?;
             let old = match new.parent {
                 None => None,
+                // The tip and i-1 parents have already been read. A terminal
+                // transition at the root needs no additional physical commit.
+                Some(_) if i >= self.limits.max_graph_objects.min(MAX_COMMITS) => {
+                    return Err(BlameError::WorkLimit);
+                }
                 Some(parent) => match self.version(&parent, request.path)? {
                     Some(v) => Some(v),
                     None => return Ok(None),

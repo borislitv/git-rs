@@ -8,7 +8,11 @@ use crate::{
 };
 use futures_util::StreamExt;
 use postgres_native_tls::MakeTlsConnector;
-use std::{pin::pin, sync::OnceLock, time::Duration};
+use std::{
+    pin::pin,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tokio::runtime::{Builder, Runtime};
 use tokio_postgres::SimpleQueryMessage;
 
@@ -79,14 +83,22 @@ impl Database {
     fn rows(
         &self,
         queries: &[(&str, Option<Stage>)],
+        deadline: Option<Instant>,
         mut consume: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         process::check_operation()?;
-        let remaining = if process::Operation::current().is_some() {
-            process::remaining()?
-        } else {
-            Duration::from_secs(process::DEADLINE)
-        };
+        // A shorter admission/polling window must not detach the caller's
+        // cancellation token or restart its operation budget.
+        let mut until = process::Operation::current().map_or_else(
+            || Instant::now() + Duration::from_secs(process::DEADLINE),
+            |operation| operation.deadline(),
+        );
+        if let Some(deadline) = deadline {
+            until = until.min(deadline);
+            if Instant::now() >= until {
+                return Err(invalid("PostgreSQL operation deadline exceeded"));
+            }
+        }
         self.runtime.block_on(async {
             let work = async {
                 let acquire = metrics::Timer::start(Metric::Stage(Stage::SqlAcquire));
@@ -167,7 +179,7 @@ impl Database {
             tokio::select! {
                 biased;
                 error = cancelled => Err(error),
-                result = tokio::time::timeout(remaining, work) => result
+                result = tokio::time::timeout_at(until.into(), work) => result
                     .map_err(|_| invalid("PostgreSQL operation deadline exceeded"))?,
             }
         })
@@ -186,12 +198,9 @@ pub(crate) fn sql_error(error: tokio_postgres::Error) -> Box<dyn std::error::Err
     }
 }
 
-pub(crate) fn rows(query: &str, consume: impl FnMut(&str) -> Result<()>) -> Result<()> {
-    session_rows(&[(query, None)], consume)
-}
-
 pub(crate) fn session_rows(
     queries: &[(&str, Option<Stage>)],
+    deadline: Option<Instant>,
     consume: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     static DATABASE: OnceLock<std::result::Result<Database, String>> = OnceLock::new();
@@ -202,5 +211,5 @@ pub(crate) fn session_rows(
         })
         .as_ref()
         .map_err(|message| invalid(message))?;
-    database.rows(queries, consume)
+    database.rows(queries, deadline, consume)
 }

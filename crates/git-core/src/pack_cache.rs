@@ -118,6 +118,10 @@ pub(super) struct Entry {
 #[derive(Clone)]
 struct SharedEntry(Option<Arc<Entry>>);
 
+/// Keep the exact newly indexed allocation alive through the final mapped
+/// lookup. A warm hit or a concurrent winner is never a fresh publication.
+pub(super) struct Publication(SharedEntry);
+
 impl SharedEntry {
     fn into_inner(mut self) -> Option<Entry> {
         Arc::into_inner(self.0.take().expect("live cache entry"))
@@ -195,6 +199,12 @@ pub struct CachedObject {
     freshly_transferred: bool,
 }
 impl CachedObject {
+    pub(super) fn after_publication(mut self, publication: Option<Publication>) -> Self {
+        self.freshly_transferred =
+            publication.is_some_and(|published| std::ptr::eq::<Entry>(&*published.0, &*self.entry));
+        self
+    }
+
     pub(crate) fn shares_budget(&self, budget: &CapacityBudget) -> bool {
         self._owner.budget.shares_with(budget)
     }
@@ -459,6 +469,57 @@ impl Runtime {
         Ok(false)
     }
 
+    /// Mandatory decode work may reclaim unpinned optional bodies. This also
+    /// covers preflight on a retry after an external reader drops its pin.
+    /// Never retry allocator or cancellation errors.
+    pub(super) fn required<T>(
+        runtime: Option<&Self>,
+        control: &Control,
+        allocate: impl Fn() -> Result<T>,
+    ) -> Result<T> {
+        let Some(runtime) = runtime else {
+            return allocate();
+        };
+        let mut remaining = runtime.options.cache_slots;
+        loop {
+            control.check()?;
+            match allocate() {
+                Ok(buffer) => return Ok(buffer),
+                Err(error)
+                    if remaining > 0
+                        && error.downcast_ref::<CapacityError>()
+                            == Some(&CapacityError::Exhausted) =>
+                {
+                    remaining -= 1;
+                    if !runtime.evict_one(&|| {
+                        control
+                            .check()
+                            .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
+                    })? {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub(super) fn required_buffer(
+        &self,
+        bytes: usize,
+        control: &Control,
+    ) -> Result<CapacityBuffer> {
+        Self::required(Some(self), control, || Ok(self.budget.buffer(bytes)?))
+    }
+
+    pub(super) fn inflate_workspace(&self, control: &Control) -> Result<CapacityReservation> {
+        Self::required(Some(self), control, || {
+            Ok(self
+                .budget
+                .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?)
+        })
+    }
+
     /// Publish bytes only after the caller verified their physical object hash.
     /// Entry storage is private and immutable once wrapped in Arc, so every
     /// later pin/copy can reuse that proof without hashing the same bytes again.
@@ -470,24 +531,25 @@ impl Runtime {
         compressed: usize,
         bytes: &[u8],
         check: &dyn Fn() -> gix_error::Result,
-    ) -> gix_error::Result {
+    ) -> gix_error::Result<Option<Publication>> {
         check()?;
         if self.options.cache_slots == 0 || bytes.len() > self.options.max_cache_entry_bytes {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(existing) = self.lookup(key, check)? {
             if existing.id != id {
                 return Err(gix_error::corruption("decoder cache object identity mismatch").into());
             }
-            return Ok(());
+            return Ok(None);
         }
         let Some(mut storage) = self.entry_storage(bytes.len(), check)? else {
-            return Ok(());
+            return Ok(None);
         };
         Self::copy_entry(bytes, &mut storage.data, check)?;
         let candidate = Self::entry(key, id, plan, compressed, storage);
-        self.publish(&candidate, check)?;
-        Ok(())
+        Ok(self
+            .publish(&candidate, check)?
+            .then_some(Publication(candidate)))
     }
 
     fn entry_admission(
@@ -652,7 +714,7 @@ impl Runtime {
         data: CapacityBuffer,
         check: &dyn Fn() -> gix_error::Result,
     ) -> gix_error::Result<VerifiedObject> {
-        self.store_verified(key, id, plan, compressed, data.as_slice(), check)?;
+        drop(self.store_verified(key, id, plan, compressed, data.as_slice(), check)?);
         check()?;
         Ok(VerifiedObject::from_pack_verified(
             id.as_ref(),
@@ -850,7 +912,9 @@ impl Workspace {
             .as_ref()
             .is_none_or(|buffer| buffer.capacity() < needed)
         {
-            let replacement = AdmittedVec::new(budget, needed)?;
+            let replacement = Runtime::required(runtime.map(Arc::as_ref), control, || {
+                AdmittedVec::new(budget, needed)
+            })?;
             owner.buffer = Some(replacement);
         }
         owner.buffer().resize(0, control)?;

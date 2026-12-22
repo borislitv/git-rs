@@ -246,8 +246,16 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
     }
 
     /// Called only after typed closure of the complete descendant graph.
-    pub fn is_ancestor(&mut self, ancestor: ObjectId, descendant: ObjectId) -> Result<bool> {
+    pub fn is_fast_forward(
+        &mut self,
+        ancestor: ObjectId,
+        descendant: ObjectId,
+        branch: bool,
+    ) -> Result<bool> {
         if self.read(&ancestor)?.header().kind != Kind::Commit {
+            if !branch {
+                return Ok(false);
+            }
             return Err(invalid("old branch target is not a physical commit"));
         }
         let snapshot = self.snapshot;
@@ -265,6 +273,9 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             }
             let object = self.read(&id)?;
             if object.header().kind != Kind::Commit {
+                if !branch && id == descendant {
+                    return Ok(false);
+                }
                 return Err(invalid("branch parent is not a commit"));
             }
             let mut direct_parent = false;

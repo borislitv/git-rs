@@ -138,11 +138,36 @@ class ExecEvidenceContracts(unittest.TestCase):
                  "cri_id": "sha256:" + "e" * 64}
         self.events = self.events[1:]
         self.rows[1] = f"C\t2\t{self.group}/pods/kubepods/{self.backend}"
-        record = {"id": self.backend, "role": "runtime", "image_id": bound["cri_id"], "image": bound}
+        record = {"id": self.backend, "role": "runtime", "image_id": bound["cri_id"], "image": bound,
+                  "pod_uid": "before-a", "container": "backend"}
         path = fixture / "cri-containers.jsonl"
         path.write_text(json.dumps(record) + "\n")
         for phase in ("kubernetes", "istio"):
+            with self.assertRaisesRegex(ValueError, "pod coverage missing"):
+                self.inspect(phase)
+        records = [record]
+        for group, pod in enumerate(("before-b", "after-a", "after-b", "install", "upgrade"), 4):
+            identity = format(group, "064x")
+            name = "migrate" if pod in {"install", "upgrade"} else "backend"
+            records.append(dict(record, id=identity, pod_uid=pod, container=name))
+            self.rows.insert(-1, f"C\t{group}\t{self.group}/pods/kubepods/{identity}")
+            self.rows.insert(-1, f"E\t{group}\t{group + 10}\t/usr/local/bin/git-rs\tgit-rs")
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        for phase in ("kubernetes", "istio"):
             self.assertEqual(self.inspect(phase)["bound_backend_programs"], ["git-rs"])
+        self.rows[4] = "E\t2\t12\t/usr/bin/tini\ttini"
+        with self.assertRaisesRegex(ValueError, "missing exec"):
+            self.inspect("istio")
+        self.rows[4] = "E\t2\t12\t/usr/local/bin/git-rs\tgit-rs"
+        del self.rows[-3:-1]  # Istio disables the upgrade hook: no cgroup or exec.
+        path.write_text("".join(json.dumps(row) + "\n" for row in records[:-1]))
+        self.assertEqual(self.inspect("istio")["status"], "passed")
+        with self.assertRaisesRegex(ValueError, "pod coverage missing"):
+            self.inspect("kubernetes")
+        del self.rows[-3:-1]  # Drop the install hook as well.
+        path.write_text("".join(json.dumps(row) + "\n" for row in records[:-2]))
+        with self.assertRaisesRegex(ValueError, "pod coverage missing"):
+            self.inspect("istio")
         record["image_id"] = "sha256:" + "f" * 64
         path.write_text(json.dumps(record) + "\n")
         with self.assertRaisesRegex(ValueError, "image identity differs"):

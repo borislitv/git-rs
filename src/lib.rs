@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod auth;
 pub mod blame;
 pub mod blob;

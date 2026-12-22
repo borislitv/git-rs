@@ -18,17 +18,21 @@ class Adaptive(Repository):
     def groups(self, port, tip, path, lines=None):
         client = Path(self.cli).with_name('git-rblame')
         require(client.is_file(), 'build the sibling git-rblame client')
-        env = dict(self.base, PATH=os.pathsep.join((str(Path(self.git).parent), str(client.parent), os.defpath)))
+        git_dir = Path(self.git).parent
+        require((git_dir / 'git').samefile(self.git), 'client must use the selected native Git')
+        env = dict(self.base, PATH=os.pathsep.join((str(git_dir), os.defpath)), GIT_CONFIG_COUNT='2',
+                   GIT_CONFIG_KEY_0='rblame.anonymous', GIT_CONFIG_VALUE_0='true',
+                   GIT_CONFIG_KEY_1='rblame.url', GIT_CONFIG_VALUE_1=f'http://127.0.0.1:{port}{self.path_prefix}')
         args = ['--line-porcelain', *(['-L', lines] if lines else []), tip, '--', os.fsdecode(path)]
         expected = self.native('blame', '--root', '--diff-algorithm=myers', '--no-textconv', *args)
-        got = run([self.git, '-C', self.checkout, '-c', 'rblame.anonymous=true', '-c',
-                   f'rblame.url=http://127.0.0.1:{port}{self.path_prefix}', 'rblame', '--require-server', *args],
-                  env, 'strict remote group projection')
+        got = run([client, '--require-server', *args], env, 'strict remote group projection', cwd=self.checkout)
         require(got == expected, 'indexed group selection differs from native blame')
 
     def migration(self):
         # A previous installation has the discovery view and binding, but
         # no dispatch functions. Only operate on the marked synthetic fixture.
+        schema = 'SELECT version FROM git_rs.schema_version'
+        require(self.admin(schema) == '3', 'expected a populated v3 source')
         before = self.source_state()
         self.admin('DROP FUNCTION git_rs.warm_pending(),git_rs.warm_claim(uuid),'
                    'git_rs.warm_renew(uuid,uuid),git_rs.warm_finish(uuid,uuid,integer);'
@@ -38,7 +42,8 @@ class Adaptive(Repository):
         init = [self.cli, 'init-source', self.login, self.slug, 'alice']
         run(init, self.source, 'explicit upgrade required', failure=b'migrate')
         for _ in range(2):
-            run([self.cli, 'migrate'], self.source, 'upgrade populated v2')
+            run([self.cli, 'migrate'], self.source, 'refresh populated v3 dispatch functions')
+            require(self.admin(schema) == '3', 'refresh changed the source layout')
             run(init, self.source, 'bind dedicated login')
         require(before == self.source_state(), 'migration changed source')
         require(self.sql(self.reader, "SELECT NOT has_table_privilege('git_rs.warm_progress',"
@@ -227,7 +232,7 @@ class Adaptive(Repository):
                 text = log.read_text()
                 require(text.count('warm_dense_pack loaded_bytes=') == 1, 'pack not reused between quanta')
                 require(re.search(r'lineage_decoder hits=[1-9]', text), 'shared verified decoder never hit')
-        self.drain()
+        self.drain(*repos)
         print('Two consumers, independent claims, one dense read per repository and shared decoder hits passed')
 
     def exercise(self):
@@ -243,18 +248,21 @@ class Adaptive(Repository):
             self.native('push', '--quiet', remote, f'HEAD:{BRANCH}')
             self.migration()
             self.queue()
-            print('Populated v2 migration twice, stale claim fencing, rollback and ACL passed', flush=True)
+            print('Populated v3 refresh twice, stale claim fencing, rollback and ACL passed', flush=True)
             with self.worker('interrupted.log') as child:
-                def saved():
-                    require(child.poll() is None, 'worker exited early')
-                    return re.search(r'lineage_quantum .* fresh=([1-9][0-9]*) ',
-                                     (self.directory / 'interrupted.log').read_text())
-                match = eventually(saved, 'first batch not confirmed', seconds=90)
+                match = self.stop_at(child, 'interrupted.log',
+                                     r'lineage_quantum .* fresh=([1-9]\d*) reused=(\d+) pressure=', seconds=90)
+                confirmed = sum(map(int, match.groups()))
+                require(self.admin("SELECT count(*) FROM git_rs.warm_progress "
+                                   f"WHERE worker='{self.login}' AND repo_id='{self.repo}' "
+                                   "AND claim IS NOT NULL AND lease_until>clock_timestamp()") == '1',
+                        'interrupted worker must still own its scheduling claim')
+                old = self.artifacts(None, EDGE)
+                require((base, HOT[0]) in old and not self.artifacts(base, INDEX),
+                        'interruption must follow confirmed work and precede completion')
                 child.send_signal(signal.SIGKILL)
-                child.wait(timeout=10)
+                require(child.wait(timeout=10) == -signal.SIGKILL, 'worker was not killed at the boundary')
             self.drain()
-            old = self.artifacts(base, EDGE)
-            require(old and not self.artifacts(base, INDEX), 'interruption must precede completion')
             self.expire()
             self.warmer.pop('GIT_RS_WARM_QUANTUM_PAUSE_MS')
             with self.worker() as live:
@@ -263,9 +271,9 @@ class Adaptive(Repository):
                     return self.pass_logged('commits=1001 heads=1 selected=2 failures=0')
                 eventually(ready, 'resumed worker failed', seconds=180)
                 restored = re.search(r'lineage_ready fresh=(\d+) reused=(\d+)', (self.directory / 'warmer.log').read_text())
-                require(restored and int(restored[2]) >= int(match[1]) and sum(map(int, restored.groups())) == 1001,
+                require(restored and int(restored[2]) >= confirmed and sum(map(int, restored.groups())) == 1001,
                         'restart lost confirmed work')
-                require(old.items() <= self.artifacts(base, EDGE).items(), 'restart replaced confirmed blocks')
+                require(old.items() <= self.artifacts(None, EDGE).items(), 'restart replaced confirmed blocks')
                 roots = self.artifacts(base, INDEX)
                 require(set(roots) == set(HOT) and BORDER not in roots, '1000/1001 threshold')
                 eventually(lambda: self.pass_logged('selected=2 failures=0 census_new=0'), 'stable census', seconds=30)
@@ -302,8 +310,27 @@ class Adaptive(Repository):
                     self.groups(port, base, HOT[1], '2,2')
                     require(b'git_rs_blame_group_reuses_total 5\n' in http(metrics, '/metrics')[1],
                             'historical and current projections should coexist')
+                    # A missing continuation does not make the authenticated
+                    # prefix replaceable. Repair the gap under its own key.
+                    prefixes = self.artifacts(tip, INDEX)
+                    require(set(prefixes) == set(HOT), 'missing layered tip')
+                    self.cache_sql("UPDATE git_rs_cache.directory SET expires_at=clock_timestamp()-interval '1 second' "
+                                   f"WHERE namespace='{self.namespace}' AND payload='{roots[HOT[0]]}' AND state='ready'")
+
+                    def repaired():
+                        require(live.poll() is None, 'worker exited during gap repair')
+                        require(self.artifacts(tip, INDEX) == prefixes, 'expired a verified prefix')
+                        current = self.artifacts(base, INDEX)
+                        require(current.get(HOT[1]) == roots[HOT[1]], 'unrelated base replaced')
+                        return HOT[0] in current and current[HOT[0]] != roots[HOT[0]]
+
+                    eventually(repaired, 'historical continuation not repaired', seconds=45)
+                    self.parity(port, tip, [HOT[0]])
+                    self.parity(port, base, [HOT[0]])
+                    require(b'git_rs_fixture_work_completions{kind="foreground"} 0\n' in http(metrics, '/metrics')[1],
+                            'repaired lineage fell back to ordinary attribution')
                     self.grant('alice', 'none')
-                    require(http(port, f'{self.path_prefix}/blame/{tip}?path=hot')[0] != 200, 'revoked result served')
+                    self.revoked(metrics, port, self.path_prefix, tip)
             self.drain()
             self.grant('alice', 'reader')
             self.extensions(remote, tip)

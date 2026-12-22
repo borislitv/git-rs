@@ -15,7 +15,7 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: {{ include "git-rs.pgName" . }}
+  name: {{ include "git-rs.pgName" . | quote }}
   labels:
     {{- include "git-rs.labels" . | nindent 4 }}
   annotations:

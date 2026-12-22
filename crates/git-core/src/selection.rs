@@ -222,9 +222,26 @@ impl<S: crate::pack::ranges::PackSource> SnapshotSession<crate::pack::ranges::Ra
     /// Only compaction/backup administration may use this as a storage inventory;
     /// it never authorizes an upload-pack want.
     pub fn catalog_objects(&self) -> Result<ObjectSelection> {
+        self.catalog_objects_except(&Default::default())
+    }
+
+    /// Compact around self-contained full/OFS bootstraps. The new pack must be
+    /// disjoint, but all source packs remain available for reconstruction.
+    pub fn catalog_objects_except(
+        &self,
+        retained: &std::collections::BTreeSet<usize>,
+    ) -> Result<ObjectSelection> {
         let mut selection = ObjectSelection::empty(self)?;
-        self.provider
-            .for_each_object(&self.control, |id| selection.insert(self, id))?;
+        self.provider.for_each_object_in(
+            &self.control,
+            |pack| !retained.contains(&pack),
+            |id| {
+                if !self.retained_copy(&id, retained)? {
+                    selection.insert(self, id)?;
+                }
+                Ok(())
+            },
+        )?;
         self.control.check()?;
         Ok(selection)
     }

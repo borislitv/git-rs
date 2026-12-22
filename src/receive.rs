@@ -13,7 +13,7 @@ use crate::{
     http, invalid,
     metadata::{self, Barrier, Snapshot},
     metrics::{self, Metric, Phase},
-    object_source::{RangeStore, Source as HeldSource},
+    object_source::{RangeStore, SOURCE_METADATA_BYTES, Source as HeldSource},
     protocol::{Oid, Update},
     receive_io::{IoControl, ReceiveInput},
 };
@@ -197,6 +197,7 @@ impl<'cpu> ReceiveSession<'cpu> {
 pub struct ReceiveDiscovery<'cpu> {
     snapshot: Snapshot,
     _lease: Barrier,
+    _metadata: CapacityReservation,
     admitted: CpuAdmission<'cpu>,
 }
 
@@ -219,6 +220,8 @@ impl<'cpu> ReceiveDiscovery<'cpu> {
         }
         let io = admitted.io_control();
         let operation = io.operation().clone();
+        // Discovery retains all catalog metadata, but never opens pack data.
+        let capacity = admitted.budget().reservation(SOURCE_METADATA_BYTES)?;
         let (snapshot, lease) = operation.enter(|| {
             operation.check()?;
             io.control().check()?;
@@ -227,6 +230,7 @@ impl<'cpu> ReceiveDiscovery<'cpu> {
         Ok(Self {
             snapshot,
             _lease: lease,
+            _metadata: capacity,
             admitted,
         })
     }
@@ -258,7 +262,6 @@ struct HttpJob {
 pub struct Prepared {
     validation: Result<Preparation>,
     commands: CommandProjection,
-    capabilities: git_rs_core::receive::Capabilities,
     control: Control,
     capacity: CapacityBudget,
     source: Source,
@@ -280,9 +283,9 @@ fn noop(
         validation: Ok(Preparation::Noop(token)),
         commands: CommandProjection {
             updates: Vec::new(),
+            capabilities: Default::default(),
             _capacity: capacity.reservation(0)?,
         },
-        capabilities: Default::default(),
         control: control.clone(),
         capacity: capacity.clone(),
         source,
@@ -345,11 +348,11 @@ impl CpuJob for HttpJob {
                 return noop(self.source, token, control, capacity);
             }
         };
-        let capabilities = commands.capabilities();
         let updates = CommandProjection::from_batch(&commands, capacity, control)?;
         let validation = validate(
             &self.source,
             commands,
+            &updates,
             &mut input,
             pack::Boundary::Http,
             control,
@@ -359,7 +362,6 @@ impl CpuJob for HttpJob {
         Ok(Prepared {
             validation,
             commands: updates,
-            capabilities,
             control: control.clone(),
             capacity: capacity.clone(),
             source: self.source,
@@ -393,11 +395,11 @@ impl CpuIoJob for SshJob {
             CommandSection::Commands(commands) => commands,
             CommandSection::Noop(token) => return noop(self.source, token, control, capacity),
         };
-        let capabilities = commands.capabilities();
         let updates = CommandProjection::from_batch(&commands, capacity, control)?;
         let validation = validate(
             &self.source,
             commands,
+            &updates,
             &mut input,
             pack::Boundary::Ssh,
             control,
@@ -407,7 +409,6 @@ impl CpuIoJob for SshJob {
         Ok(Prepared {
             validation,
             commands: updates,
-            capabilities,
             control: control.clone(),
             capacity: capacity.clone(),
             source: self.source,
@@ -421,6 +422,7 @@ impl CpuIoJob for SshJob {
 /// joining the independent witnesses; rejected batches use it for ordered status.
 pub struct CommandProjection {
     updates: Vec<Update>,
+    capabilities: git_rs_core::receive::Capabilities,
     _capacity: CapacityReservation,
 }
 
@@ -457,8 +459,26 @@ impl CommandProjection {
         reservation.resize(updates.capacity() * std::mem::size_of::<Update>() + actual_names)?;
         Ok(Self {
             updates,
+            capabilities: commands.capabilities(),
             _capacity: reservation,
         })
+    }
+
+    fn check(&self, batch: &CommandBatch, control: &Control) -> Result<()> {
+        let accepted = batch.commands();
+        if self.capabilities != batch.capabilities() || self.updates.len() != accepted.len() {
+            return Err(invalid("receive command projection changed"));
+        }
+        for (core, sql) in accepted.iter().zip(&self.updates) {
+            control.check()?;
+            if oid(core.old())? != sql.old
+                || oid(core.new())? != sql.new
+                || core.name() != sql.name.as_slice()
+            {
+                return Err(invalid("receive command projection changed"));
+            }
+        }
+        Ok(())
     }
 
     pub fn updates(&self) -> &[Update] {
@@ -494,13 +514,14 @@ impl PriorClosure for ReceiveHistory<'_> {
             return Ok(false);
         }
         self.old
-            .in_authenticated_pack(id, |pack| self.packs.contains(&pack))
+            .in_authenticated_packs(id, self.packs.iter().copied())
     }
 }
 
 fn validate(
     session: &Source,
     commands: CommandBatch,
+    projection: &CommandProjection,
     input: &mut impl BufRead,
     boundary: pack::Boundary,
     control: &Control,
@@ -580,6 +601,7 @@ fn validate(
             .run_with_prior_closure(commands, &session.snapshot, &mut entries, Some(&history))
     })?;
     validated.check()?;
+    projection.check(validated.commands(), control)?;
     let mut ff_capacity = capacity.reservation(validated.fast_forward().len())?;
     let mut fast_forward = Vec::new();
     fast_forward.try_reserve_exact(validated.fast_forward().len())?;
@@ -686,6 +708,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                                 .iter()
                                 .map(|cmd| cmd.name.as_slice()),
                             &prepared.control,
+                            &prepared.capacity,
                         )?;
                         staged.complete(hash, index.as_slice(), &prepared.control)
                     }
@@ -746,15 +769,61 @@ impl Receipt {
             .map_err(|error| error.as_ref())
     }
 
+    pub(crate) fn reports_status(&self) -> bool {
+        self.prepared.commands.capabilities.report_status()
+    }
+
     pub fn write_status(&self, output: &mut impl Write) -> Result<()> {
         self.prepared.control.check()?;
         self.prepared.source.operation.check()?;
         let _wire_capacity = self.prepared.capacity.reservation(4096)?;
         wire::report_status(
             self.prepared.commands.updates(),
-            self.prepared.capabilities,
+            self.prepared.commands.capabilities,
             self.publication.is_ok(),
             output,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn projection_rejects_changes_to_either_id_name_order_count_or_status() {
+        let control = Control::new(Instant::now() + Duration::from_secs(5));
+        let budget = CapacityBudget::new(8 << 20);
+        let mut wire = Vec::new();
+        let old = "1".repeat(40);
+        let new = "2".repeat(40);
+        for tail in ["refs/heads/z\0report-status", "refs/heads/a"] {
+            let line = format!("{old} {new} {tail}");
+            crate::protocol::write_packet(&mut wire, line.as_bytes()).unwrap();
+        }
+        crate::protocol::flush(&mut wire).unwrap();
+        let batch = CommandBatch::read(
+            &mut Cursor::new(wire),
+            &control,
+            budget.clone(),
+            CommandLimits::default(),
+        )
+        .unwrap();
+        let project = || CommandProjection::from_batch(&batch, &budget, &control).unwrap();
+        project().check(&batch, &control).unwrap();
+        for change in 0..6 {
+            let mut projection = project();
+            match change {
+                0 => projection.updates[1].old = Oid::ZERO,
+                1 => projection.updates[1].new = Oid::ZERO,
+                2 => projection.updates[1].name[0] = b'x',
+                3 => projection.updates.swap(0, 1),
+                4 => projection.updates.truncate(1),
+                _ => projection.capabilities = Default::default(),
+            }
+            assert!(projection.check(&batch, &control).is_err(), "case {change}");
+        }
+        control.check().unwrap();
     }
 }

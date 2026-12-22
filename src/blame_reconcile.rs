@@ -46,6 +46,23 @@ pub fn run_repository() -> Result<()> {
     runtime(false, true)
 }
 
+// A build needs at least one whole second after acquiring the source, and
+// publishing a lineage index needs two. Both deadlines cap each quantum.
+fn publication_time(seconds: u64, total: Option<Duration>, adaptive: bool) -> Result<()> {
+    let min = if adaptive { 3 } else { 2 };
+    if seconds < min {
+        return Err(invalid(&format!(
+            "GIT_RS_WARM_JOB_SECONDS must be at least {min} for publication"
+        )));
+    }
+    if total.is_some_and(|duration| duration.as_secs() < min) {
+        return Err(invalid(&format!(
+            "GIT_RS_WARM_INITIAL_SECONDS must be at least {min} for publication"
+        )));
+    }
+    Ok(())
+}
+
 fn runtime(once: bool, discover: bool) -> Result<()> {
     let seconds = setting("GIT_RS_WARM_JOB_SECONDS", 120, 300)?;
     let interval = setting("GIT_RS_WARM_INTERVAL_SECONDS", 60, 3600)?;
@@ -62,6 +79,11 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
     } else {
         None
     };
+    publication_time(
+        seconds,
+        initial.map(|limits| limits.total),
+        initial.is_some_and(|limits| limits.adaptive),
+    )?;
     ProducerVersion::verified()?;
     let mut config = CacheConfig::from_env()?;
     if let Some(limits) = initial.filter(|l| l.adaptive) {
@@ -177,4 +199,17 @@ fn target(env: derive::Environment, slot: u8, operation: Arc<Operation>) -> Resu
         &budget,
     )?);
     Ok(())
+}
+
+#[test]
+fn publication_requires_whole_seconds_after_source_acquisition() {
+    assert!(publication_time(1, None, false).is_err());
+    assert!(publication_time(2, None, false).is_ok());
+    for (adaptive, min) in [(false, 2), (true, 3)] {
+        let total = Some(Duration::from_secs(min));
+        let short = Some(Duration::from_secs(min - 1));
+        assert!(publication_time(min - 1, total, adaptive).is_err());
+        assert!(publication_time(min, short, adaptive).is_err());
+        assert!(publication_time(min, total, adaptive).is_ok());
+    }
 }

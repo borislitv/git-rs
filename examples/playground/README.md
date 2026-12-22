@@ -23,7 +23,7 @@ image and select its immutable identity:
 
 ```sh
 sha256sum --check SHA256SUMS
-docker load --input git-rs-runtime.tar
+env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock docker load --input git-rs-runtime.tar
 runtime_image=$(python3 -c 'import json; print(json.load(open("release.json"))["image"]["id"])')
 python3 examples/playground/playground.py up --image "$runtime_image"
 ```
@@ -36,6 +36,10 @@ qualification evidence accompanies the actual delivered release separately.
 `init` is an alias of `up`. Both create/migrate the source database, create the S3
 bucket if absent, and create `demo/repo` owned by `alice` if absent. Repeated calls
 check actual SQL repository/owner state; creation failures are not ignored.
+If the first launch is interrupted while saving credentials, repeat the same
+command. Before any containers or volumes exist, the launcher reuses complete
+credential files already saved and creates the rest in order. If resources exist
+and credentials are missing, restore the original `.state/` directory.
 The dependency images are pinned to the same PostgreSQL 18.6 and Versity digests
 as the integration fixture. Initial pulls require network access.
 
@@ -221,19 +225,29 @@ regenerate credentials or remove dependency volumes to recover.
 
 ### Change the selected prebuilt runtime
 
-Load the new release archive first. Upgrade only after stopping the existing
-playground; the explicit upgrade preserves volume identities and credentials,
+From the existing playground root, verify and load the new package on the same
+local Engine. Stop the playground before upgrading. The explicit upgrade
+preserves volume identities and credentials,
 replaces the stopped application container and removes the obsolete pack-thread
 environment setting from older playground snapshots:
 
 ```sh
-python3 examples/playground/playground.py stop
-python3 examples/playground/playground.py upgrade --image "$new_runtime_image"
-python3 examples/playground/playground.py up
+(
+  set -e
+  new_package=/path/to/new-vm-package
+  (cd "$new_package" && sha256sum --check SHA256SUMS)
+  env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock \
+    docker load --input "$new_package/git-rs-runtime.tar"
+  new_runtime_image=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["image"]["id"])' \
+    < "$new_package/release.json")
+  python3 examples/playground/playground.py stop
+  python3 examples/playground/playground.py upgrade --image "$new_runtime_image"
+  python3 examples/playground/playground.py up
+)
 ```
 
 The next `up` applies the supported forward-only metadata migration before serving.
-Downgrading a schema-v2 database to an older schema-v1 runtime is unsupported.
+Downgrading a schema-v3 database to an older runtime is unsupported.
 This VM demo has no Kubernetes worker: `cleanup` jobs remain queued until an elected
 maintenance worker is configured separately.
 
@@ -274,7 +288,7 @@ python3 examples/playground/metrics_freshness.py \
   --metrics-url http://127.0.0.1:18081/metrics \
   --job git-rs-playground \
   --instance 127.0.0.1:18081 \
-  --expected-version 0.1.0-rc.3 \
+  --expected-version 0.1.10 \
   --max-wait 60 --scrape-interval 5 --http-timeout 5 --clock-skew 1 \
   --output-receipt examples/playground/.state/metrics-receipts/first.json
 ```

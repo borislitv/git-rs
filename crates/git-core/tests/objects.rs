@@ -200,6 +200,28 @@ fn nested_byte_paths_and_symlinks_are_read_without_filesystem_interpretation() {
 }
 
 #[test]
+fn lookup_checks_for_duplicates_beyond_a_long_unrelated_entry() {
+    let mut source = provider();
+    let blob = insert(&mut source, Kind::Blob, b"contents");
+    let mut entry = b"100644 a\0".to_vec();
+    entry.extend_from_slice(blob.as_slice());
+    let mut bytes = entry.clone();
+    bytes.extend_from_slice(b"100644 ");
+    bytes.resize(bytes.len() + (1 << 20), b'z');
+    bytes.push(0);
+    bytes.extend_from_slice(blob.as_slice());
+    let unique = insert(&mut source, Kind::Tree, &bytes);
+    bytes.extend_from_slice(&entry);
+    let duplicate = insert(&mut source, Kind::Tree, &bytes);
+    let budget = CapacityBudget::new(4 << 20);
+    let session = open(source, budget.clone(), ReadLimits::default());
+    assert_eq!(session.lookup_blob(&unique, b"a").unwrap().unwrap().0, blob);
+    let error = session.lookup_blob(&duplicate, b"a").unwrap_err();
+    assert_eq!(error.to_string(), "ambiguous tree entry");
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn woof_tree_lookup_uses_the_object_bound_not_the_commit_metadata_bound() {
     for (extra_bytes, succeeds) in [(0, true), (1, false)] {
         let mut source = provider();

@@ -82,7 +82,11 @@ fragments are rejected. Signing headers are sensitive values, and transport erro
 URLs and credentials. The fixture's curl client remains an independent S3 administration tool.
 
 The RAM cache retains admitted immutable backing buffers, live reader pins and
-bounded singleflight metadata. Eviction does not refund still-live backing or let
+bounded singleflight metadata. Sparse readers size the sorted lookup table at
+one slot per 4 KiB of configured capacity (256–16,384 slots). Growth above the
+fixed base comes out of the byte budget; at most 256 fills can run at once.
+This lets a scan reuse both index and pack blocks across many small packs.
+Eviction does not refund still-live backing or let
 an invalidated in-flight fill reinstall a poisoned lookup. `memfd` is test-only;
 no production `/proc/<serving-pid>/fd` bridge or native child is required. SHA-256
 runs in-process. Capacity accounting does not imply zero copies or bounded RSS.

@@ -24,12 +24,33 @@ fn initialize_v1() -> Result<()> {
     Ok(())
 }
 
+fn legacy_owner(slug: &str) -> Result<()> {
+    metadata::sql(&format!(
+        "WITH created AS (INSERT INTO repositories(id,slug) VALUES(gen_random_uuid(),{}) RETURNING id)
+         INSERT INTO permissions(repo_id,principal,role) SELECT id,'alice','owner' FROM created;",
+        text(slug)
+    ))?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a fresh exclusively owned PostgreSQL database"]
-fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
+fn concurrent_v2_upgrade_and_v3_refresh_preserve_source_state() -> Result<()> {
     Operation::new(30).enter(|| {
         initialize_v1()?;
-        metadata::create("migration/source", "alice")?;
+        metadata::sql(&format!(
+            "BEGIN; {} COMMIT;",
+            include_str!("../migrations/002_maintenance.sql")
+        ))?;
+        legacy_owner("migration/source")?;
+        metadata::sql(
+            "INSERT INTO permissions SELECT id,'old','writer',convert_to('refs/' || repeat('x',5000) || '/','UTF8') FROM repositories;
+             INSERT INTO permissions SELECT id,'raw','writer',decode('726566732fff2f','hex') FROM repositories;",
+        )?;
+        assert_eq!(
+            metadata::sql("SELECT version FROM schema_version;")?.trim(),
+            "2"
+        );
         let before = metadata::snapshot("migration/source", "alice", true)?;
         let ready = Arc::new(Barrier::new(2));
         let mut upgrades = Vec::new();
@@ -47,8 +68,12 @@ fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
         }
         metadata::migrate()?;
         assert_eq!(
+            metadata::sql("SELECT kind,octet_length(write_prefix) FROM permissions JOIN acl_subjects ON principal=id WHERE principal='old';")?.trim(),
+            "legacy\t5006"
+        );
+        assert_eq!(
             metadata::sql("SELECT version FROM schema_version;")?.trim(),
-            "2"
+            "3"
         );
         assert_eq!(
             metadata::sql("SELECT count(*),min(fence) FROM maintenance_leadership;")?.trim(),
@@ -81,16 +106,88 @@ fn concurrent_v1_upgrade_and_v2_refresh_preserve_source_state() -> Result<()> {
                 before.refs
             )
         );
+        let cli = |args: &[&str], input: &[u8]| -> Result<serde_json::Value> {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let mut out = Vec::new();
+            git_rs::access::run_with_io(&args, input, &mut out)?;
+            Ok(serde_json::from_slice(&out)?)
+        };
+        let repo = "migration/source";
+        let prefix = format!("refs/{}/", "x".repeat(5000));
+        let stored = cli(&["list", repo], &[])?;
+        for id in ["old", "raw"] {
+            let effective = cli(&["explain", repo, id], &[])?;
+            let grant = &effective["grants"][0];
+            assert!(stored["grants"].as_array().unwrap().contains(grant));
+            if id == "old" {
+                assert_eq!(grant["prefix"], prefix);
+                assert_eq!(grant["prefix_hex"], git_rs::protocol::hex(prefix.as_bytes()));
+            } else {
+                assert!(grant.get("prefix").is_none());
+                assert_eq!(grant["prefix_hex"], "726566732fff2f");
+            }
+        }
+        cli(&["revoke", repo, "alice", "old", &prefix], &[])?;
+        assert!(metadata::snapshot("migration/source", "old", false).is_err());
+        let changed = cli(&["grant", repo, "alice", "raw", "reader", "refs/"], &[])?;
+        let patch = serde_json::json!({"version":1,"revision":changed["revision"],"changes":[
+            {"op":"revoke","subject":"raw","prefix_hex":"726566732fff2f"}
+        ]});
+        cli(&["apply", repo, "alice"], &serde_json::to_vec(&patch)?)?;
+        let remaining = cli(&["explain", repo, "raw"], &[])?;
+        assert_eq!(remaining["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(remaining["grants"][0]["role"], "reader");
         Ok(())
     })
 }
 
 #[test]
 #[ignore = "requires a fresh exclusively owned PostgreSQL database"]
-fn both_v1_upgrade_and_v2_refresh_replace_an_obsolete_publish_implementation() -> Result<()> {
+fn access_catalog_larger_than_sql_capture_preserves_every_grant() -> Result<()> {
+    Operation::new(60).enter(|| {
+        metadata::migrate()?;
+        metadata::create("catalog", "owner")?;
+        metadata::sql(
+            "INSERT INTO acl_subjects(id,kind) VALUES ('builder','service');
+            INSERT INTO acl_grants SELECT id,'builder','writer',convert_to(
+              'refs/heads/' || repeat(repeat('x',240)||'/',4) || i || '/','UTF8')
+            FROM repositories,generate_series(1,9000) i WHERE slug='catalog';",
+        )?;
+        for args in [
+            vec!["list", "catalog"],
+            vec!["explain", "catalog", "builder"],
+        ] {
+            let expected = if args[0] == "list" { 9001 } else { 9000 };
+            let mut out = Vec::new();
+            git_rs::access::run_with_io(
+                &args.into_iter().map(String::from).collect::<Vec<_>>(),
+                std::io::empty(),
+                &mut out,
+            )?;
+            assert!(out.len() > 16 * 1024 * 1024);
+            let result: serde_json::Value = serde_json::from_slice(&out)?;
+            let rows = result["grants"].as_array().unwrap();
+            assert_eq!(rows.len(), expected);
+            let prefixes = rows
+                .iter()
+                .filter(|row| row["subject"] == "builder")
+                .map(|row| row["prefix"].as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            let base = format!("refs/heads/{}", format!("{}/", "x".repeat(240)).repeat(4));
+            for n in 1..=9000 {
+                assert!(prefixes.contains(format!("{base}{n}/").as_str()));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a fresh exclusively owned PostgreSQL database"]
+fn both_v1_upgrade_and_v3_refresh_replace_an_obsolete_publish_implementation() -> Result<()> {
     Operation::new(30).enter(|| {
         initialize_v1()?;
-        metadata::create("migration/publish", "alice")?;
+        legacy_owner("migration/publish")?;
         let before = metadata::snapshot("migration/publish", "alice", true)?;
         let _lease = metadata::Barrier::acquire(&before.id, false)?;
         let lease_id = metadata::sql(&format!("SELECT id FROM repository_leases WHERE repo_id={}::uuid;", text(&before.id)))?;
@@ -99,7 +196,7 @@ fn both_v1_upgrade_and_v2_refresh_replace_an_obsolete_publish_implementation() -
             "SELECT publish({}::uuid,{}::uuid,'alice','commands'::bytea,{},{}::uuid,ARRAY[convert_to('refs/heads/main','UTF8')],ARRAY[decode(repeat('00',20),'hex')],ARRAY[decode(repeat('01',20),'hex')],ARRAY[NULL::boolean]);",
             text(&before.id), text(&operation), before.storage_epoch, text(lease_id.trim())
         );
-        for previous_version in ["1", "2"] {
+        for previous_version in ["1", "3"] {
             assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), previous_version);
             metadata::sql("CREATE OR REPLACE FUNCTION publish(p_repo uuid,p_operation uuid,p_principal text,p_commands bytea,p_epoch bigint,p_lease uuid,p_names bytea[],p_old bytea[],p_new bytea[],p_fast_forward boolean[]) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN 777; END $$;")?;
             metadata::migrate()?;
@@ -131,7 +228,7 @@ fn failed_upgrade_rolls_back_every_ddl_change_and_can_be_retried() -> Result<()>
         assert_eq!(metadata::sql("SELECT marker FROM git_rs.maintenance_jobs;")?.trim(), "preserve");
         metadata::sql("DROP TABLE git_rs.maintenance_jobs;")?;
         metadata::migrate()?;
-        assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), "2");
+        assert_eq!(metadata::sql("SELECT version FROM schema_version;")?.trim(), "3");
         Ok(())
     })
 }

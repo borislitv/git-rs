@@ -17,6 +17,7 @@ TARGETS = ("test-fixture-build", "test", "release", "test-server")
 INPUT_TARGETS = ("codec-base", "toolchain", "build-inputs")
 COMPILED_TARGETS = ("codec-base", "toolchain", "build")
 BUNDLES = {"inputs": INPUT_TARGETS, "compiled": COMPILED_TARGETS, "final": TARGETS}
+FINAL_ROLES = {"test": "external-client-oracle", "release": "runtime", "test-server": "runtime-fixture"}
 BUILD_TARGETS = (*INPUT_TARGETS, "build", *TARGETS)
 # The final handoff also imports the compiled fixture builder. On a cold hosted
 # daemon unpacking its first image alone can take nearly three minutes.
@@ -184,6 +185,95 @@ def export(args):
     print(json.dumps(manifest, indent=2))
 
 
+def archive_metadata(archive, limits):
+    # Docker save is uncompressed. Keep seeks over layers, but no TarInfo
+    # inventory. As in check-runtime-boundaries, bound hidden headers before
+    # tarfile consumes their data or follows another extended header.
+    headers = depth = 0
+    result = {}
+
+    class BoundedMember(tarfile.TarInfo):
+        def _proc_member(self, stream):
+            nonlocal headers, depth
+            headers += 1
+            gate.require(headers <= 65536 and self.size >= 0, "invalid image archive inventory")
+            gate.require(len(stream.pax_headers) <= 1024 and
+                         sum(len(k) + len(v) for k, v in stream.pax_headers.items()) <= 65536,
+                         "oversized global image tar metadata")
+            gate.require(self.type != tarfile.GNUTYPE_SPARSE, "sparse image archive member")
+            if self.type not in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+                                 tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+                return super()._proc_member(stream)
+            gate.require(self.size <= 65536 and depth < 16, "image tar metadata exceeds limit")
+            depth += 1
+            try:
+                return super()._proc_member(stream)
+            finally:
+                depth -= 1
+
+        def _proc_gnusparse_00(self, *args):
+            raise ValueError("sparse image archive member")
+
+        _proc_gnusparse_01 = _proc_gnusparse_00
+        _proc_gnusparse_10 = _proc_gnusparse_00
+
+    with tarfile.open(archive, "r:", tarinfo=BoundedMember) as stream:
+        # Explicit next() does not depend on the cached inventory. Discard
+        # it even on controllers predating Python 3.13's stream option.
+        while (member := stream.next()) is not None:
+            stream.members.clear()
+            if member.name not in limits:
+                continue
+            gate.require(member.name not in result and member.isfile() and not member.issparse()
+                         and 0 <= member.size <= limits[member.name], "invalid archive metadata")
+            with stream.extractfile(member) as source:
+                result[member.name] = source.read()
+    return result
+
+
+def verify_archive(archive, ids, revision):
+    # Configs and OCI manifests can precede both inventories. A second
+    # header pass reads only the bounded set of named metadata blobs.
+    inventory = archive_metadata(archive, {"manifest.json": 65536, "index.json": 65536})
+    records = json.loads(inventory["manifest.json"])
+    gate.require(len(records) == len(ids) and all(not row.get("RepoTags") for row in records),
+                 "archive must contain exactly the declared untagged image IDs")
+    descriptors = json.loads(inventory["index.json"])["manifests"] if "index.json" in inventory else []
+    gate.require(len(descriptors) <= len(ids), "wrong OCI image inventory")
+    paths = {}
+    for descriptor in descriptors:
+        digest = image_id(descriptor["digest"])
+        paths[digest] = "blobs/sha256/" + digest.removeprefix("sha256:")
+    limits = {row["Config"]: 1024 * 1024 for row in records}
+    limits.update({path: 65536 for path in paths.values()})
+    blobs = archive_metadata(archive, limits)
+    configs = {}
+    for row in records:
+        data = blobs[row["Config"]]
+        configs["sha256:" + hashlib.sha256(data).hexdigest()] = data
+    gate.require(len(configs) == len(ids), "image configs must be distinct")
+    manifests = {}
+    for digest, path in paths.items():
+        data = blobs[path]
+        gate.require("sha256:" + hashlib.sha256(data).hexdigest() == digest, "OCI manifest digest mismatch")
+        manifests[digest] = json.loads(data)["config"]["digest"]
+    gate.require(set(manifests.values()) <= configs.keys(), "OCI configs differ from archive inventory")
+    # Classic save-by-ID can have a partial OCI index. Only a complete
+    # mapping can authorize containerd's manifest-addressed IDs.
+    declared = set(ids.values())
+    classic = declared == configs.keys()
+    gate.require(classic or (declared == manifests.keys() and set(manifests.values()) == configs.keys()),
+                 "archive image IDs differ from declaration")
+    for target, role in FINAL_ROLES.items():
+        if target in ids:
+            identity = ids[target]
+            data = configs[identity if classic else manifests[identity]]
+            labels = (json.loads(data).get("config") or {}).get("Labels") or {}
+            gate.require(labels.get("io.git-rs.role") == role and
+                         labels.get("org.opencontainers.image.revision") == revision,
+                         "wrong image role or revision: " + target)
+
+
 def load(args):
     revision = commit(args.commit)
     targets = BUNDLES[args.bundle]
@@ -194,37 +284,7 @@ def load(args):
                  and gate.digest(archive) == manifest["archive_sha256"], "image archive checksum mismatch")
     # Inspect only metadata/config bytes, never extract archive paths. Reject a
     # declared-ID substitution before importing anything into the daemon.
-    with tarfile.open(archive, "r:") as stream:
-        def metadata(name, limit):
-            member = stream.getmember(name)
-            gate.require(member.isfile() and 0 <= member.size <= limit, "invalid archive metadata")
-            return stream.extractfile(member).read()
-        records = json.loads(metadata("manifest.json", 64 * 1024))
-        gate.require(len(records) == len(targets) and all(not row.get("RepoTags") for row in records),
-                     "archive must contain exactly the declared untagged image IDs")
-        actual = {"sha256:" + hashlib.sha256(metadata(row["Config"], 1024 * 1024)).hexdigest()
-                  for row in records}
-        identities = [actual]
-        if "index.json" in stream.getnames():
-            # Docker's containerd image store exposes the OCI manifest digest
-            # as .Id. Classic save-by-ID can include a partial OCI index, but
-            # still lists every config in manifest.json. A partial index cannot
-            # authorize any OCI-manifest-addressed inventory.
-            index = json.loads(metadata("index.json", 64 * 1024))
-            descriptors = index["manifests"]
-            gate.require(len(descriptors) <= len(targets), "wrong OCI image inventory")
-            configs, manifests = set(), set()
-            for descriptor in descriptors:
-                identity = image_id(descriptor["digest"])
-                data = metadata("blobs/sha256/" + identity.removeprefix("sha256:"), 64 * 1024)
-                gate.require("sha256:" + hashlib.sha256(data).hexdigest() == identity,
-                             "OCI manifest digest mismatch")
-                configs.add(json.loads(data)["config"]["digest"])
-                manifests.add(identity)
-            gate.require(configs <= actual, "OCI configs differ from archive inventory")
-            if configs == actual and len(manifests) == len(targets):
-                identities.append(manifests)
-    gate.require(set(ids.values()) in identities, "archive image IDs differ from declaration")
+    verify_archive(archive, ids, revision)
     timeout = FINAL_LOAD_TIMEOUT if args.bundle == "final" else 180
     run(["docker", "image", "load", "--input", archive], timeout=timeout, check=True)
     for identity in ids.values():

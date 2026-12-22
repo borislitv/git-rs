@@ -48,8 +48,8 @@ def eventually(probe, message, seconds=12):
     raise RuntimeError(message)
 
 
-def run(args, env, label, data=None, seconds=20, failure=None):
-    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def run(args, env, label, data=None, seconds=20, failure=None, *, cwd=None, trace=None):
+    with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True) as child:
         try:
             out, err = child.communicate(data, timeout=seconds)
@@ -58,6 +58,9 @@ def run(args, env, label, data=None, seconds=20, failure=None):
             child.communicate(timeout=5)
             raise
         # Do not echo environment, SQL, or subprocess diagnostics containing credentials.
+        if trace is not None:
+            with trace.open("xb") as log:
+                log.write(err)
         if failure is None:
             require(child.returncode == 0, f"{label} exited {child.returncode}")
         else:
@@ -125,14 +128,16 @@ def http(port, path, maximum=256 * 1024):
         connection.close()
 
 
-def complete_http(port, path, maximum):
+def complete_http(port, path, maximum, *, denied=False):
     with socket.create_connection(("127.0.0.1", port), timeout=20) as connection:
         connection.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
         with connection.makefile("rb") as stream:
-            require(stream.readline(1024) == b"HTTP/1.1 200 OK\r\n", "exact cache read must return HTTP 200")
+            status = b"500 Internal Server Error" if denied else b"200 OK"
+            require(stream.readline(1024) == b"HTTP/1.1 " + status + b"\r\n",
+                    f"expected HTTP {status.decode()} for blame")
             headers = parse_headers(stream)
             require("Transfer-Encoding" not in headers and "Content-Encoding" not in headers,
-                    "exact cache read must be length-framed and unencoded")
+                    "blame response must be length-framed and unencoded")
             body = stream.read(maximum + 1)  # Read through the peer's actual EOF, not just Content-Length.
             require(len(body) <= maximum and headers.get_all("Content-Length") == [str(len(body))],
                     "fixture response length differs from its single Content-Length")
@@ -267,15 +272,18 @@ class Fixture:
                           f"(SELECT encode(oid,'hex') FROM git_rs.refs WHERE repo_id=r.id "
                           f"AND name=convert_to('{BRANCH}','UTF8')) FROM git_rs.repositories r WHERE r.id='{self.repo}';")
 
-    def drain(self):
-        eventually(lambda: self.admin(f"SELECT count(*) FROM git_rs.repository_leases WHERE repo_id='{self.repo}'") == "0"
-                   and self.cache_sql(f"SELECT count(*) FROM git_rs_cache.read_holds WHERE namespace='{self.namespace}'") == "0",
-                   "source/cache read holds did not drain")
+    def holds_clear(self, *peers):
+        repositories = ",".join(f"'{uuid(repo)}'" for repo in (self.repo, *peers))
+        return (self.admin(f"SELECT count(*) FROM git_rs.repository_leases WHERE repo_id IN ({repositories})") == "0"
+                and self.cache_sql(f"SELECT count(*) FROM git_rs_cache.read_holds WHERE namespace='{self.namespace}'") == "0")
 
-    def once(self, failure=None):
+    def drain(self, *peers):
+        eventually(lambda: self.holds_clear(*peers), "source/cache read holds did not drain")
+
+    def once(self, failure=None, *, seconds=40, trace=None):
         before = self.source_state()
-        run([self.cli, "warm-reconcile", "--once"], self.warmer, "dedicated warm pass", seconds=40,
-            failure=failure)
+        run([self.cli, "warm-reconcile", "--once"], self.warmer, "dedicated warm pass", seconds=seconds,
+            failure=failure, trace=trace)
         self.drain()
         require(before == self.source_state(), "warm worker mutated source publication")
 
@@ -422,9 +430,8 @@ class Fixture:
 
             check_counts(0)
             path = f"/{self.slug}.git/blame/{tip}?path={quote_from_bytes(PATH, safe='')}"
-            status, body = (200, complete_http(listener, path, maximum)) if self.all_pg and hit else http(listener, path, maximum)
-            require((status, body) == (200 if hit or map_hit else 500, expected),
-                    f"{label}: unexpected status/native bytes ({status})")
+            body = complete_http(listener, path, maximum, denied=not (hit or map_hit))
+            require(body == expected, f"{label}: unexpected blame response bytes")
             if map_hit:
                 counters = metrics()
                 prefix = b'git_rs_fixture_work_last_completed_map_lines{kind="foreground"} '

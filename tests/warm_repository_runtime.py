@@ -2,8 +2,10 @@
 """Real persistent worker, default >1000 threshold, two branches and real HTTP pushes."""
 from contextlib import contextmanager
 import os
+import re
 import signal
 import subprocess
+import time
 from urllib.parse import quote_from_bytes
 
 from warm_reconcile_runtime import (
@@ -34,7 +36,8 @@ class Repository(Fixture):
             run([self.cli, "init-cache"], self.foreground, "initialize cache")
             run([self.cli, "schema-ready"], self.foreground, "read-only startup check")
         self.admin(f"INSERT INTO git_rs.repositories(id,slug) VALUES('{self.repo}','{self.slug}');"
-                   f"INSERT INTO git_rs.permissions(repo_id,principal,role) VALUES('{self.repo}','writer','owner');")
+                   "INSERT INTO git_rs.acl_subjects(id,kind) VALUES('writer','service');"
+                   f"INSERT INTO git_rs.acl_grants(repo_id,principal,role) VALUES('{self.repo}','writer','owner');")
         self.grant("alice", "reader")
         require(self.admin("SELECT count(*) FROM git_rs.warm_targets") == "0", "no path slots")
         require(self.sql(self.reader, "SELECT NOT has_table_privilege('git_rs.refs','SELECT,UPDATE') "
@@ -58,6 +61,35 @@ class Repository(Fixture):
                 child.send_signal(signal.SIGCONT)
                 child.terminate()
                 child.wait(timeout=10)
+
+    def stop_at(self, child, log_name, marker, seconds):
+        # Both markers are synchronous stderr records. The shortest configured
+        # pause is 1 s. Bound the age from *before* the previous EOF observation
+        # through stop acknowledgement, not from when we noticed the line.
+        deadline = time.monotonic() + seconds
+        with (self.directory / log_name).open() as stream:
+            since = time.monotonic()
+            stream.seek(0, os.SEEK_END)
+            while time.monotonic() < deadline:
+                require(child.poll() is None, f"{log_name}: worker exited before stop")
+                sampled = time.monotonic()
+                for line in reversed(stream.readlines()):
+                    match = re.match(marker, line)
+                    if not match or not line.endswith("\n"):
+                        continue
+                    if time.monotonic() - since >= 0.8:
+                        break  # Controller was delayed; wait for another boundary.
+                    child.send_signal(signal.SIGSTOP)
+                    stopped = eventually(lambda: os.waitid(os.P_PID, child.pid, os.WSTOPPED | os.WNOHANG),
+                                         f"{log_name}: no stop acknowledgement", seconds=deadline - time.monotonic())
+                    require(stopped.si_status == signal.SIGSTOP, "unexpected worker stop")
+                    if time.monotonic() - since < 0.8 and self.holds_clear() and time.monotonic() < deadline:
+                        return match
+                    child.send_signal(signal.SIGCONT)
+                    break
+                since = sampled
+                time.sleep(0.05)
+        raise RuntimeError(f"{log_name}: no confirmed hold-free boundary")
 
     def history(self):
         self.checkout.mkdir()
@@ -87,12 +119,15 @@ class Repository(Fixture):
         for line in rows.splitlines():
             wire, payload = line.split("|")
             _, fields, inputs = parse_key(wire, include_optional=True)
-            if fields[3] == kind.encode() and inputs[1].hex() == tip:
+            start = inputs[1].hex()
+            if fields[3] == kind.encode() and (tip is None or start == tip):
                 if scope is None:
                     require(fields[0:2] == [self.repo.encode(), b"alice"], "wrong artifact scope")
                 elif fields[0:2] != [scope.encode(), b"bob"]:
                     continue
-                found[inputs[2]] = payload
+                key = (start, inputs[2]) if tip is None else inputs[2]
+                require(len(inputs[1]) == 20 and key not in found, "invalid or ambiguous artifact start/path")
+                found[key] = payload
         return found
 
     def exact(self, listener, tip, path, expected):
@@ -102,6 +137,24 @@ class Repository(Fixture):
     def parity(self, listener, tip, paths):
         for path in paths:
             self.exact(listener, tip, path, self.oracle(tip, path))
+
+    @staticmethod
+    def revoked(metrics, listener, prefix, tip):
+        def idle_hits():
+            status, body = http(metrics, "/metrics")
+            require(status == 200, "observer metrics unavailable during revocation")
+            lines = body.splitlines()
+            if b"git_rs_fixture_blame_admitted 0" not in lines:
+                return None
+            name = b"git_rs_fixture_body_hits_total "
+            hits = [line.removeprefix(name) for line in lines if line.startswith(name)]
+            require(len(hits) == 1 and hits[0].isdigit(), "missing or invalid body hit counter")
+            return hits[0]
+
+        before = eventually(idle_hits, "observer busy before revocation GET")
+        require(complete_http(listener, f"{prefix}/blame/{tip}?path=hot", 0, denied=True) == b"",
+                "revoked GET returned bytes")
+        require(eventually(idle_hits, "revoked GET did not drain") == before, "revoked GET used a signed body")
 
     def pass_logged(self, expected):
         return expected in (self.directory / "warmer.log").read_text()
@@ -291,7 +344,7 @@ class Repository(Fixture):
                 grant(first, "none")
                 require(self.admin(page) == b and not self.admin(f"SELECT git_rs.warm_heads_for('{a}')"),
                         "revoked repository still listed")
-                require(http(port, f"{prefix(first)}/blame/{base}?path=hot")[0] != 200, "revoked scoped hit")
+                self.revoked(metrics, port, prefix(first), base)
                 checked(port, second, base, HOT)
                 # The earlier mode-only fixture deliberately differs from the
                 # worktree. Build these revisions in the disposable index.
@@ -366,14 +419,10 @@ class Repository(Fixture):
                 eventually(lambda: self.pass_logged("tip_scans=1 commits=1001 heads=2 selected=2 failures=0 "
                                                     "census_new=1001 candidates=2 tip_trees=2"),
                            "first repository sweep did not finish", seconds=240)
-                eventually(lambda: self.pass_logged("tip_scans=0 commits=1001 heads=2 selected=2 failures=0 census_new=0"),
-                           "stable sweep must revisit both targets without enumerating the tree", seconds=45)
                 # Freeze between sweeps. The first GET has no help from the worker,
                 # but the same in-memory census survives until the following pass.
-                worker.send_signal(signal.SIGSTOP)
-                _, status = os.waitpid(worker.pid, os.WUNTRACED)
-                require(os.WIFSTOPPED(status), "worker did not stop between sweeps")
-                self.drain()
+                self.stop_at(worker, "warmer.log", r"repository_warm index_hits=\d+ tip_scans=0 commits=1001 "
+                             r"heads=2 selected=2 failures=0 census_new=0 ", seconds=45)
                 require(ready(base, HOT), "expected both paths on the shared branch tip")
                 with self.service("observer", observer, dict(self.foreground, GIT_RS_BLAME_RESOURCE_PROFILE="large-v1")) as (metrics, get):
                     self.parity(get, base, HOT)
@@ -410,7 +459,7 @@ class Repository(Fixture):
                     self.parity(get, base, HOT)
                     self.grant("alice", "none")
                     require(self.sql(self.reader, "SELECT git_rs.warm_heads()") == "", "revoked login sees heads")
-                    require(http(get, f"{self.path_prefix}/blame/{tip}?path=hot")[0] != 200, "revoked signed hit")
+                    self.revoked(metrics, get, self.path_prefix, tip)
                     self.evict()
                     eventually(lambda: self.pass_logged("heads=0 selected=0"),
                                "worker did not observe revocation")

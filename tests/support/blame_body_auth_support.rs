@@ -330,11 +330,15 @@ fn authenticated_body_rejects_cache_role_forgery_after_all_ordinary_digests_are_
 fn signing_mode_rejects_unsigned_legacy_and_rotated_body_keys() {
     for old_key in [None, Some([7; 32])] {
         let config = config();
-        let mut fixture = source_support::Fixture::new(
-            service(&config, old_key.as_ref(), Arc::new(Observed::default())),
-            2,
-        );
+        let original = Arc::new(Observed::default());
+        let mut fixture =
+            source_support::Fixture::new(service(&config, old_key.as_ref(), original.clone()), 2);
         assert_eq!(read(&fixture, "bob"), fixture.expected);
+        assert_eq!(original.hits.load(Ordering::Acquire), 0);
+        assert_eq!(original.computes.load(Ordering::Acquire), 1);
+        assert_eq!(read(&fixture, "bob"), fixture.expected);
+        assert_eq!(original.computes.load(Ordering::Acquire), 1);
+        assert_eq!(original.hits.load(Ordering::Acquire), 1);
         let observed = Arc::new(Observed::default());
         replace_service(
             &mut fixture,

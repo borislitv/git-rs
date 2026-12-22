@@ -52,6 +52,16 @@ pub(crate) struct DecodePlan {
 }
 
 impl DecodePlan {
+    // Replacing a physical base by an equal OID must not make any descendant
+    // more expensive. Workspace is derived from max_object and instructions.
+    fn can_replace(self, previous: Self) -> bool {
+        self.header == previous.header
+            && self.depth <= previous.depth
+            && self.expanded <= previous.expanded
+            && self.max_object <= previous.max_object
+            && self.instructions <= previous.instructions
+    }
+
     pub(crate) fn validate(self, limits: ReadLimits) -> Result<()> {
         self.check(limits, true)
     }
@@ -97,6 +107,7 @@ struct Prepared {
     // mandatory result. Keep actual backing, not an advisory free-byte check.
     output: RefCell<Option<crate::CapacityBuffer>>,
     output_compressed: Cell<usize>,
+    published_root: RefCell<Option<acceleration::Publication>>,
     _metadata: crate::CapacityReservation,
 }
 
@@ -135,6 +146,7 @@ impl Prepared {
             active,
             output: RefCell::new(None),
             output_compressed: Cell::new(0),
+            published_root: RefCell::new(None),
             _metadata: metadata,
         })
     }
@@ -390,7 +402,13 @@ impl<G> PackSet<G> {
                 return Ok(Some(VerifiedObject::from_cached(pin)));
             }
         }
-        let mut prepared = Prepared::new(budget, limits.max_delta_depth)?;
+        let mut prepared = Runtime::required(self.runtime.as_deref(), control, || {
+            Prepared::new(budget, limits.max_delta_depth)
+        })?;
+        // The temporary inflaters in preflight do not overlap one another or
+        // the root decoder. Admit one slot for this whole cold operation;
+        // memo and body hits above require no codec.
+        let _codec = self.inflate_workspace(budget, control)?;
         let plan = self.prepare(location, control, budget, limits, &mut prepared)?;
         if plan.workspace > self.limits.max_decode_bytes {
             return Err(invalid("decode workspace exceeds opened pack admission"));
@@ -401,6 +419,7 @@ impl<G> PackSet<G> {
             id,
             out.buffer().vec_mut(),
             control,
+            budget,
             limits,
             &prepared,
         );
@@ -440,10 +459,14 @@ impl<G> PackSet<G> {
             };
             if let Some(pin) = runtime.pin(self.key(location)?, id.to_owned(), &check)? {
                 plan.validate(limits)?;
+                let pin = pin.after_publication(prepared.published_root.take());
                 return Ok(Some(VerifiedObject::from_cached(pin)));
             }
         }
-        let mut data = budget.buffer(out.bytes().len())?;
+        let mut data = match &self.runtime {
+            Some(runtime) => runtime.required_buffer(out.bytes().len(), control)?,
+            None => budget.buffer(out.bytes().len())?,
+        };
         for chunk in out.bytes().chunks(32 * 1024) {
             control.check()?;
             let start = data.as_slice().len();
@@ -454,6 +477,17 @@ impl<G> PackSet<G> {
         Ok(Some(VerifiedObject::from_pack_verified(
             id, kind, data, plan,
         )))
+    }
+
+    fn inflate_workspace(
+        &self,
+        budget: &CapacityBudget,
+        control: &Control,
+    ) -> Result<crate::CapacityReservation> {
+        match &self.runtime {
+            Some(runtime) => runtime.inflate_workspace(control),
+            None => Ok(budget.reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?),
+        }
     }
 
     fn prepare(
@@ -498,7 +532,9 @@ impl<G> PackSet<G> {
                     workspace: size,
                 }
             } else {
-                let mut instructions = AdmittedVec::new(budget, size)?;
+                let mut instructions = Runtime::required(self.runtime.as_deref(), control, || {
+                    AdmittedVec::new(budget, size)
+                })?;
                 instructions.resize(size, control)?;
                 let source = bundle
                     .pack
@@ -610,6 +646,7 @@ impl<G> PackSet<G> {
         id: &oid,
         out: &mut Vec<u8>,
         control: &Control,
+        budget: &CapacityBudget,
         limits: ReadLimits,
         prepared: &Prepared,
     ) -> Result<gix_object::Kind> {
@@ -626,19 +663,28 @@ impl<G> PackSet<G> {
             pack: bundle.pack.id,
             offset: entry.data_offset,
         };
-        if let Some(runtime) = &self.runtime {
-            if let Some(pin) = runtime.pin(key, id.to_owned(), &check)? {
-                out.clear();
-                if pin.as_slice().len() > out.capacity() {
-                    return Err(invalid("cached object exceeds admitted workspace"));
-                }
-                for chunk in pin.as_slice().chunks(32 * 1024) {
-                    check()?;
-                    out.extend_from_slice(chunk);
-                }
-                check()?;
-                return Ok(pin.header().kind);
+        if let Some(runtime) = &self.runtime
+            && let Some(pin) = runtime.pin(key, id.to_owned(), &check)?
+        {
+            out.clear();
+            if pin.as_slice().len() > out.capacity() {
+                return Err(invalid("cached object exceeds admitted workspace"));
             }
+            for chunk in pin.as_slice().chunks(32 * 1024) {
+                check()?;
+                out.extend_from_slice(chunk);
+            }
+            check()?;
+            return Ok(pin.header().kind);
+        }
+        // An out-of-pack REF resolver re-enters while its caller's decoder
+        // is live. A cached base returned above never opens another inflater.
+        let _nested_codec = if prepared.is_root(location) {
+            None
+        } else {
+            Some(self.inflate_workspace(budget, control)?)
+        };
+        if let Some(runtime) = &self.runtime {
             runtime.note_decode();
         }
         let capacity = out.capacity();
@@ -662,7 +708,7 @@ impl<G> PackSet<G> {
                     return Ok(None);
                 };
                 let kind = self
-                    .decode_at(location, base, buffer, control, limits, prepared)
+                    .decode_at(location, base, buffer, control, budget, limits, prepared)
                     .map_err(gix_error::Error::from_boxed)?;
                 Ok(Some(
                     gix_pack::data::decode::entry::ResolvedBase::OutOfPack {
@@ -691,7 +737,7 @@ impl<G> PackSet<G> {
                 // conversion. Target caching may admit a separate optional copy.
                 prepared.output_compressed.set(outcome.compressed_size);
             } else {
-                runtime.store_verified(
+                let published = runtime.store_verified(
                     key,
                     id.to_owned(),
                     plan,
@@ -699,6 +745,9 @@ impl<G> PackSet<G> {
                     out,
                     &check,
                 )?;
+                if prepared.is_root(location) {
+                    *prepared.published_root.borrow_mut() = published;
+                }
             }
             runtime.remember(key, id.to_owned(), plan, control)?;
         }
@@ -781,6 +830,26 @@ impl<G> VerifiedObjectProvider for PackProvider<G> {
     }
     fn header(&self, id: &oid, control: &Control) -> Result<Option<gix_object::Header>> {
         self.packs.header(id, control, &self.capacity, self.limits)
+    }
+    fn transfer_header_with_limits(
+        &self,
+        id: &oid,
+        control: &Control,
+        limits: ReadLimits,
+    ) -> Result<Option<gix_object::Header>> {
+        // Mapped probes actually decode on a cold miss. Keep full decode
+        // checks (including on a memo hit), with the tighter physical bounds.
+        self.packs.header(
+            id,
+            control,
+            &self.capacity,
+            ReadLimits {
+                max_object_bytes: self.limits.max_object_bytes.min(limits.max_object_bytes),
+                max_delta_depth: self.limits.max_delta_depth.min(limits.max_delta_depth),
+                max_decode_bytes: self.limits.max_decode_bytes.min(limits.max_decode_bytes),
+                ..self.limits
+            },
+        )
     }
     fn object(
         &self,

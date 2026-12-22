@@ -728,6 +728,33 @@ fn command_count_byte_and_capacity_limits_are_checked_before_returning_a_batch()
 }
 
 #[test]
+fn notes_fast_forward_requires_physical_commit_ancestry_and_excludes_tags() {
+    let f = Fixture::new();
+    let tree = physical(Kind::Tree, []);
+    let old = commit(tree.id, &[], 1);
+    let next = commit(tree.id, &[old.id], 2);
+    let commands: &[(ObjectId, ObjectId, &[u8])] = &[
+        (old.id, next.id, b"refs/notes/commits"),
+        (next.id, old.id, b"refs/notes/rewind"),
+        (old.id, next.id, b"refs/tags/release"),
+        (tree.id, next.id, b"refs/other/from-tree"),
+        (old.id, tree.id, b"refs/other/to-tree"),
+    ];
+    let refs = Refs(
+        commands
+            .iter()
+            .map(|(old, _, name)| (name.to_vec(), *old))
+            .collect(),
+    );
+    let batch = f.batch(&command_bytes(commands, b"report-status"));
+    let result = f
+        .session(&[tree, old, next], ReceiveLimits::default())
+        .run(batch, &refs, &mut f.incoming(&[]))
+        .unwrap();
+    assert_eq!(result.fast_forward(), &[true, false, false, false, false]);
+}
+
+#[test]
 fn deletion_without_incoming_objects_retains_the_same_full_batch_and_false_ff() {
     let f = Fixture::new();
     let old = physical(Kind::Blob, b"stored previously".to_vec()).id;
@@ -1079,11 +1106,9 @@ fn tree_order_duplicate_names_modes_and_wrong_type_after_prior_visit_are_checked
     for records in [
         vec![(b"100644".as_slice(), b"z".as_slice()), (b"100644", b"a")],
         vec![(b"100644".as_slice(), b"a".as_slice()), (b"100644", b"a")],
-        vec![(b"040000".as_slice(), b"directory".as_slice())],
         vec![(b"999999".as_slice(), b"invalid-mode".as_slice())],
         vec![(b"100644".as_slice(), b".git".as_slice())],
         vec![(b"100644".as_slice(), b"nested/path".as_slice())],
-        vec![(b"40000".as_slice(), b"wrong-type".as_slice())],
     ] {
         let f = Fixture::new();
         let mut bytes = Vec::new();
@@ -1095,7 +1120,6 @@ fn tree_order_duplicate_names_modes_and_wrong_type_after_prior_visit_are_checked
             bytes.extend_from_slice(blob.id.as_slice());
         }
         let tree = physical(Kind::Tree, bytes);
-        // First root visits the blob as Blob; a later Tree edge must still type-check.
         let batch = f.batch(&command_bytes(
             &[
                 (zero(), blob.id, b"refs/tags/blob"),
@@ -1108,6 +1132,40 @@ fn tree_order_duplicate_names_modes_and_wrong_type_after_prior_visit_are_checked
                 .run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[tree]))
                 .is_err()
         );
+        assert_eq!(f.budget.used(), 0);
+    }
+
+    let subtree = physical(Kind::Tree, []);
+    for (mode, child, expected) in [
+        (
+            b"40000".as_slice(),
+            &blob,
+            Some("receive graph edge type mismatch"),
+        ),
+        (b"040000".as_slice(), &subtree, Some("tree mode")),
+        (b"40000".as_slice(), &subtree, None),
+    ] {
+        let f = Fixture::new();
+        let mut bytes = mode.to_vec();
+        bytes.extend_from_slice(b" directory\0");
+        bytes.extend_from_slice(child.id.as_slice());
+        let tree = physical(Kind::Tree, bytes);
+        let batch = f.batch(&command_bytes(&[(zero(), tree.id, b"refs/tags/tree")], b""));
+        // Incoming roots are walked before commands and in this exact order.
+        // The child's OID is complete when the directory edge reaches it.
+        let incoming = [child.clone(), tree];
+        let result = f.session(&incoming, ReceiveLimits::default()).run(
+            batch,
+            &Refs(BTreeMap::new()),
+            &mut f.incoming(&incoming),
+        );
+        if let Some(reason) = expected {
+            let error = result.err().expect("invalid directory edge accepted");
+            assert!(error.to_string().contains(reason), "{error}");
+        } else {
+            assert_eq!(result.unwrap().incoming_objects(), 2);
+        }
+        assert!(f.dropped.load(Ordering::Acquire));
         assert_eq!(f.budget.used(), 0);
     }
 }

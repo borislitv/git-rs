@@ -127,6 +127,24 @@ struct Paths<'a> {
     control: &'a Control,
 }
 
+impl Paths<'_> {
+    fn visit_file(&mut self) -> tree::visit::Action {
+        let path: &[u8] = self.tracker.path().as_ref();
+        self.bytes = self.bytes.saturating_add(path.len() + 96);
+        if self.bytes > DIFF_BYTES || self.control.check().is_err() {
+            return std::ops::ControlFlow::Break(());
+        }
+        if path.len() > 4096 {
+            // Ineligible for selection. Keep visiting siblings, but never
+            // answer a negative history query from an incomplete row.
+            self.changes.other = None;
+        } else {
+            self.changes.files.insert(path.to_vec());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
 impl tree::Visit for Paths<'_> {
     fn check(&mut self) -> std::result::Result<(), tree::Error> {
         if self.control.check().is_err() || self.bytes > DIFF_BYTES {
@@ -160,16 +178,9 @@ impl tree::Visit for Paths<'_> {
         if is_file(change.entry_mode())
             || matches!(change, tree::visit::Change::Modification { previous_entry_mode, .. } if is_file(previous_entry_mode))
         {
-            let path: &[u8] = self.tracker.path().as_ref();
-            if path.len() > 4096 {
-                return std::ops::ControlFlow::Break(());
-            }
-            self.bytes = self.bytes.saturating_add(path.len() + 96);
-            if self.bytes > DIFF_BYTES || self.control.check().is_err() {
-                return std::ops::ControlFlow::Break(());
-            }
-            self.changes.files.insert(path.to_vec());
-        } else if let Some(other) = &mut self.changes.other {
+            return self.visit_file();
+        }
+        if let Some(other) = &mut self.changes.other {
             let path: &[u8] = self.tracker.path().as_ref();
             self.other_bytes += path.len() + 96;
             if self.other_bytes > 256 << 10 || path.len() > 4096 {
@@ -214,4 +225,38 @@ pub(super) fn changed<P: VerifiedObjectProvider>(
     )?;
     control.check()?;
     Ok(visit.changes)
+}
+
+#[test]
+fn long_file_keeps_eligible_siblings_and_disables_negative_hints() {
+    use std::time::{Duration, Instant};
+    use tree::Visit;
+
+    let control = Control::new(Instant::now() + Duration::from_secs(5));
+    let mut visit = Paths {
+        tracker: tree::Recorder::default(),
+        changes: Changes::default(),
+        bytes: 0,
+        other_bytes: 0,
+        control: &control,
+    };
+    let mut expected = Vec::new();
+    for _ in 0..20 {
+        visit.push_path_component(BStr::new(&[b'd'; 196]));
+        expected.extend_from_slice(&[b'd'; 196]);
+        expected.push(b'/');
+    }
+    visit.push_path_component(BStr::new(&[b'a'; 200]));
+    assert!(visit.visit_file().is_continue());
+    visit.pop_path_component();
+    visit.push_path_component(BStr::new(b"z"));
+    expected.push(b'z');
+    assert!(visit.visit_file().is_continue());
+    assert_eq!(visit.changes.files, BTreeSet::from([expected]));
+    assert!(visit.changes.other.is_none());
+    visit.bytes = DIFF_BYTES;
+    assert!(visit.visit_file().is_break());
+    visit.bytes = 0;
+    control.cancel();
+    assert!(visit.visit_file().is_break());
 }

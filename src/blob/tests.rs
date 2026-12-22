@@ -31,6 +31,7 @@ struct Server {
 impl Server {
     fn new(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -42,10 +43,18 @@ impl Server {
             for reply in replies {
                 loop {
                     if connection.is_none() {
-                        let (stream, peer) = listener.accept().unwrap();
-                        if stopping.load(Ordering::Acquire) {
-                            return peers;
-                        }
+                        let (stream, peer) = match listener.accept() {
+                            Ok(pair) => pair,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if stopping.load(Ordering::Acquire) {
+                                    return peers;
+                                }
+                                thread::sleep(Duration::from_millis(1));
+                                continue;
+                            }
+                            Err(error) => panic!("S3 fixture accept failed: {error}"),
+                        };
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
@@ -136,6 +145,7 @@ impl Server {
     }
 
     fn finish(mut self) -> Vec<SocketAddr> {
+        self.stop.store(true, Ordering::Release);
         self.worker.take().unwrap().join().unwrap()
     }
 }
@@ -144,10 +154,19 @@ impl Drop for Server {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.stop.store(true, Ordering::Release);
-            let _ = TcpStream::connect(self.address);
             worker.join().unwrap();
         }
     }
+}
+
+#[test]
+fn finishing_an_uncontacted_s3_fixture_reports_no_requests() {
+    let server = Server::new(vec![Reply::Complete(Vec::new())]);
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || done.send(server.finish()).unwrap());
+    let peers = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(peers.is_empty());
+    worker.join().unwrap();
 }
 
 struct Directory(PathBuf);
@@ -268,7 +287,7 @@ fn redirects_are_rejected_instead_of_forwarding_a_signed_request() {
         !target.requested.load(Ordering::Acquire),
         "redirect target must never receive a request"
     );
-    // Drop wakes a target that was correctly never contacted.
+    // Drop stops a target that was correctly never contacted.
     drop(target);
 }
 

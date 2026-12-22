@@ -114,10 +114,12 @@ impl ReadHold {
         if Instant::now() >= self.deadline {
             return Err(invalid("cache read hold expired"));
         }
-        let rows = self.cache.pg.query(
+        let rows = self.cache.pg.query_before(
+            self.deadline,
             "SELECT EXISTS(SELECT 1 FROM git_rs_cache.read_holds WHERE namespace=$1::text::uuid AND reader=$2::text::uuid AND payload=$3::text::uuid AND lease_until>clock_timestamp())",
             &[&self.cache.config.namespace, &self.reader, &self.payload], 1, 64)?;
-        if !rows[0].try_get::<_, bool>(0)? {
+        process::check_operation()?;
+        if !rows[0].try_get::<_, bool>(0)? || Instant::now() >= self.deadline {
             return Err(invalid("cache read hold expired"));
         }
         Ok(())
@@ -205,7 +207,9 @@ impl Objects {
     }
     pub fn get(&self, key: &str, size: usize) -> Result<Vec<u8>> {
         self.validate(key)?;
-        self.store.get_cache_bytes(key, size)
+        self.store
+            .get_cache_bytes(key, size)?
+            .ok_or_else(|| super::corrupt("cache object missing or wrong size"))
     }
     pub fn delete(&self, key: &str) -> Result<()> {
         self.validate(key)?;

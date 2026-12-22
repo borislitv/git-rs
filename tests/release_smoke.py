@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 
 from integration import PG_IMAGE, S3_IMAGE, wait_for
 from runtime_process import inspect_image, run
+from warm_reconcile_runtime import parse_key
 
 
 S3_HOST = "s3.smoke.svc.cluster.local"
@@ -76,7 +77,8 @@ def push_and_clone(directory, listener, token):
         git("-C", source, "commit", "--quiet", "-m", "Synthetic release smoke")
     git("-C", source, "push", "--quiet", remote, "HEAD:refs/heads/main")
     git("clone", "--quiet", "--single-branch", "-b", "main", remote, clone)
-    assert git("-C", clone, "rev-parse", "HEAD") == git("-C", source, "rev-parse", "HEAD")
+    tip = git("-C", source, "rev-parse", "HEAD")
+    assert git("-C", clone, "rev-parse", "HEAD") == tip
     assert (clone / "file.txt").read_bytes() == PAYLOAD
     # Use the credential protocol rather than putting the token on the
     # command line. The isolated HOME is removed with this fixture.
@@ -88,6 +90,28 @@ def push_and_clone(directory, listener, token):
     expected = git("-C", clone, "blame", "--root", "--line-porcelain", "HEAD", "--", "file.txt")
     actual = git("-C", clone, "rblame", "--require-server", "--line-porcelain", "HEAD", "--", "file.txt")
     assert actual == expected and PAYLOAD in actual, "native/remote release blame mismatch"
+    return bytes.fromhex(tip.decode("ascii"))
+
+
+def reader_body_ready(pg, namespace, repository, epoch, tip):
+    # Inspect the cache independently of the warmer's selection log. The earlier
+    # rblame requested the writer's scope, not the configured reader's scope.
+    query = ("SELECT encode(j.canonical,'hex'),encode(d.key_hash,'hex') "
+             "FROM git_rs_cache.directory d JOIN git_rs_cache.jobs j USING(namespace,key_hash) "
+             "JOIN git_rs_cache.manifest_roots m ON m.namespace=d.namespace AND m.payload=d.payload "
+             f"WHERE d.namespace='{namespace}' AND m.kind=1 AND d.state='ready' "
+             "AND d.expires_at>clock_timestamp() "
+             "AND position(convert_to('complete-blame-v2','UTF8') in j.canonical)>0")
+    rows = run(["docker", "exec", pg, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+                "-d", "git_rs_cache", "-c", query], timeout=5).stdout.decode().splitlines()
+    for row in rows:
+        canonical, digest = row.split("|")
+        hashed, fields, inputs = parse_key(canonical, include_optional=True)
+        assert hashed == digest, "cache directory key does not match the stored job"
+        if (fields[:5] == [repository, b"reader", b"sha1", b"complete-blame-v2", b"native-root-line-porcelain-v1"]
+                and inputs == [epoch.to_bytes(8, "big"), tip, b"file.txt"]):
+            return True
+    return False
 
 
 def smoke(image):
@@ -180,7 +204,7 @@ def smoke(image):
         listener = port(backend, "8080/tcp")
         try:
             wait_for(lambda: challenged(listener), "root Smart HTTP Basic challenge")
-            push_and_clone(directory, listener, token)
+            tip = push_and_clone(directory, listener, token)
         except Exception as error:
             logs = run(["docker", "logs", "--tail", "20", backend], ok=False)
             state = run(["docker", "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", backend])
@@ -193,6 +217,11 @@ def smoke(image):
         index, pack = keys
         assert index.startswith("repos/") and "/operations/" in index and index.endswith(".idx")
         assert pack == index.removesuffix(".idx") + ".pack"
+        repository, epoch = run(["docker", "exec", pg, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+            "-d", "git_rs", "-c", "SELECT id,storage_epoch FROM git_rs.repositories WHERE slug='/'"],
+            timeout=5).stdout.strip().split(b"|")
+        scope = (pg, env["GIT_RS_CACHE_NAMESPACE"], repository, int(epoch), tip)
+        assert not reader_body_ready(*scope), "reader body already present before warm-repository"
         signing_key = directory / "signing-key"
         signing_key.write_bytes(secrets.token_bytes(32))
         signing_key.chmod(0o444)
@@ -208,7 +237,8 @@ def smoke(image):
         try:
             wait_for(lambda: b"commits=2 heads=1 selected=1 failures=0" in
                      run(["docker", "logs", "--tail", "20", warmer]).stderr,
-                     "one warmed path with the application's PostgreSQL and S3 credentials")
+                     "one selected path with the application's PostgreSQL and S3 credentials")
+            assert reader_body_ready(*scope), "warmer selected file.txt without publishing the reader body"
         except Exception as error:
             logs = run(["docker", "logs", "--tail", "20", warmer], ok=False)
             error.add_note((logs.stdout + logs.stderr).decode(errors="replace")[-2000:])

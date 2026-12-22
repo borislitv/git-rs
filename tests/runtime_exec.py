@@ -179,6 +179,7 @@ def inspect_trace(local, group, images, phase):
         elif attributes["image"] in {images["runtime"], images["fixture"]}:
             backends.add(identity)
     cri = local / "fixture/cri-containers.jsonl"
+    runtime_containers = {}
     if cri.exists():
         rows = read(cri, owner=UID, mode=0o600).splitlines()
         runtime.gate.require(len(rows) <= 1024, "Kubernetes image identity inventory exceeded its bound")
@@ -192,6 +193,10 @@ def inspect_trace(local, group, images, phase):
                                  and re.fullmatch(r"[0-9a-f]{64}", value["id"]),
                                  "Kubernetes process image identity differs")
             (clients if role == "external-client-oracle" else backends).add(value["id"])
+            if role == "runtime":
+                runtime.gate.require(value["id"] not in runtime_containers and value.get("pod_uid")
+                                     and value.get("container"), "missing or duplicate pod container identity")
+                runtime_containers[value["id"]] = (value["pod_uid"], value["container"])
     runtime.gate.require(not clients.intersection(backends), "client and backend process identities overlap")
     groups, executions, ended, padding = {}, [], 0, 0
     data = read(observer / "exec.trace", owner=0, mode=0o600)
@@ -226,6 +231,7 @@ def inspect_trace(local, group, images, phase):
     runtime.gate.require(0 < len(groups) <= MAX_CGROUPS and len(executions) <= MAX_EXECS and ended == 1,
                          "incomplete or oversized process lifecycle trace")
     observed, native_clients, runtime_execs, backend_programs = False, 0, 0, set()
+    covered = set()
     for identity, executable, name in executions:
         runtime.gate.require(identity in groups, "exec has no recorded cgroup")
         path = groups[identity]
@@ -257,10 +263,20 @@ def inspect_trace(local, group, images, phase):
                 runtime_execs += 1
             else:
                 backend_programs.add(name)
+                for container in containers & runtime_containers.keys():
+                    _, role = runtime_containers[container]
+                    if role not in {"backend", "maintenance", "migrate"} or name == "git-rs":
+                        covered.add(container)
     runtime.gate.require(observed, "successful-exec probe was not captured before work")
     if phase in {"integration", "receive", "upload", "history", "failures", "maintenance", "cache-matrix", "kubernetes", "istio"}:
         runtime.gate.require(native_clients > 0 and "git-rs" in backend_programs,
                               "runtime/native-client execution coverage missing")
+    if phase in {"kubernetes", "istio"}:
+        serving = {uid for uid, name in runtime_containers.values() if name == "backend"}
+        hooks = {uid for uid, name in runtime_containers.values() if name == "migrate"}
+        runtime.gate.require(len(serving) >= 4 and len(hooks) >= (2 if phase == "kubernetes" else 1),
+                             "serving or migration pod coverage missing")
+        runtime.gate.require(covered == runtime_containers.keys(), "missing exec for a bound runtime container")
     return {"status": "passed", "successful_execs": len(executions), "cgroups": len(groups),
             "external_native_execs": native_clients, "bound_backend_programs": sorted(backend_programs),
             "container_runtime_execs": runtime_execs,

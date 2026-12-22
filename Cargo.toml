@@ -1,6 +1,6 @@
 [package]
 name = "git-rs"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.99"
 description = "Experimental stateless Git backend with PostgreSQL and immutable S3 packs"
@@ -34,6 +34,7 @@ quick-xml = { version = "=0.42.0", default-features = false, features = ["serial
 rand = "=0.10.3"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "event", "fs", "net", "pipe"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "signal", "net"] }
 tokio-postgres = "0.7.18"
 tracing-appender = { version = "0.2.5", default-features = false }

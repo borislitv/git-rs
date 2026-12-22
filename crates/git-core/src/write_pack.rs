@@ -124,13 +124,18 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             self.control.check()?;
             let start = output.inner.bytes;
             output.inner.crc = Some(crc32fast::Hasher::new());
-            let packed = self.provider.packed_object(&id, &self.control)?;
+            let packed = self
+                .provider
+                .packed_object_for_output(&id, &self.control, objects)?;
             let packed =
                 packed.filter(|packed| packed.base.is_none_or(|base| objects.contains(&base)));
             if let Some(packed) = packed {
                 if packed.id != id {
                     return Err(invalid("packed object witness identity mismatch"));
                 }
+                // A catalog selection or a selection from another session on
+                // this snapshot need not have used the current writer's limits.
+                packed.validate_transfer(self.limits)?;
                 let header = if let Some(base_id) = packed.base {
                     // REF bases may occur later in the output. This is a complete
                     // pack, not a thin pack referring to client-local objects.

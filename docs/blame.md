@@ -82,11 +82,14 @@ capacity can therefore reject another blame request with 503.
 Operators may set `GIT_RS_BLAME_CONCURRENCY` (1..=4, default 1) and
 `GIT_RS_BLAME_WAITERS` (0..=3, default 0); their sum must not exceed 4. For example,
 concurrency 2 and waiters 1 permits two independent queries to execute and one to wait.
-Excess queries return 503 before source acquisition. Waiting occupies
+An admitted HTTP request that can neither join an existing job nor obtain capacity
+for a new one receives 503 before source acquisition. Waiting occupies
 an ordinary request admission but acquires no cache pins, reader lease or worker;
 it honors cancellation and the original absolute deadline, without a fresh execution budget.
-There is no FIFO guarantee. All queries still share the four ordinary request admissions;
-health has independent admission. The absolute `GIT_RS_OPERATION_SECONDS` deadline covers the request,
+There is no FIFO guarantee. HTTP and the SSH bridge share four transport slots.
+When all four are occupied, the HTTP listener closes the new connection without
+an HTTP status and increments `git_rs_admission_rejections_total{listener="http"}`.
+Health has independent admission. The absolute `GIT_RS_OPERATION_SECONDS` deadline covers the request,
 source acquisition, computation and response writes. A queued job abandoned by its
 last waiter is cancelled; its actual admission remains held through capture
 destruction. An already-running job has an independent finite lifetime: one
@@ -111,9 +114,9 @@ resource envelope; do not multiply large-worker budgets without aggregate headro
 | 400 | Malformed immutable target, query or path |
 | 401 | Missing or invalid HTTP credentials |
 | 404 | Missing/non-commit/unreachable object, missing path or non-blob path |
-| 413 | Uncompressed blob exceeds 128 MiB |
-| 500 | Repository authorization/dependency/worker failure or output limit |
-| 503 | Request admission or configured executing-plus-waiting blame capacity is occupied |
+| 413 | Uncompressed blob exceeds 128 MiB or annotation exceeds 256 MiB |
+| 500 | Repository authorization/dependency/worker failure |
+| 503 | Transport admitted the connection, but the blame scheduler is busy |
 
 A deadline or broken connection may close the transport without an HTTP error body. Clients
 must require a complete 200 response, not interpret a truncated body as an annotation.
@@ -221,9 +224,9 @@ Bounds are 16 MiB framed record storage plus 3072-record metadata, 2048 retained
 mappings, 4 MiB per mapping and 1 MiB per physical object. Actual backing capacity
 and temporary copies share the selected job capacity budget (baseline 1 GiB,
 explicit large 4 GiB); these are not
-whole-process RSS limits. Source catalogs additionally cap 4096 refs, 1 MiB of
-ref names and 4096 indexes; metadata streaming has its existing <=128 MiB bound.
-Selected indexes cap at 128 MiB. Graph and original deadline limits remain active.
+whole-process RSS limits. A source catalog supports up to 10,000 refs (1,024 bytes
+per name) and 4,096 indexes totaling at most 128 MiB. Metadata streaming has its
+own limit of at most 128 MiB. Graph and original deadline limits remain active.
 
 ## Explicit blame resource policy
 

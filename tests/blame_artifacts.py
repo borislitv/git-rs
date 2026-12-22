@@ -157,6 +157,17 @@ class Fixture(OpaqueFixture):
                 assert publisher.ask("publish body") == "true"
                 assert publisher.ask("drop-builds") == "ok"
                 root = self.sql(f"SELECT payload::text FROM git_rs_cache.manifest_roots WHERE namespace='{namespace}'")
+                if expired:
+                    # Check the consumer fence independently of the missing S3
+                    # object in the GC race below. All bytes are already in RAM.
+                    self.assert_complete(publisher.ask("hold body"), [(524288, 81), (524288, 82)])
+                    assert publisher.ask("consumers") == "1"
+                    assert self.sql("UPDATE git_rs_cache.read_holds SET lease_until=clock_timestamp()-interval '1 second' "
+                                    f"WHERE namespace='{namespace}' AND payload='{root}' "
+                                    "AND lease_until>clock_timestamp() RETURNING payload") == root
+                    assert publisher.ask("consume body") == "error cache read hold expired"
+                    assert publisher.ask("consumers") == "1", "expired buffered body reached the consumer"
+                    assert publisher.ask("release body") == "ok"
                 child_key = self.sql(f"SELECT p.object_key FROM git_rs_cache.manifest_children e JOIN git_rs_cache.payloads p ON p.namespace=e.namespace AND p.id=e.child WHERE e.namespace='{namespace}' AND e.ordinal=0")
                 assert child_key.startswith(f"cache/{namespace}/")
                 self.sql(f"UPDATE git_rs_cache.blame_builds SET lease_until=clock_timestamp()-interval '1 second' WHERE namespace='{namespace}'; UPDATE git_rs_cache.directory SET expires_at=clock_timestamp()-interval '1 second' WHERE namespace='{namespace}' AND payload<>'{root}'")
@@ -412,6 +423,7 @@ class Fixture(OpaqueFixture):
         # operation confirmations must survive cache DDL exactly. Request leases
         # are deliberately excluded; they are ephemeral, not publication state.
         tables = ("schema_version", "repositories", "permissions", "refs", "packs",
+                  "acl_subjects", "acl_grants", "acl_members", "acl_state",
                   "operations", "ref_updates", "retired_objects", "staged_objects")
         entries = ",".join(
             f"'{table}',(SELECT coalesce(jsonb_agg(row ORDER BY row::text),'[]'::jsonb) "
@@ -425,7 +437,8 @@ class Fixture(OpaqueFixture):
         # Synthetic metadata exercises every durable source table. This is a
         # migration non-interference proof, not a real pack or attribution proof.
         self.sql("""
-            INSERT INTO git_rs.permissions
+            INSERT INTO git_rs.acl_subjects(id,kind) VALUES ('reader','user');
+            INSERT INTO git_rs.acl_grants
                 SELECT id,'reader','reader',decode('726566732f','hex') FROM git_rs.repositories;
             UPDATE git_rs.repositories SET generation=7, storage_epoch=3;
             INSERT INTO git_rs.refs

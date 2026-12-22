@@ -82,7 +82,8 @@ including error, cancellation and unwind. Repeated timed wakeups do not create
 additional observations. Nonwaiting cache hits/fills do not count as waits.
 
 HTTP discovery and each RPC are separate requests; one Git command can create
-multiple requests. HTTP 400/401 responses have their own outcomes. Other parsing,
+multiple requests. HTTP 400/401 responses have their own outcomes. An anonymous
+listener's empty 404 is an `error`, not a Basic `unauthorized` challenge. Other parsing,
 authorization, dependency or transport failures use `error`; this is not an HTTP
 status-code metric. Request observations include failures before repository
 selection and record unwinding as an error. Admission rejections have a separate
@@ -183,7 +184,9 @@ logging threads. Queue overflow drops records and increments
 `git_rs_service_logs_dropped_total`; request/dependency metrics remain available.
 The queue and its single sink worker are process-owned, not request-owned.
 Its shutdown guard uses the same bounded flushing policy as timing logs below.
-Startup status and CLI errors retain their ordinary synchronous stderr behavior.
+Warmer and administrative commands use the same queue for cleanup diagnostics
+(`lease_release_failed`, `backup_cleanup_failed`). Normal CLI errors retain
+their explanatory messages.
 
 ## Opt-in correlated timing logs
 

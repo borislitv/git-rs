@@ -43,7 +43,9 @@ chunk counts, staging/lookup wall times, cache allocation and SQL/S3 waits befor
 For an operator-controlled one-off run, put `GIT_RS_BLAME_RESOURCE_PROFILE=large-v1` and
 `GIT_RS_WARM_INITIAL_SECONDS` in the scoped worker environment, then run
 `git-rs warm-reconcile --once`. Without the initial-budget setting the ordinary small
-job path is unchanged. Do not set it on the periodic worker or the serving deployment.
+job path is unchanged. Do not set it on periodic `warm-reconcile` or on `serve`.
+Both the aggregate and per-quantum budgets must allow at least 2 seconds (3 in
+adaptive mode), including time to acquire a source snapshot before publication.
 
 | Setting | Default when enabled | Maximum |
 | --- | ---: | ---: |
@@ -132,7 +134,7 @@ extending time or signing incomplete work.
    ```
 
    Leave both application schemas absent. The script first creates the pre-warm v2 source
-   schema and an existing repository row, then calls `git-rs migrate`, grants the narrow warm
+   schema and an existing repository row, then migrates to v3, grants the narrow warm
    API, and reruns `migrate` to verify that it preserves both the existing repository and the
    grants. It uses the actual scoped login to list the configured slot and checks that it has
    no source table grants. The independent artifact DB is migrated with `git-rs cache-migrate`.
@@ -220,6 +222,28 @@ schema is supported. Existing earlier schemas require an explicit migration. The
 [`repository-ha` Helm profile](../charts/git-rs/examples/repository-ha.yaml) automates first
 installation and checks both databases before starting `serve`.
 
+Both ordinary and adaptive `warm-repository` use the initial warmer and require
+the `large-v1` profile on a 64-bit runtime. Select the profile explicitly in
+the worker's own environment. Configure source PostgreSQL and S3
+access, the initialized cache connection, namespace, owner and storage settings,
+and the same protected 32-byte signing key as the readers. For example, with
+those connections configured, use these explicit budgets for an ordinary sweep
+with `GIT_RS_WARM_MEMORY_LIMIT_BYTES` and `GIT_RS_WARM_CPU_LIMIT_MILLI` unset:
+
+```sh
+GIT_RS_BLAME_RESOURCE_PROFILE=large-v1 \
+GIT_RS_BLAME_CHECKPOINT_KEY_FILE=/etc/git-rs/checkpoint.key \
+GIT_RS_CACHE_MEMORY_BYTES=402653184 \
+GIT_RS_WARM_INITIAL_MIB=4096 GIT_RS_WARM_INITIAL_RANGE_MIB=64 \
+GIT_RS_WARM_INITIAL_LANES=1 GIT_RS_WARM_JOB_SECONDS=300 \
+GIT_RS_WARM_INITIAL_SECONDS=7200 git-rs warm-repository
+```
+
+Here each selected (tip, path) gets up to 7,200 seconds across quanta of at
+most 300 seconds each. In contrast, `warm-reconcile --once` shares its initial
+deadline across all slots. Size the worker for the job, source and derived caches,
+census and runtime overhead; these example settings are not a process memory cap.
+
 For a worker in the same trust boundary as `serve`, run `git-rs init-source
 --use-app-credentials SLUG PRINCIPAL` as the application owner and use the same source
 PostgreSQL and S3 credentials in both workloads. The command binds the current login
@@ -236,12 +260,11 @@ It neither creates permissions nor changes which principals can use signed resul
 The source object reader must independently be able to read each included repository's
 pack prefix. A narrowly scoped reader key does not gain access through SQL discovery.
 
-**Upgrade:** stop the old worker, run `git-rs migrate` as the source owner to install the
-additive schema-2 functions, then repeat `init-source` with the intended login, selector
-and principal before starting the new worker. This also installs the new function grants
-for a dedicated login. An existing `schema-ready` check alone does not do this. Old
-single-index workers see no heads for a `*` binding. Rebind to an exact slug before
-returning to one of those workers.
+**Upgrade:** follow the [source layout 3 procedure](../OPERATIONS.md#source-layout-3).
+Drain serving, maintenance, workers and other source writers before migrating.
+After `git-rs migrate`, repeat `init-source` with the intended login, selector
+and principal before starting the compatible worker. This also installs the new
+function grants for a dedicated login. `schema-ready` alone does not do this.
 
 Each sweep discovers readable repositories with `refs/heads/*` in pages of 128 UUIDs.
 Each repository has a separate head listing and a separate census, even for identical
@@ -330,7 +353,9 @@ indexes can be reused by new sessions. Total cache admission still applies.
 To opt in on `warm-repository` with `large-v1`, set both
 `GIT_RS_WARM_MEMORY_LIMIT_BYTES` and `GIT_RS_WARM_CPU_LIMIT_MILLI`. Do not set
 `GIT_RS_WARM_INITIAL_MIB`, `GIT_RS_WARM_INITIAL_RANGE_MIB` or `GIT_RS_WARM_INITIAL_LANES`.
-Use the container limits, not node capacity. Requires a 64-bit target and at least
+Use the container limits, not node capacity. For example, for a 16 GiB, 8 CPU
+container set `GIT_RS_WARM_MEMORY_LIMIT_BYTES=17179869184` and
+`GIT_RS_WARM_CPU_LIMIT_MILLI=8000`. Requires a 64-bit target and at least
 4 GiB. One half of memory is the job admission ceiling, one quarter is shared
 source data and 1/32 (at most 1 GiB) is the derived cache. The job includes a
 shared decoder quota of one quarter of job bytes for eligible catalogs. These
@@ -341,8 +366,9 @@ smaller of available parallelism, whole CPU units (minimum one), one lane per
 reduce concurrency and then window length under pressure and grow after fast batches.
 
 Upgrade the existing source schema with `git-rs migrate` and repeat `init-source`
-for the intended binding before switching the worker. The additive v2 migration
-uses the source schema lock. The old sweep is still the default. A worker polls
+for the intended binding before switching the worker. Follow the [layout 3
+upgrade](../OPERATIONS.md#source-layout-3). Direct and group grants are both
+effective; multiple grants do not duplicate heads. The old sweep is still the default. A worker polls
 the committed repository generation once per idle second and reconciles stable
 heads at `GIT_RS_WARM_INTERVAL_SECONDS`. One scheduling claim covers one repository
 for a login for up to 330 seconds, renewed before acquiring a new source hold.

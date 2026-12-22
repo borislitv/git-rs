@@ -1,4 +1,4 @@
-# Apply only after a successful schema-v2 migration with maintenance disabled.
+# Apply only after a successful schema-v3 migration with maintenance disabled.
 # Combine with one of the existing TLS PG/S3 profiles and an immutable image.
 maintenance:
   enabled: true

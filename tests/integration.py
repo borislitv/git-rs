@@ -46,8 +46,9 @@ def command(args, *, env=None, cwd=None, data=None, ok=True):
     return result
 
 
-def wait_for(check, description):
-    deadline = time.monotonic() + 30
+def wait_for(check, description, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if check():
             return
@@ -69,6 +70,30 @@ def metric_value(body, series):
     values = [float(line[len(prefix):]) for line in body.splitlines() if line.startswith(prefix)]
     assert len(values) == 1, f"expected exactly one metric series: {series}"
     return values[0]
+
+
+def correlated_transports(logs):
+    completed = set()
+    for path in logs:
+        # A PID and operation counter are local to one backend's PID namespace.
+        stages, successes = {}, []
+        for line in path.read_text().splitlines():
+            if not line.startswith("git_rs_timing "):
+                continue
+            assert re.fullmatch(
+                r"git_rs_timing level=debug pid=\d+ operation=\d+ kind=[a-z_]+ name=[a-z0-9_]+ "
+                r"elapsed_ms=\d+\.\d{3} duration_ms=\d+\.\d{3} outcome=[a-z_]+", line), line
+            row = dict(field.split("=", 1) for field in line.split()[1:])
+            key = row["pid"], row["operation"]
+            if row["kind"] == "stage":
+                stages.setdefault(key, set()).add(row["name"])
+            elif row["kind"] == "request" and row["outcome"] == "success":
+                assert row["operation"] != "0"
+                successes.append((key, row["name"]))
+        for key, transport in successes:
+            if {"lease_commit", "catalog_read", "lease_release"} <= stages.get(key, set()):
+                completed.add(transport)
+    return completed
 
 
 def health_framing_test(f, name):
@@ -147,8 +172,14 @@ class Relay(socketserver.BaseRequestHandler):
                         target.sendall(data)
 
 
+def require_assertions():
+    if not __debug__:
+        raise RuntimeError("integration fixtures require Python assertions; disable -O/PYTHONOPTIMIZE")
+
+
 class Fixture:
     def __init__(self, base, binary, *, runtime_image=None, runtime_fixture_image=None, revision=None):
+        require_assertions()
         self.base, self.binary = Path(base).resolve(), str(binary)
         self.containers, self.processes, self.logs = [], [], []
         self.daemons, self.health_ports = {}, {}
@@ -397,16 +428,20 @@ class Fixture:
         for name in list(self.daemons):
             self.stop(name)
 
-    def record_memory(self, max_bytes=64 * 1024 * 1024):
-        peaks = []
-        for process in self.daemons.values():
+    def record_memory(self, max_bytes=64 * 1024 * 1024, *, phase, required=()):
+        peaks = {}
+        for name, process in self.daemons.items():
             if process.poll() is None:
                 status = self.process_status(process)
-                peaks.append(int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) * 1024)
-        if peaks:
-            self.results["maximum_rust_daemon_hwm_bytes"] = max(peaks)
+                peaks[name] = int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) * 1024
+        self.results.setdefault("rust_daemon_hwm_by_phase", {})[phase] = {
+            "peaks_bytes": peaks, "limit_bytes": max_bytes}
+        assert peaks and set(required) <= peaks.keys(), (phase, required, peaks)
+        peak = max(peaks.values())
+        if peak > self.results.get("maximum_rust_daemon_hwm_bytes", -1):
+            self.results["maximum_rust_daemon_hwm_bytes"] = peak
             self.results["rust_daemon_hwm_limit_bytes"] = max_bytes
-            assert max(peaks) < max_bytes, peaks
+        assert peak < max_bytes, (phase, peaks)
 
     def close(self):
         if sys.exception() is not None:
@@ -505,8 +540,9 @@ def strict_ingestion_test(f, source, port, url):
     """Native Git must validate every incoming object, including unreachable ones."""
     tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
-    blob = command(["git", "-C", source, "hash-object", "-w", "--stdin"], env=f.env,
-                   data=b"native object type boundary\n").stdout.strip()
+    # The incoming pack contains only the commit. Its wrong-kind tree target
+    # must already exist on the server, or this is another missing-edge case.
+    blob = f.git(source, "rev-parse", "HEAD:hello.txt").stdout.strip()
     identity = b"Fixture <fixture@example.invalid> 1577836800 +0000\n"
     good = (b"tree " + tree + b"\nparent " + tip + b"\nauthor " + identity
             + b"committer " + identity + b"\nvalid cross-pack commit\n")
@@ -725,28 +761,17 @@ def exercise(f, large_mib, skip_ssh):
     assert all(metric_value(body, "git_rs_timing_logs_dropped_total") == 0 for body in scrapes)
     if f.env.get("GIT_RS_DEBUG_TIMINGS") == "1":
         def correlated_requests():
-            records = []
-            for name in ["a", "b"]:
-                for line in (f.base / f"{name}.log").read_text().splitlines():
-                    if line.startswith("git_rs_timing "):
-                        assert re.fullmatch(
-                            r"git_rs_timing level=debug pid=\d+ operation=\d+ kind=[a-z_]+ name=[a-z0-9_]+ "
-                            r"elapsed_ms=\d+\.\d{3} duration_ms=\d+\.\d{3} outcome=[a-z_]+", line), line
-                        records.append(dict(field.split("=", 1) for field in line.split()[1:]))
-            completed = set()
-            for request in records:
-                if request["kind"] != "request" or request["outcome"] != "success":
-                    continue
-                assert request["operation"] != "0"
-                stages = {row["name"] for row in records if row["kind"] == "stage"
-                          and (row["pid"], row["operation"]) == (request["pid"], request["operation"])}
-                if {"lease_commit", "catalog_read", "lease_release"} <= stages:
-                    completed.add(request["name"])
+            completed = correlated_transports([f.base / "a.log", f.base / "b.log"])
             return {"http"} <= completed and (skip_ssh or "ssh" in completed)
         wait_for(correlated_requests, "correlated Rust request/source/cleanup timings")
         f.results["correlated_rust_timing_logs"] = "passed"
     if not skip_ssh:
         assert metric_value(scrapes[0], 'git_rs_requests_total{transport="ssh",outcome="success"}') > 0
+    # Sample the original owners before exit: /proc and the name 'a' will
+    # refer to a different generation after the restart.
+    slots = sum(f.results["shared_cpu_capacity"].values())
+    limit = 64 * 1024 * 1024 + slots * 1024 * 1024 * 1024
+    f.record_memory(limit, phase="warm", required=("a", "b"))
     for process in [first, second]:
         process.kill()
         process.wait()
@@ -768,8 +793,7 @@ def exercise(f, large_mib, skip_ssh):
     # now owns those buffers in this process. Bound its baseline plus the four
     # configured 1 GiB CpuJobs reservations; the independent cgroup additionally
     # bounds the combined parent/children/services under the qualification cap.
-    slots = sum(f.results["shared_cpu_capacity"].values())
-    f.record_memory(max_bytes=64 * 1024 * 1024 + slots * 1024 * 1024 * 1024)
+    f.record_memory(limit, phase="cold", required=("a",))
     assert all(balancer.counts), balancer.counts
     f.results["balanced_connections"] = balancer.counts
     f.assert_no_repository_bridge()
@@ -777,7 +801,21 @@ def exercise(f, large_mib, skip_ssh):
     f.stop_daemons()
 
 
+def serial_ssh(f, daemon, source, env, *args, ok=True):
+    # The terminal frame reaches the client before the backend drops the
+    # completed job and source hold. Don't mistake busy admission for an ACL
+    # denial, or race another operation on the one-slot test server.
+    wait_for(lambda: metric_value(f.health(daemon, "/metrics")[1], "git_rs_active_requests") == 0,
+             "SSH request cleanup")
+    return f.git(source, *args, env=env, ok=ok)
+
+
 def ssh_test(f, source, expected):
+    # One SSH account, one service identity, access only through membership.
+    f.cli("access", "subject", "service", "ssh-builder", "enabled")
+    f.cli("access", "subject", "group", "group:ssh", "enabled")
+    f.cli("access", "member", "group:ssh", "ssh-builder", "add")
+    f.cli("access", "grant", "team/project", "alice", "group:ssh", "writer", "refs/heads/")
     for name in ["host-key", "client-key"]:
         command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f.base / name])
     user = pwd.getpwuid(os.getuid()).pw_name
@@ -785,7 +823,7 @@ def ssh_test(f, source, expected):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     bridge = f.base / "authorized-ssh-bridge"
-    f.write_bridge(bridge, f.socket("a"))
+    f.write_bridge(bridge, f.socket("a"), "ssh-builder")
     forced = shlex.quote(str(bridge)).replace("\\", "\\\\").replace('"', '\\"')
     (f.base / "authorized_keys").write_text(f'restrict,command="{forced}" ' + (f.base / "client-key.pub").read_text())
     config = f.base / "sshd_config"
@@ -810,21 +848,26 @@ def ssh_test(f, source, expected):
     known.write_text(f"[127.0.0.1]:{port} {host_key[0]} {host_key[1]}\n")
     env = dict(f.env, GIT_SSH_COMMAND=f"ssh -p {port} -i {f.base}/client-key -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known}")
     remote = f"{user}@127.0.0.1:team/project.git"
-    assert f.git(source, "ls-remote", remote, env=env).stdout == expected
+    assert serial_ssh(f, "a", source, env, "ls-remote", remote).stdout == expected
     before_push = metric_value(f.health("a", "/metrics")[1], 'git_rs_subprocess_duration_seconds_count{program="git"}')
-    f.git(source, "push", remote, "HEAD:refs/heads/ssh-tested", env=env)
+    serial_ssh(f, "a", source, env, "push", remote, "HEAD:refs/heads/ssh-tested")
     clone = f.base / "ssh-clone"
-    f.git(source, "clone", "--depth=1", remote, clone, env=env)
+    serial_ssh(f, "a", source, env, "clone", "--depth=1", remote, clone)
     assert f.git(clone, "rev-list", "--count", "HEAD").stdout.strip() == b"1"
-    f.git(clone, "fetch", "--unshallow", env=env)
+    serial_ssh(f, "a", clone, env, "fetch", "--unshallow")
     f.git(clone, "fsck", "--strict", "--full")
     assert f.git(clone, "rev-list", "--topo-order", "HEAD").stdout == f.git(source, "rev-list", "--topo-order", "HEAD").stdout
     after_push = metric_value(f.health("a", "/metrics")[1], 'git_rs_subprocess_duration_seconds_count{program="git"}')
     assert after_push == before_push, "normal SSH receive must not spawn native Git"
     tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    common = serial_ssh(f, "a", clone, env, "-c", "protocol.version=2", "fetch", "--negotiate-only",
+                        "--negotiation-tip=HEAD", "origin")
+    assert tip in common.stdout.splitlines()
     manifest = b"0" * 40 + b" " + tip + b" refs/heads/ssh-tested\n"
-    operation = f.sql("SELECT id FROM git_rs.operations WHERE commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    operation = f.sql("SELECT id FROM git_rs.operations WHERE principal='ssh-builder' AND commands=decode('" + manifest.hex() + "','hex') AND repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
     assert operation and len(operation.splitlines()) == 1
+    f.cli("access", "member", "group:ssh", "ssh-builder", "remove")
+    assert serial_ssh(f, "a", source, env, "ls-remote", remote, ok=False).returncode
     f.results["normal_ssh_rust_receive"] = {"operation_id": operation, "native_git_delta": after_push - before_push,
                                           "clone_deepen_native_fsck": True}
     f.results["ssh_authentication"] = "generated Ed25519 key, restricted forced command, strict host verification"
@@ -853,7 +896,17 @@ def truncate_test(f, source, port, mib):
     native_history = f.git(history, "rev-list", "--topo-order", "main").stdout
     assert f.cli("history", "team/history", "alice", "--ref", "refs/heads/main").stdout == native_history
     backup = f.server / "before-truncate.bundle"
-    f.cli("truncate", "team/history", "alice", "--keep", "2", "--backup", str(backup))
+    repo, epoch = f.sql("SELECT id,storage_epoch FROM git_rs.repositories WHERE slug='team/history'").split("|")
+    # Refuse only the optional post-publication request in this disposable repository.
+    f.sql("ALTER TABLE git_rs.maintenance_jobs ADD CONSTRAINT reject_extra_scan "
+          f"CHECK (repo_id<>'{repo}' OR kind<>'orphan_scan') NOT VALID")
+    try:
+        f.cli("truncate", "team/history", "alice", "--keep", "2", "--backup", str(backup))
+    finally:
+        f.sql("ALTER TABLE git_rs.maintenance_jobs DROP CONSTRAINT reject_extra_scan")
+    assert int(f.sql(f"SELECT storage_epoch FROM git_rs.repositories WHERE id='{repo}'")) == int(epoch) + 1
+    assert f.sql(f"SELECT count(*) FROM git_rs.maintenance_jobs WHERE repo_id='{repo}' "
+                 "AND kind='retire_gc' AND state='queued'") == "1"
     trimmed = f.base / "trimmed"
     f.git(source, "clone", url, trimmed)
     f.git(trimmed, "fsck", "--full")
@@ -875,6 +928,22 @@ def truncate_test(f, source, port, mib):
     assert f.git(recovered, "rev-list", "--count", "HEAD").stdout.strip() == b"5"
     f.git(recovered, "fsck", "--full")
     f.results["truncate"] = {"old_pack_bytes": old_size, "new_pack_bytes": new_size, "remaining_commits": 2, "native_backup_commits": 5}
+
+
+def assert_published_commit(f, source, slug, ref, oid):
+    # A successful ref-only update would not prove that the extra physical
+    # commit survived. Inspect the published pair from this exact operation.
+    rows = f.sql("SELECT p.pack_key,p.idx_key FROM git_rs.packs p "
+                 "JOIN git_rs.repositories r ON r.id=p.repo_id "
+                 "JOIN git_rs.ref_updates u ON u.operation_id=p.operation_id "
+                 f"WHERE r.slug='{slug}' AND u.name=convert_to('{ref}','UTF8')").splitlines()
+    assert len(rows) == 1, (slug, ref, rows)
+    pack, index = rows[0].split("|")
+    path = f.base / ("physical-" + oid.decode() + ".idx")
+    path.with_suffix(".pack").write_bytes(f.s3("GET", pack).stdout)
+    path.write_bytes(f.s3("GET", index).stdout)
+    manifest = f.git(source, "verify-pack", "-v", path).stdout
+    assert any(line.split()[:2] == [oid, b"commit"] for line in manifest.splitlines()), (oid, manifest)
 
 
 def seed_transport_history(f):
@@ -908,26 +977,82 @@ def seed_transport_history(f):
                      env=env, data=b"unadvertised physical commit\n").stdout.strip()
     pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env, data=hidden + b"\n").stdout
     assert b"ok refs/heads/carrier" in raw_push(port, tip, [b"refs/heads/carrier"], pack=pack)
+    assert_published_commit(f, source, "team/project", "refs/heads/carrier", hidden)
     return source, port, url, hidden
+
+
+def upload_want(port, protocol, oid):
+    # Native Git may reject an unadvertised OID locally. Force a real stateless
+    # fetch on the same listener, varying only the OID between the two probes.
+    want = pkt(b"want " + oid + b"\n")
+    done = pkt(b"done\n")
+    if protocol == "2":
+        body = pkt(b"command=fetch\n") + b"0001" + want + done + b"0000"
+    else:
+        body = want + b"0000" + done
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("POST", "/team/project.git/git-upload-pack", body, {
+            "Content-Type": "application/x-git-upload-pack-request", "Git-Protocol": "version=" + protocol})
+        response = connection.getresponse()
+        assert response.status == 200 and response.getheader("Content-Type") == "application/x-git-upload-pack-result"
+        return response.read()
+    finally:
+        connection.close()
+
+
+def check_negotiation(trace, protocol, tip):
+    # Inspect incoming packets, not the client's requested version. Git v0
+    # starts directly with HEAD; v1 and v2 have explicit version packets.
+    versions = set(re.findall(rb"packet:\s+\S+< version (\d+)\s*$", trace, re.MULTILINE))
+    if protocol == "0":
+        assert not versions and re.search(rb"packet:\s+\S+< " + tip + rb" HEAD\b", trace), trace[-2000:]
+    else:
+        assert versions == {protocol.encode()}, (protocol, versions, trace[-2000:])
 
 
 def upload_core_test(f, skip_ssh):
     """Native clients cover the direct server's advertised transport inventory."""
-    source, _, url, hidden = seed_transport_history(f)
+    source, port, url, hidden = seed_transport_history(f)
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
     tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout.strip()
     expected = f.git(source, "rev-list", "--topo-order", "main").stdout
+    tags = f.git(source, "show-ref", "--tags", "--dereference").stdout
+    # One native oracle for the merge DAG, shared by all three HTTP versions.
+    native = f.base / "upload-native"
+    f.git(f.base, "clone", "--no-local", "--depth=1", source, native)
+    f.git(native, "fetch", "--deepen=2")
+    deepened = set(f.git(native, "rev-list", "HEAD").stdout.splitlines())
+    boundary = set((native / ".git/shallow").read_bytes().splitlines())
+    assert boundary and len(deepened) > 1
+    def negotiated(path, protocol, *args):
+        result = f.git(path, "-c", "protocol.version=" + protocol, *args, env=dict(f.env, GIT_TRACE_PACKET="1"))
+        check_negotiation(result.stderr, protocol, tip)
+
     for protocol in ("0", "1", "2"):
         clone = f.base / ("upload-v" + protocol)
-        f.git(source, "-c", "protocol.version=" + protocol, "clone", "--depth=1", url, clone)
+        negotiated(source, protocol, "clone", "--depth=1", url, clone)
         assert f.git(clone, "rev-list", "--count", "HEAD").stdout.strip() == b"1"
-        f.git(clone, "-c", "protocol.version=" + protocol, "fetch", "--deepen=2")
-        assert int(f.git(clone, "rev-list", "--count", "HEAD").stdout) > 1
-        f.git(clone, "-c", "protocol.version=" + protocol, "fetch", "--unshallow", "--tags")
+        assert (clone / ".git/shallow").read_bytes().splitlines() == [tip]
+        negotiated(clone, protocol, "fetch", "--deepen=2")
+        assert set(f.git(clone, "rev-list", "HEAD").stdout.splitlines()) == deepened
+        assert set((clone / ".git/shallow").read_bytes().splitlines()) == boundary
+        negotiated(clone, protocol, "fetch", "--unshallow", "--tags")
+        assert f.git(clone, "rev-parse", "--is-shallow-repository").stdout.strip() == b"false"
+        assert f.git(clone, "show-ref", "--tags", "--dereference").stdout == tags
         assert f.git(clone, "rev-list", "--topo-order", "HEAD").stdout == expected
         assert f.git(clone, "rev-parse", "HEAD^{tree}").stdout.strip() == tree
         assert f.git(clone, "cat-file", "-e", hidden.decode(), ok=False).returncode
         assert f.git(clone, "-c", "protocol.version=" + protocol, "fetch", url, hidden.decode(), ok=False).returncode
         assert f.git(clone, "cat-file", "-e", hidden.decode(), ok=False).returncode
+        allowed = upload_want(port, protocol, tip)
+        if protocol == "2":
+            assert allowed.startswith(pkt(b"packfile\n")) and b"\x01PACK" in allowed and allowed.endswith(b"0000")
+            common = f.git(clone, "-c", "protocol.version=2", "fetch", "--negotiate-only", "--negotiation-tip=HEAD", "origin")
+            assert tip in common.stdout.splitlines()
+        else:
+            assert allowed.startswith(pkt(b"NAK\n") + b"PACK")
+        assert upload_want(port, protocol, hidden) == b"", (protocol, "unexpected hidden want output")
         f.git(clone, "fsck", "--strict", "--full")
     if not skip_ssh:
         ssh_test(f, source, f.git(source, "ls-remote", url).stdout)
@@ -942,9 +1067,27 @@ def history_core_test(f):
     slug = "team/project"
     native = f.git(source, "rev-list", "--topo-order", "main").stdout
     assert f.cli("history", slug, "alice").stdout == native
+    # A failed best-effort release must be observable without corrupting
+    # successful history output or disclosing the database error.
+    repo_id = f.sql("SELECT id FROM git_rs.repositories WHERE slug='team/project'")
+    leases = f"FROM git_rs.repository_leases WHERE repo_id='{repo_id}'"
+    wait_for(lambda: f.sql("SELECT count(*) " + leases) == "0", "history holds drained")
+    f.sql("CREATE FUNCTION git_rs.reject_release() RETURNS trigger LANGUAGE plpgsql AS $$ "
+          "BEGIN RAISE EXCEPTION 'private-release-detail'; END $$; "
+          "CREATE TRIGGER reject_release BEFORE DELETE ON git_rs.repository_leases "
+          f"FOR EACH ROW WHEN (OLD.repo_id='{repo_id}') EXECUTE FUNCTION git_rs.reject_release();")
+    try:
+        result = f.cli("history", slug, "alice")
+        assert result.stdout == native and f.sql("SELECT count(*) " + leases) == "1"
+        assert result.stderr.splitlines().count(b"git_rs_error event=lease_release_failed") == 1
+        assert b"private-release-detail" not in result.stderr
+    finally:
+        f.sql("DROP TRIGGER reject_release ON git_rs.repository_leases; "
+              "DROP FUNCTION git_rs.reject_release(); DELETE " + leases)
     assert f.cli("history", slug, "alice", "--ref", "refs/heads/main", "--max-commits", "2").stdout == f.git(
         source, "rev-list", "--topo-order", "-n", "2", "main").stdout
-    assert f.cli("history", slug, "alice", "--max-commits", "0", ok=False).returncode
+    invalid_count = f.cli("history", slug, "alice", "--max-commits", "0", ok=False)
+    assert invalid_count.returncode and b"history count must be in 1..=1000000" in invalid_count.stderr
     # One shared merge fixture: side.txt is introduced on side, and again
     # relative to main's first parent when the merge brings it to main.
     assert f.cli("history", slug, "alice", "--path", "side.txt").stdout == f.git(
@@ -955,8 +1098,11 @@ def history_core_test(f):
     assert f.cli("history", slug, "unregistered", "--path", "side.txt", ok=False).returncode
     backup = f.server / "all-refs.bundle"
     assert f.cli("backup", slug, "unregistered", "--output", backup, ok=False).returncode
+    assert f.cli("backup", slug, "alice", "--output", backup, "--output", backup, ok=False).returncode
     assert not backup.exists()
-    f.cli("backup", slug, "alice", "--output", backup)
+    f.cli("grant", slug, "alice", "--output", "owner", "refs/")
+    f.cli("backup", slug, "--output", "--output", backup)
+    f.cli("grant", slug, "alice", "--output", "none", "refs/")
     f.git(source, "bundle", "verify", backup)
     digest = hashlib.sha256(backup.read_bytes()).hexdigest()
     assert backup.stat().st_mode & 0o777 == 0o600
@@ -975,9 +1121,204 @@ def history_core_test(f):
     assert not denied.exists()
     assert f.cli("truncate", slug, "alice", "--keep", "2", "--backup", denied, ok=False).returncode
     assert not denied.exists(), "other-ref policy must reject before publishing a backup"
+    jobs = ("SELECT coalesce(jsonb_agg(j ORDER BY j.id),'[]'::jsonb) FROM git_rs.maintenance_jobs j "
+            "WHERE repo_id=(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    unchanged = f.sql(jobs)
+    for tail in [("--wait",), ("--wait", "0"), ("--wait", "301"), ("--wait", "x")]:
+        assert f.cli("cleanup", slug, "alice", *tail, ok=False).returncode
+        assert f.sql(jobs) == unchanged, tail
+    # A bad destination must fail before staging, not merely before S3 PUT.
+    staged = ("SELECT generation,storage_epoch,(SELECT count(*) FROM git_rs.staged_objects "
+              "WHERE repo_id=r.id) FROM git_rs.repositories r WHERE slug='team/project'")
+    unchanged = f.sql(staged)
+    assert f.cli("truncate", slug, "alice", "--keep", "2", "--backup", backup,
+                 "--drop-other-refs", ok=False).returncode
+    assert f.sql(staged) == unchanged and hashlib.sha256(backup.read_bytes()).hexdigest() == digest
+    # A legal positional slug is not consent to drop a tag. Use a short linear
+    # branch and check both the live refs and the independent native bundle.
+    flagged = "--drop-other-refs"
+    f.cli("create", flagged, "alice")
+    flagged_url = f"http://127.0.0.1:{port}/{flagged}.git"
+    f.git(source, "push", flagged_url, "main~2:refs/heads/main", "main~2:refs/tags/kept")
+    generation = "SELECT generation FROM git_rs.repositories WHERE slug='--drop-other-refs'"
+    before = f.git(source, "ls-remote", "--refs", flagged_url).stdout
+    target = f.git(source, "rev-parse", "main~2").stdout.strip()
+    assert target + b"\trefs/tags/kept" in before.splitlines()
+    previous = f.sql(generation)
+    tagged = f.server / "with-tag.bundle"
+    truncate = ("truncate", flagged, "alice", "--keep", "2", "--backup", tagged)
+    assert f.cli(*truncate, ok=False).returncode and not tagged.exists()
+    assert f.sql(generation) == previous
+    assert f.git(source, "ls-remote", "--refs", flagged_url).stdout == before
+    f.cli(*truncate, "--drop-other-refs")
+    assert b"refs/tags/kept" not in f.git(source, "ls-remote", "--refs", flagged_url).stdout
+    assert target + b" refs/tags/kept" in f.git(source, "bundle", "list-heads", tagged).stdout.splitlines()
     truncate_test(f, source, port, 1)
     f.results["native_history_administration"] = {"complete_ordered_history": True, "bounded_prefix": True,
         "all_refs_bundle_native_restore": True, "no_overwrite": True, "owner_and_other_ref_fences": True}
+
+
+def access_test(f, source, oid, owner_url, helper, port):
+    """One backend: independent Basic, anonymous and trusted bridge clients."""
+    repo = "team/http-auth"
+    public = f"http://127.0.0.1:{port}/{repo}.git"
+
+    def access(*args, data=None):
+        return json.loads(f.cli("access", *args, data=data).stdout)
+
+    def reject(*args, data=None):
+        assert f.cli("access", *args, data=data, ok=False).returncode
+
+    def denied(method, route, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, f"/{repo}.git/{route}", headers=headers or {})
+            response = conn.getresponse()
+            assert response.status == 404 and not response.read() and not response.getheader("WWW-Authenticate")
+        finally:
+            conn.close()
+
+    discovery = "info/refs?service=git-upload-pack"
+    def outcomes():
+        status, body = f.health("authenticated-http", "/metrics")
+        assert status == 200
+        return tuple(metric_value(body, f'git_rs_requests_total{{transport="http",outcome="{name}"}}')
+                     for name in ("error", "unauthorized"))
+    errors, challenges = outcomes()
+    denied("GET", discovery)
+    wait_for(lambda: outcomes() == (errors + 1, challenges), "anonymous denial without Basic challenge")
+    reject("anonymous", repo, "bob", "on")
+    access("anonymous", repo, "alice", "on")
+    denied("GET", discovery, {"Authorization": "Basic invalid"})
+    denied("GET", "info/refs?service=git-receive-pack")
+    denied("POST", "git-receive-pack", {"Content-Type": "application/x-git-receive-pack-request"})
+    denied("GET", f"blame/{oid.decode()}?path=synthetic.txt")
+    assert f.git(source, "ls-remote", public.replace("http-auth", "http-private"), ok=False).returncode
+    assert f.git(source, "ls-remote", owner_url, ok=False).returncode
+    clone = f.base / "anonymous-clone"
+    f.git(source, "clone", public, clone)
+    f.git(clone, "fsck", "--strict", "--full")
+    assert f.git(clone, "rev-parse", "HEAD").stdout.strip() == oid
+    assert f.git(clone, "push", "origin", "HEAD:refs/heads/anonymous-denied", ok=False).returncode
+    updated = f.git(source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "incremental").stdout.strip()
+    f.git(source, "-c", helper, "push", owner_url, updated.decode() + ":refs/heads/incremental")
+    f.git(clone, "fetch", "origin")
+    assert f.git(clone, "rev-parse", "origin/incremental").stdout.strip() == updated
+    assert f.git(clone, "rev-parse", "origin/incremental^").stdout.strip() == oid
+    f.git(clone, "fsck", "--strict", "--full")
+    f.git(source, "-c", helper, "push", owner_url, ":refs/heads/incremental")
+    access("anonymous", repo, "alice", "off")
+    denied("POST", "git-upload-pack", {"Content-Type": "application/x-git-upload-pack-request"})
+    assert f.git(clone, "fetch", ok=False).returncode
+
+    before = access("list")
+    changes = [dict(op="subject", kind=kind, subject=name, enabled=True) for kind, name in
+               [("user", "alice"), ("service", "builder"), ("group", "group:dev"), ("group", "group:ops")]]
+    changes += [dict(op="member", subject=group, principal="builder", present=True)
+                for group in ("group:dev", "group:ops")]
+    patch = dict(version=1, revision=before["revision"], changes=changes)
+    data = json.dumps(patch).encode()
+    preview = access("apply", "--dry-run", data=data)
+    assert preview["dry_run"] and preview["changed"] == list(range(1, 7))
+    assert access("list") == before
+    reject("apply", repo, "alice", data=data)
+    assert access("apply", data=data) == dict(preview, dry_run=False)
+    reject("apply", data=data)
+    patch["revision"] = preview["revision"]
+    assert access("apply", data=json.dumps(patch).encode())["changed"] == []
+    reject("subject", "user", "builder", "enabled")
+    reject("subject", "user", "alice", "disabled")
+    reject("member", "group:dev", "group:ops", "add")
+    reject("grant", repo, "alice", "anonymous:", "writer", "refs/")
+    for role, prefix in [("owner", "refs/heads/"), ("reader", "refs/tags/"), ("writer", "refs/../"),
+                         ("writer", "refs/heads/no-slash"), ("none", "refs/")]:
+        reject("grant", repo, "alice", "builder", role, prefix)
+    assignments = access("list", repo)
+    change = dict(op="grant", subject="builder", role="writer", prefix="refs/heads/one/")
+    def batch(*items):
+        return json.dumps(dict(version=1, revision=assignments["revision"], changes=items)).encode()
+    reject("apply", repo, "alice", data=batch(change, change))
+    revoke = dict(op="revoke", subject="builder", prefix_hex=change["prefix"].encode().hex())
+    reject("apply", repo, "alice", data=batch(change, revoke))
+    reject("apply", repo, "alice", data=batch(dict(revoke, prefix=change["prefix"])))
+    reject("apply", repo, "alice", data=batch(dict(revoke, prefix_hex="7g")))
+    reject("apply", repo, "alice", data=batch(change, dict(change, subject="missing")))
+    assert access("list", repo) == assignments
+
+    barrier = threading.Barrier(2)
+    def competing_grant(prefix):
+        barrier.wait(timeout=10)
+        return f.cli("access", "apply", repo, "alice", data=batch(dict(change, prefix=prefix)), ok=False)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(competing_grant, [change["prefix"], "refs/heads/two/"]))
+    loser, = [r for r in results if r.returncode]
+    assert b"SQLSTATE 40001" in loser.stderr
+    current = access("list", repo)
+    assert current["revision"] == assignments["revision"] + 1
+    winner, = [g["prefix"] for g in current["grants"] if g["subject"] == "builder"]
+    access("revoke", repo, "alice", "builder", winner)
+    assert f.cli("grant", repo, "alice", "alice", "none", "refs/", ok=False).returncode
+    access("grant", repo, "alice", "group:dev", "writer", "refs/heads/")
+    access("grant", repo, "alice", "group:ops", "maintainer", "refs/heads/tmp/")
+    access("grant", repo, "alice", "group:ops", "reader", "refs/")
+    effective = access("explain", repo, "builder")["grants"]
+    assert {(g["subject"], g["role"], g["prefix"]) for g in effective} == {
+        ("group:dev", "writer", "refs/heads/"), ("group:ops", "maintainer", "refs/heads/tmp/"),
+        ("group:ops", "reader", "refs/")}
+    bridge = f.base / "builder-bridge"
+    # Emulate only the handoff from an authenticated SSH server: the final
+    # argv field is the original command, never shell code. ssh_test covers SSH.
+    bridge.write_text('#!/bin/sh\nfor arg do SSH_ORIGINAL_COMMAND="$arg"; done\n'
+                      'export SSH_ORIGINAL_COMMAND\nexec ' + shlex.join(
+                          f.bridge_command(f.socket("authenticated-http"), "builder")) + '\n')
+    bridge.chmod(0o700)
+    remote = "git@example.invalid:team/http-auth.git"
+    env = dict(f.env, GIT_SSH_COMMAND=shlex.quote(str(bridge)), GIT_SSH_VARIANT="ssh")
+    def ssh(*args, ok=True):
+        return serial_ssh(f, "authenticated-http", source, env, *args, ok=ok)
+
+    assert oid in ssh("ls-remote", remote).stdout
+    access("grant", repo, "alice", "group:dev", "writer", "refs/notes/")
+    access("grant", repo, "alice", "group:dev", "writer", "refs/tags/")
+    notes, tag = "refs/notes/commits", "refs/tags/immutable"
+    ssh("push", remote, "HEAD:" + notes, "HEAD:" + tag)
+    ssh("push", remote, updated.decode() + ":" + notes)
+    assert ssh("push", "--force", remote, "HEAD:" + notes, ok=False).returncode
+    assert ssh("push", "--force", remote, updated.decode() + ":" + tag, ok=False).returncode
+    assert set(ssh("ls-remote", remote, notes, tag).stdout.splitlines()) == {
+        updated + b"\t" + notes.encode(), oid + b"\t" + tag.encode()}
+    f.git(source, "-c", helper, "push", owner_url, ":" + notes, ":" + tag)
+    access("revoke", repo, "alice", "group:dev", "refs/notes/")
+    access("revoke", repo, "alice", "group:dev", "refs/tags/")
+    ssh("push", remote, "HEAD:refs/heads/tmp/a", "HEAD:refs/heads/stable")
+    assert ssh("push", "--atomic", remote, ":refs/heads/tmp/a", ":refs/heads/stable", ok=False).returncode
+    assert len(ssh("ls-remote", remote, "refs/heads/tmp/a", "refs/heads/stable").stdout.splitlines()) == 2
+    ssh("push", remote, ":refs/heads/tmp/a")
+    access("member", "group:dev", "builder", "remove")
+    assert ssh("push", remote, "HEAD:refs/heads/new", ok=False).returncode
+    access("revoke", repo, "alice", "group:ops", "refs/heads/tmp/")
+    assert oid in ssh("ls-remote", remote).stdout
+    access("subject", "service", "builder", "disabled")
+    assert ssh("ls-remote", remote, ok=False).returncode
+    assert not access("explain", repo, "builder")["grants"]
+    f.git(source, "-c", helper, "push", owner_url, ":refs/heads/stable")
+    # --dry-run is a legal repository and login. Ambiguous invocations must
+    # not accidentally write; named arguments support both.
+    flag = "--dry-run"
+    f.cli("create", flag, flag)
+    assignments = access("list", flag)
+    data = batch(dict(op="anonymous", enabled=True))
+    reject("apply", flag, flag, data=data)
+    assert access("apply", "--repo", flag, "--actor", flag, flag, data=data)["dry_run"]
+    assert access("list", flag) == assignments
+    assert not access("apply", "--repo", flag, "--actor", flag, data=data)["dry_run"]
+    access("anonymous", flag, flag, "off")
+    f.cli("grant", flag, flag, "narrow", "owner", "refs/heads/builds/")
+    narrow = access("list", flag)
+    f.cli("grant", flag, flag, "narrow", "owner", "refs/heads/builds/")
+    assert access("list", flag) == narrow
+    assert access("explain", flag, "narrow")["grants"][0]["prefix"] == "refs/heads/builds/"
+    f.results["group_and_anonymous_access"] = "passed"
 
 
 def authenticated_http_test(f):
@@ -994,6 +1335,7 @@ def authenticated_http_test(f):
     f.logs.append(log)
     process = f.spawn(["serve", "--socket", str(f.socket("authenticated-http")),
                                 "--http", "127.0.0.1:0", "--health", "127.0.0.1:0",
+                                "--anonymous-http", "127.0.0.1:0",
                                 "--http-credentials", str(server_credentials)],
                       log=log)
 
@@ -1061,6 +1403,8 @@ def authenticated_http_test(f):
     assert denied.returncode, "native Git without a credential must receive an authentication challenge"
     assert not any(token in log_path.read_text() for token in actors.values())
     f.results["authenticated_http_acl_roundtrip"] = "passed"
+    anonymous = re.search(r"^anonymous HTTP 127.0.0.1:(\d+)$", log_path.read_text(), re.MULTILINE)
+    access_test(f, source, oid, url, helpers["alice"], int(anonymous.group(1)))
     complete_blame_test(f, source, port, actors)
 
 
@@ -1154,6 +1498,7 @@ def complete_blame_test(f, source, port, actors):
     report = raw_push(port, old_oid, [b"refs/heads/blame-reachability"], pack=pack,
                       slug="team/http-auth", headers=authorization("alice"))
     assert b"ok refs/heads/blame-reachability" in report, report
+    assert_published_commit(f, source, "team/http-auth", "refs/heads/blame-reachability", unreachable)
     import_historical_blame_fixture(f, source, old_oid, oid)
     before = f.sql(f"SELECT generation,(SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}),"
                    f"(SELECT count(*) FROM git_rs.packs WHERE repo_id={repo}) FROM git_rs.repositories WHERE id={repo}")
@@ -1189,7 +1534,13 @@ def complete_blame_test(f, source, port, actors):
         assert calls == 0, ("real blame must not execute native Git", calls)
         annotation_calls.append(calls)
     blob = f.git(source, "rev-parse", "HEAD:" + os.fsdecode(path)).stdout.strip()
-    for commit, filename in [(unreachable, path), (blob, path), (b"f" * 40, path),
+    original = b"synthetic.txt"
+    assert f.git(source, "rev-parse", old_oid.decode() + ":synthetic.txt").stdout == f.git(
+        source, "rev-parse", unreachable.decode() + ":synthetic.txt").stdout
+    before_calls = native_calls()
+    assert request(old_oid, original) == (200, f.oracle(source, old_oid, original), "no-store")
+    assert native_calls() == before_calls, "reachable control must not invoke native Git"
+    for commit, filename in [(unreachable, original), (unreachable, path), (blob, path), (b"f" * 40, path),
                              (oid, b"missing.txt"), (oid, b"folder")]:
         status, payload, _ = request(commit, filename)
         assert status == 404 and payload == b"", (
@@ -1300,11 +1651,20 @@ def blame_blocked_output_test(f, oid, *, slug="team/http-auth"):
             assert (reply.status, reply.read()) == (404, b""), "blocked output must not prevent healthy parallel work"
         finally:
             healthy.close()
-        # Stop reading only after response writes are observable. The small receive
-        # window then applies real TCP backpressure until the absolute deadline.
+        # Only the complete 200 enters blame_send. A 404 that only finishes
+        # after the blocked write stopped would not prove parallel progress.
+        sends = 'git_rs_stage_duration_seconds_count{stage="blame_send"}'
+        def sent():
+            return metric_value(f.health("blame-blocked-output", "/metrics")[1], sends)
+        assert sent() == 0, "blocked writer already stopped before the parallel response"
+        wait_for(lambda: sent() == 1, "blocked blame send stopped", deadline=request_started + 4)
+        elapsed = time.monotonic() - request_started
+        observation["send_stopped_after_seconds"] = elapsed
+        assert 1.5 <= elapsed <= 4, ("blocked send missed its 2s deadline", observation)
         wait_for(lambda: metric_value(f.health("blame-blocked-output", "/metrics")[1],
                                       "git_rs_active_requests") == 0, "blocked blame deadline")
         metrics = f.health("blame-blocked-output", "/metrics")[1]
+        assert metric_value(metrics, 'git_rs_stage_errors_total{stage="blame_send"}') == 1
         assert metric_value(metrics, 'git_rs_requests_total{transport="http",outcome="error"}') == 2, (
             "blocked write and healthy parallel 404 must both be counted as errors")
         assert metric_value(metrics, 'git_rs_requests_total{transport="http",outcome="success"}') == 0
@@ -1731,10 +2091,11 @@ def long_operation_test(f, seconds=180):
     f.results["long_rust_publication"] = {"budget_seconds": seconds, "elapsed_seconds": round(elapsed, 3),
                                              "refs": len(names), "native_clone_fsck": "passed",
                                               "cpu_workers": 1, "native_server_subprocesses": 0}
-    f.record_memory()
+    f.record_memory(phase="long-operation", required=("long-operation",))
 
 
 def main():
+    require_assertions()
     from blame_concurrency import exercise as blame_concurrency_test
 
     parser = argparse.ArgumentParser()
@@ -1835,7 +2196,7 @@ def main():
                     long_operation_test(fixture)
             if not (args.upload_core_only or args.history_core_only):
                 blame_concurrency_test(fixture)
-            print(json.dumps({"status": "passed", **fixture.results}, indent=2))
+            fixture.results["status"] = "passed"
         except Exception as error:
             if fixture:
                 fixture.results["error"] = repr(error)
@@ -1848,6 +2209,7 @@ def main():
                     fixture.close()
                 finally:
                     (Path(directory) / "report.json").write_text(json.dumps(fixture.results, indent=2) + "\n")
+    print(json.dumps(fixture.results, indent=2))
 
 
 if __name__ == "__main__":

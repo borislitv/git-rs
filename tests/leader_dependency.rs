@@ -313,6 +313,8 @@ fn real_adapter_has_eligible_standbys_and_releases_only_after_stop() {
         .build()
         .unwrap();
     let client = runtime.block_on(Client::try_default()).unwrap();
+    let api = Api::<Lease>::namespaced(client.clone(), &namespace);
+    let read = || runtime.block_on(api.get(&name)).unwrap().spec.unwrap();
     let first = Election::with_client(config(&name, &namespace, "synthetic-pod-a"), client.clone())
         .unwrap();
     let second =
@@ -328,20 +330,45 @@ fn real_adapter_has_eligible_standbys_and_releases_only_after_stop() {
     };
     assert!(leader.confirm().unwrap() > Instant::now());
     assert!(standby.confirm().is_err());
+    let holder = read().holder_identity.unwrap();
+    let observer = runtime
+        .block_on(LeaseManager::init(api.clone(), &name))
+        .unwrap();
+    let observe = || {
+        runtime
+            .block_on(observer.sync())
+            .unwrap()
+            .expect("Lease vacated while work was still draining")
+    };
     leader.request_stop();
     assert!(leader.stopping());
     assert!(!leader.eligible());
     assert!(!leader.is_candidate());
     assert!(leader.confirm().is_err());
+    // Observe the live task through a renewal while work is still draining.
+    // A GET immediately after request_stop alone could race an early vacate.
+    let stopping = observe();
+    assert!(stopping.is_current_for(&holder));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let renewed = loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let current = observe();
+        assert!(Instant::now() < deadline, "no renewal during drain");
+        assert!(current.is_current_for(&holder));
+        if current.expiry != stopping.expiry {
+            break current;
+        }
+    };
     drop(leader);
+    // The standby may already own the Lease. The original owner must be gone
+    // while the independently observed renewal would still be current.
+    assert_ne!(read().holder_identity, Some(holder));
+    assert!(renewed.is_current(), "late Lease release");
     until(|| standby.is_candidate(), 45);
     assert!(standby.confirm().unwrap() > Instant::now());
     drop(standby);
-    let api =
-        Api::<Lease>::namespaced(runtime.block_on(Client::try_default()).unwrap(), &namespace);
-    let lease = runtime.block_on(api.get(&name)).unwrap();
     assert!(
-        lease.spec.unwrap().holder_identity.is_none(),
+        read().holder_identity.is_none(),
         "graceful stop left an owned Lease"
     );
 }

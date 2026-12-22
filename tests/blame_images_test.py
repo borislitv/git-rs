@@ -23,12 +23,18 @@ class ImageTests(unittest.TestCase):
         self.commit = "a" * 40
         self.slice = "git-rs-blame-images-fixture1234.slice"
 
-    def bundle(self, oci=False, targets=images.TARGETS, *, partial_index=False):
+    def bundle(self, oci=False, targets=images.TARGETS, *, partial_index=False, oracle_revision=None):
         ids = {}
+        roles = {"test": "external-client-oracle", "release": "runtime", "test-server": "runtime-fixture"}
         with tarfile.open(self.directory / "images.tar", "w") as stream:
             rows = []
             for target in targets:
-                data = json.dumps({"fixture": target}).encode()
+                config = {"fixture": target}
+                if target in roles:
+                    revision = oracle_revision if target == "test" and oracle_revision else self.commit
+                    config["config"] = {"Labels": {"io.git-rs.role": roles[target],
+                                                   "org.opencontainers.image.revision": revision}}
+                data = json.dumps(config).encode()
                 digest = hashlib.sha256(data).hexdigest()
                 name = "blobs/sha256/" + digest
                 header = tarfile.TarInfo(name)
@@ -131,6 +137,51 @@ class ImageTests(unittest.TestCase):
                                                      env_file=env_file, bundle="final"))
                 run.assert_not_called()
                 self.assertFalse(env_file.exists())
+
+    def test_correct_id_set_cannot_hide_swapped_roles_or_a_stale_oracle(self):
+        env = self.directory / "environment"
+        args = SimpleNamespace(directory=self.directory, commit=self.commit, env_file=env, bundle="final")
+        for oci, partial in ((False, False), (True, False), (True, True)):
+            for fault in ("roles", "revision"):
+                with self.subTest(oci=oci, partial=partial, fault=fault):
+                    manifest = self.bundle(oci=oci, partial_index=partial,
+                                           oracle_revision="b" * 40 if fault == "revision" else None)
+                    if fault == "roles":
+                        ids = manifest["images"]
+                        ids["test"], ids["release"] = ids["release"], ids["test"]
+                        (self.directory / "manifest.json").write_text(json.dumps(manifest))
+                    with patch.object(images, "output", return_value=self.commit), patch.object(images, "run") as run:
+                        with self.assertRaisesRegex(ValueError, "wrong image role or revision"):
+                            images.load(args)
+                    run.assert_not_called()
+                    self.assertFalse(env.exists())
+
+    def test_metadata_scan_skips_layers_without_retaining_a_tar_inventory(self):
+        archive = self.directory / "images.tar"
+        with tarfile.open(archive, "w") as stream:
+            for n in range(256):
+                stream.addfile(tarfile.TarInfo(f"layer-{n}"))
+            member = tarfile.TarInfo("manifest.json")
+            member.size = 2
+            stream.addfile(member, io.BytesIO(b"[]"))
+        advance = tarfile.TarFile.next
+
+        def bounded(stream):
+            item = advance(stream)
+            self.assertLessEqual(len(stream.members), 1)
+            return item
+
+        with patch.object(tarfile.TarFile, "next", bounded):
+            self.assertEqual(images.archive_metadata(archive, {"manifest.json": 64}), {"manifest.json": b"[]"})
+
+    def test_oversized_hidden_headers_are_rejected_even_for_skipped_members(self):
+        archive = self.directory / "images.tar"
+        for kind in (tarfile.PAX_FORMAT, tarfile.GNU_FORMAT):
+            with self.subTest(kind=kind):
+                with tarfile.open(archive, "w", format=kind) as stream:
+                    stream.addfile(tarfile.TarInfo("a" * 65537))
+                with self.assertRaisesRegex(ValueError, "image tar metadata exceeds limit"):
+                    images.archive_metadata(archive, {"manifest.json": 64})
 
     def test_cleanup_removes_only_exact_slice_workers_and_is_repeatable(self):
         owned, foreign = "a" * 64, "b" * 64

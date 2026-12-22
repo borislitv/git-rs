@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: make preflight
+      - run: node --test docs/site/tests/*.test.cjs
   focused:
     if: github.event_name == 'pull_request' || inputs.release
     runs-on: ubuntu-26.04
@@ -122,6 +123,8 @@ jobs:
     needs: preflight
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.inputs.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Acquire the exact OS packages, Rust toolchain and locked Cargo inputs
@@ -132,6 +135,7 @@ jobs:
       - name: Export the three immutable input images with commit and archive identity
         run: python3 -B tests/blame_images.py export --bundle inputs --directory .local/blame-image-inputs --commit "$GITHUB_SHA"
       - name: Upload this run and attempt's exact input archive
+        id: inputs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: blame-image-inputs-${{ github.run_id }}-${{ github.run_attempt }}
@@ -146,11 +150,20 @@ jobs:
     needs: blame-image-inputs
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.compiled.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # On a partial retry the producer may have succeeded in an earlier attempt.
+      # Empty artifact-ids would request every artifact from the run.
+      - name: Require the producer's input archive ID
+        env:
+          ARCHIVE_ID: ${{ needs.blame-image-inputs.outputs.artifact_id }}
+        run: '[[ "$ARCHIVE_ID" =~ ^[1-9][0-9]*$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: blame-image-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.blame-image-inputs.outputs.artifact_id }}
+          merge-multiple: true
           path: .local/blame-image-inputs
       - name: Verify and load exact OS, Rust and Cargo input images
         run: python3 -B tests/blame_images.py load --bundle inputs --directory .local/blame-image-inputs --commit "$GITHUB_SHA"
@@ -162,6 +175,7 @@ jobs:
       - name: Export the release builder and its exact OS and toolchain images
         run: python3 -B tests/blame_images.py export --bundle compiled --prepared .local/blame-image-inputs --directory .local/blame-image-compiled --commit "$GITHUB_SHA"
       - name: Upload this run and attempt's exact compiled archive
+        id: compiled
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: blame-image-compiled-${{ github.run_id }}-${{ github.run_attempt }}
@@ -180,9 +194,14 @@ jobs:
       artifact_id: ${{ steps.images.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the producer's compiled archive ID
+        env:
+          ARCHIVE_ID: ${{ needs.blame-image-compile.outputs.artifact_id }}
+        run: '[[ "$ARCHIVE_ID" =~ ^[1-9][0-9]*$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: blame-image-compiled-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.blame-image-compile.outputs.artifact_id }}
+          merge-multiple: true
           path: .local/blame-image-compiled
       - name: Verify and load the exact compiled release builder
         run: python3 -B tests/blame_images.py load --bundle compiled --directory .local/blame-image-compiled --commit "$GITHUB_SHA"
@@ -249,8 +268,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require the exact release image archive
-        run: '[[ "$SMOKE_ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - name: Require the exact release image and client archives
+        run: '[[ "$SMOKE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$CLIENT_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ env.SMOKE_ARTIFACT_ID }}
@@ -295,10 +314,15 @@ jobs:
           sparse-checkout: migrations/cache
           path: .local/cache-layouts
           persist-credentials: false
-      - name: Download only this run and attempt's image handoff
+      - name: Require the producer's image archive ID
+        env:
+          ARCHIVE_ID: ${{ needs.blame-images.outputs.artifact_id }}
+        run: '[[ "$ARCHIVE_ID" =~ ^[1-9][0-9]*$ ]]'
+      - name: Download only the selected image handoff
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: blame-images-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.blame-images.outputs.artifact_id }}
+          merge-multiple: true
           path: .local/blame-images
       - name: Verify and load all image roles before preparation
         run: |
@@ -473,11 +497,13 @@ jobs:
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.3.1
-      - name: Rust checks and cache benchmark
+      - name: Workspace checks and cache benchmark
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev pkg-config gnu-coreutils
-          make workspace-check
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install PyYAML==6.0.3 jsonschema==4.26.0
+          PATH="$RUNNER_TEMP/python/bin:$PATH" make workspace-check
           make bench
       - name: Check Stage 2 unchanged-parent proof sensitivity
         timeout-minutes: 6
@@ -486,8 +512,6 @@ jobs:
         run: make blame-core-build
       - name: Chart and pinned operator-schema contracts
         run: |
-          python3 -m venv "$RUNNER_TEMP/python"
-          "$RUNNER_TEMP/python/bin/pip" install PyYAML==6.0.3 jsonschema==4.26.0
           printf '%s\n' "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/python/bin/python" tests/chart.py --operator-schemas
           "$RUNNER_TEMP/python/bin/python" -B tests/istio_test.py

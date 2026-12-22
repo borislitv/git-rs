@@ -46,9 +46,13 @@ pub fn text(value: &str) -> String {
 }
 
 pub fn sql(query: &str) -> Result<String> {
+    sql_before(query, None)
+}
+
+pub(crate) fn sql_before(query: &str, deadline: Option<Instant>) -> Result<String> {
     metrics::measure(Metric::Dependency(Dependency::Sql), || {
         let mut output = String::new();
-        database::rows(query, |row| {
+        database::session_rows(&[(query, None)], deadline, |row| {
             if output.len().saturating_add(row.len()).saturating_add(1) > 16 * 1024 * 1024 {
                 return Err(invalid("SQL output limit exceeded"));
             }
@@ -69,7 +73,7 @@ fn snapshot_rows(
     row: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     metrics::measure(Metric::Dependency(Dependency::Sql), || {
-        database::session_rows(queries, row)
+        database::session_rows(queries, None, row)
     })
 }
 
@@ -92,35 +96,52 @@ pub struct Barrier {
 
 impl Barrier {
     pub fn acquire(id: &str, exclusive: bool) -> Result<Self> {
+        let started = Instant::now();
         let remaining = process::remaining()?;
         let lifetime = lease_seconds(remaining)?;
         let lease = scratch::identifier()?;
-        let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
-        loop {
-            let result = sql(&format!(
-                "BEGIN; DO $body$ BEGIN PERFORM 1 FROM repositories WHERE id={}::uuid FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'repository unavailable'; END IF; DELETE FROM repository_leases WHERE repo_id={}::uuid AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,{}::uuid,{},clock_timestamp()+interval '{lifetime} seconds' WHERE NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={}::uuid AND (exclusive OR {})) RETURNING 1; COMMIT;",
-                text(id),
-                text(id),
-                text(&lease),
-                text(id),
-                exclusive,
-                text(id),
-                exclusive
-            ))?;
-            if result.trim() == "1" {
-                return Ok(Self {
-                    id: lease,
-                    repo: id.into(),
-                    scoped_warm: false,
-                });
-            }
+        let deadline = started + remaining.min(Duration::from_secs(5));
+        let query = format!(
+            "BEGIN; DO $body$ BEGIN PERFORM 1 FROM repositories WHERE id={}::uuid FOR UPDATE; IF NOT FOUND THEN RAISE EXCEPTION 'repository unavailable'; END IF; DELETE FROM repository_leases WHERE repo_id={}::uuid AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,{}::uuid,{},clock_timestamp()+interval '{lifetime} seconds' WHERE NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={}::uuid AND (exclusive OR {})) RETURNING 1; COMMIT;",
+            text(id),
+            text(id),
+            text(&lease),
+            text(id),
+            exclusive,
+            text(id),
+            exclusive
+        );
+        while Instant::now() < deadline {
+            // Own a streamed RETURNING row through COMMIT and pool reset.
+            // A late or failed acknowledgment must still run bounded cleanup.
+            let mut acquired = None;
+            let result = metrics::measure(Metric::Dependency(Dependency::Sql), || {
+                database::session_rows(&[(&query, None)], Some(deadline), |row| {
+                    if row != "1" || acquired.is_some() {
+                        return Err(invalid("invalid repository lease receipt"));
+                    }
+                    acquired = Some(Self {
+                        id: lease.clone(),
+                        repo: id.into(),
+                        scoped_warm: false,
+                    });
+                    Ok(())
+                })
+            });
             if Instant::now() >= deadline {
-                return Err(invalid(
-                    "repository busy; retry after active requests or crashed leases expire",
-                ));
+                break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            result?;
+            process::check_operation()?;
+            if let Some(barrier) = acquired {
+                return Ok(barrier);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
+        Err(invalid(
+            "repository busy; retry after active requests or crashed leases expire",
+        ))
     }
 
     /// Only for a combined lease + source authority query. Scoped warm holds
@@ -162,17 +183,18 @@ impl Drop for Barrier {
                 ))
             })
         });
-        if released.is_err() && !metrics::service_event(metrics::ServiceEvent::LeaseReleaseFailed) {
-            eprintln!("repository lease release failed; expiry will recover it");
+        if released.is_err() {
+            metrics::service_event(metrics::ServiceEvent::LeaseReleaseFailed);
         }
     }
 }
 
 pub fn migrate() -> Result<()> {
     sql(&format!(
-        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} {} COMMIT;",
+        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('git-rs-schema',0)); {} {} {} {} {} {} COMMIT;",
         include_str!("../migrations/001.sql"),
         include_str!("../migrations/002_maintenance.sql"),
+        include_str!("../migrations/003_access.sql"),
         include_str!("../migrations/current_functions.sql"),
         include_str!("../migrations/warm_reads.sql"),
         include_str!("../migrations/receive_closure.sql")
@@ -236,7 +258,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
 }
 
 pub fn source_initialized() -> Result<()> {
-    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "2" {
+    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "3" {
         return Err(invalid("source schema is not initialized for repository warming"));
     }
     Ok(())
@@ -245,38 +267,22 @@ pub fn source_initialized() -> Result<()> {
 pub fn create(slug: &str, owner: &str) -> Result<()> {
     auth::repository(slug)?;
     auth::principal(owner)?;
-    let id = scratch::identifier()?;
+    let id = text(&scratch::identifier()?);
+    let slug = text(slug);
+    let owner = text(owner);
     sql(&format!(
-        "BEGIN; INSERT INTO repositories(id,slug) VALUES({}::uuid,{}); INSERT INTO permissions(repo_id,principal,role) VALUES({}::uuid,{},'owner'); COMMIT;",
-        text(&id),
-        text(slug),
-        text(&id),
-        text(owner)
+        "BEGIN; SET LOCAL synchronous_commit=on;
+         UPDATE acl_state SET revision=revision+1;
+         INSERT INTO acl_subjects(id,kind) VALUES({owner},'legacy') ON CONFLICT DO NOTHING;
+         INSERT INTO repositories(id,slug) VALUES({id}::uuid,{slug});
+         INSERT INTO acl_grants(repo_id,principal,role) VALUES({id}::uuid,
+           (SELECT id FROM acl_subjects WHERE id={owner} AND enabled),'owner'); COMMIT;"
     ))?;
     Ok(())
 }
 
 pub fn grant(slug: &str, actor: &str, subject: &str, role: &str, prefix: &[u8]) -> Result<()> {
-    auth::repository(slug)?;
-    auth::principal(actor)?;
-    auth::principal(subject)?;
-    if !["reader", "writer", "maintainer", "owner", "none"].contains(&role)
-        || !prefix.starts_with(b"refs/")
-        || !prefix.ends_with(b"/")
-    {
-        return Err(invalid("invalid grant"));
-    }
-    sql(&format!(
-        "BEGIN; DO $body$ DECLARE r repositories%ROWTYPE; BEGIN SELECT * INTO STRICT r FROM repositories WHERE slug={} FOR UPDATE; IF NOT EXISTS(SELECT 1 FROM permissions WHERE repo_id=r.id AND principal={} AND role='owner') THEN RAISE EXCEPTION 'owner required'; END IF; DELETE FROM permissions WHERE repo_id=r.id AND principal={}; IF {} <> 'none' THEN INSERT INTO permissions VALUES(r.id,{},{},{}); END IF; UPDATE repositories SET generation=generation+1 WHERE id=r.id; END $body$; COMMIT;",
-        text(slug),
-        text(actor),
-        text(subject),
-        text(role),
-        text(subject),
-        text(role),
-        bytes(prefix)
-    ))?;
-    Ok(())
+    crate::access::replace(slug, actor, subject, role, prefix)
 }
 
 pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
@@ -295,13 +301,17 @@ pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
 
 fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>) -> String {
     let guard = lease.map(|id| format!(" AND EXISTS(SELECT 1 FROM repository_leases WHERE id={}::uuid AND repo_id=r.id AND NOT exclusive AND expires_at > clock_timestamp())", text(id))).unwrap_or_default();
-    let repo = format!(
-        "(SELECT id FROM repositories r WHERE slug={}{guard})",
-        text(slug)
-    );
+    let authorized = authorized_repository(slug, principal, write);
+    let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
+    format!(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;"
+    )
+}
+
+fn authorized_repository(slug: &str, principal: &str, write: bool) -> String {
     let role = if write { "AND p.role <> 'reader'" } else { "" };
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r JOIN permissions p ON r.id=p.repo_id WHERE r.slug={} AND p.principal={} {role}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;",
+        "r.slug={} AND EXISTS (SELECT FROM permissions p WHERE p.repo_id=r.id AND p.principal={} {role})",
         text(slug),
         text(principal)
     )
@@ -400,17 +410,31 @@ fn read_snapshot(
 /// native client connection without retaining the repository row lock during a
 /// large snapshot. A streamed hold is cleaned up if the later read/COMMIT fails.
 pub fn leased_snapshot(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
-    auth::repository(slug)?;
     auth::principal(principal)?;
+    acquire_lease(slug, principal, write)
+}
+
+pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
+    let filter = authorized_repository(auth::repository(slug)?, crate::access::ANONYMOUS, false);
+    let allowed = sql(&format!(
+        "SELECT 1 FROM repositories r WHERE {filter} AND (SELECT version FROM schema_version)=3;"
+    ))?;
+    Ok(allowed.trim() == "1")
+}
+
+pub(crate) fn anonymous_snapshot(slug: &str) -> Result<(Snapshot, Barrier)> {
+    acquire_lease(slug, crate::access::ANONYMOUS, false)
+}
+
+fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
+    auth::repository(slug)?;
     let remaining = process::remaining()?;
     let lifetime = lease_seconds(remaining)?;
     let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
     let id = scratch::identifier()?;
-    let role = if write { "AND p.role <> 'reader'" } else { "" };
+    let authorized = authorized_repository(slug, principal, write);
     let query = format!(
-        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r JOIN permissions p ON r.id=p.repo_id WHERE r.slug={} AND p.principal={} {role} FOR UPDATE OF r; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
-        text(slug),
-        text(principal),
+        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
         text(&id),
         text(slug),
         text(&id)
@@ -615,12 +639,9 @@ pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize
         .map(|(ordinal, pack)| (pack.pack_key.as_str(), ordinal))
         .collect();
     let rows = sql(&format!(
-        "SELECT p.pack_key,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size \
-         FROM receive_closed_packs c JOIN packs p ON p.pack_key=c.pack_key \
-         JOIN operations o ON o.id=p.operation_id AND o.repo_id=p.repo_id AND o.generation=p.generation \
-         WHERE p.repo_id={}::uuid AND c.storage_epoch={} AND c.validator={RECEIVE_CLOSURE_VALIDATOR} \
-           AND (c.operation_id,c.native_hash,c.idx_key,c.pack_digest,c.idx_digest,c.pack_size,c.idx_size) \
-             = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size);",
+        "SELECT pack_key,native_hash,idx_key,pack_digest,idx_digest,pack_size,idx_size \
+         FROM receive_closed_catalog WHERE repo_id={}::uuid AND storage_epoch={} \
+           AND validator={RECEIVE_CLOSURE_VALIDATOR};",
         text(&snapshot.id),
         snapshot.storage_epoch,
     ))?;
@@ -650,7 +671,7 @@ fn append_bytes(output: &mut String, value: &[u8]) -> std::fmt::Result {
     write!(output, "decode('{}','hex')", hex(value))
 }
 
-fn append_bytea_array<'a>(
+pub(crate) fn append_bytea_array<'a>(
     output: &mut String,
     values: impl Iterator<Item = &'a [u8]>,
 ) -> std::fmt::Result {

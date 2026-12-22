@@ -201,6 +201,24 @@ fn window(
     Ok((commits, false))
 }
 
+// Until every old tip has been encountered the retained graph may include
+// unreachable history. Only a speculative combined overflow permits a recount.
+fn census_room(
+    base: usize,
+    delta: usize,
+    limit: usize,
+    confirmed: bool,
+    error: &str,
+) -> Result<bool> {
+    if base + delta <= limit {
+        Ok(true)
+    } else if !confirmed && delta <= limit {
+        Ok(false)
+    } else {
+        Err(invalid(error))
+    }
+}
+
 // Stop at already-counted commits. Retaining old counts is sound only when
 // *every* old branch tip was encountered: their ancestry is then still reachable.
 fn advance(
@@ -221,7 +239,7 @@ fn advance(
                 need.remove(&start);
                 continue;
             }
-            with_snapshot(env, head, seconds, bytes, |s, control, source| {
+            let fits = with_snapshot(env, head, seconds, bytes, |s, control, source| {
                 let store = env
                     .derived
                     .as_ref()
@@ -246,8 +264,14 @@ fn advance(
                     if delta.seen.contains_key(&id) {
                         break;
                     }
-                    if delta.seen.len() + base.seen.len() >= MAX_COMMITS {
-                        return Err(invalid("warm census commit capacity exceeded"));
+                    if !census_room(
+                        base.seen.len(),
+                        delta.seen.len() + 1,
+                        MAX_COMMITS,
+                        need.is_empty(),
+                        "warm census commit capacity exceeded",
+                    )? {
+                        return Ok(false);
                     }
                     let (row, local) = if let Some(row) = rows.next() {
                         if id.as_slice() != row.id {
@@ -303,8 +327,14 @@ fn advance(
                         },
                     );
                     delta.edges += row.parents.len();
-                    if base.edges + delta.edges > MAX_EDGES {
-                        return Err(invalid("warm census graph edge capacity exceeded"));
+                    if !census_room(
+                        base.edges,
+                        delta.edges,
+                        MAX_EDGES,
+                        need.is_empty(),
+                        "warm census graph edge capacity exceeded",
+                    )? {
+                        return Ok(false);
                     }
                     // Visit first parents contiguously; never put two unrelated
                     // sides of a merge in the same authenticated chain.
@@ -331,8 +361,11 @@ fn advance(
                 if let Some(store) = store {
                     store.save(fresh, control)?;
                 }
-                Ok(())
+                Ok(true)
             })?;
+            if !fits {
+                return Ok(None);
+            }
         }
     }
     Ok(need.is_empty().then_some(delta))
@@ -607,6 +640,18 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recount_only_when_unproven_old_history_causes_overflow() -> Result<()> {
+        // Two disjoint four-edge branches each fit; their union would not.
+        assert!(!census_room(4, 4, 7, false, "edges")?);
+        assert!(census_room(0, 4, 7, true, "edges")?);
+        assert!(census_room(4, 3, 7, true, "edges")?);
+        assert!(census_room(4, 4, 7, true, "edges").is_err());
+        assert!(census_room(4, 8, 7, false, "edges").is_err());
+        assert!(census_room(0, 8, 7, true, "edges").is_err());
+        Ok(())
+    }
 
     #[test]
     fn selection_reuses_complete_scans_only_and_never_truncates() -> Result<()> {

@@ -22,7 +22,7 @@ import blame_gate as gate
 from cache_gate import contracts
 from integration import PG_IMAGE, S3_IMAGE
 from maintenance_fixture import cleanup as cleanup_namespace
-from runtime_process import cluster_cgroups, inspect_image
+from runtime_process import cluster_cgroups, inspect_image, work_timeout
 
 
 ROOT = gate.ROOT
@@ -258,7 +258,7 @@ def cleanup(*, containers_only=False, deadline=None):
 
 def start_cluster(token, slice_name, cpus, pod_root, deadline, local):
     name = cluster_name(token)
-    existing = gate.output(["docker", "ps", "-aq", "--filter", "name=^/" + name + "$"])
+    existing = gate.output(["docker", "ps", "-aq", "--filter", "name=^/" + name + "$"], timeout=work_timeout(deadline, 30))
     gate.require(not existing, "refusing to reuse a cluster container")
     # With a host cgroup namespace, kubelet's explicit cgroupfs root and actual
     # CRI task observations bind pods as well as k3s to the attested slice.
@@ -272,30 +272,31 @@ def start_cluster(token, slice_name, cpus, pod_root, deadline, local):
         "/sys/fs/cgroup" + pod_root, "server", "--disable=traefik", "--disable=servicelb",
         "--disable=metrics-server", "--disable=gateway-api-crd", "--disable=local-storage",
         "--tls-san=127.0.0.1", "--kubelet-arg=cgroup-driver=cgroupfs",
-        "--kubelet-arg=cgroup-root=" + pod_root, "--kubelet-arg=max-pods=16"])
+        "--kubelet-arg=cgroup-root=" + pod_root, "--kubelet-arg=max-pods=16"], timeout=work_timeout(deadline, 30))
     gate.require(re.fullmatch(r"[0-9a-f]{64}", identity), "invalid cluster identity")
     save_cluster(local, token, identity)  # Before starting an API or creating namespaces.
-    gate.command(["docker", "start", identity])
+    gate.command(["docker", "start", identity], timeout=work_timeout(deadline, 30))
     ready_deadline = min(deadline, time.monotonic() + 120)
     while True:
         result = subprocess.run(["docker", "exec", identity, "kubectl", "get", "nodes", "--request-timeout=5s",
             "-o", "jsonpath={.items[0].status.conditions[?(@.type==\"Ready\")].status}"],
-            capture_output=True, timeout=10)
+            capture_output=True, timeout=work_timeout(ready_deadline, 10))
+        gate.require(time.monotonic() < ready_deadline, "owned Kubernetes readiness deadline expired")
         if result.returncode == 0 and result.stdout == b"True":
             break
-        gate.require(time.monotonic() < ready_deadline, "owned Kubernetes readiness deadline expired")
         time.sleep(0.1)
-    version = json.loads(gate.output(["docker", "exec", identity, "kubectl", "version", "-o", "json"]))
+    version = json.loads(gate.output(["docker", "exec", identity, "kubectl", "version", "-o", "json"],
+                                     timeout=work_timeout(deadline, 30)))
     gate.require(re.fullmatch(r"v1\.37\.[0-9]+(?:[+.-].*)?", version["serverVersion"]["gitVersion"]),
                  "runtime contracts require Kubernetes 1.37")
     # Inspect the merged configuration: the parent environment alone cannot
     # override containerd's shim command defaults.
     merged = tomllib.loads(gate.output(["docker", "exec", identity, "containerd",
         "--config", "/var/lib/rancher/k3s/agent/etc/containerd/config.toml", "config", "dump"],
-        timeout=max(0.1, min(5, deadline - time.monotonic()))))
+        timeout=work_timeout(deadline, 5)))
     env = merged.get("plugins", {}).get("io.containerd.shim.v1.manager", {}).get("env")
     gate.require(env == ["GOMAXPROCS=1"], "containerd shim launcher setting is not configured")
-    cluster_cgroups(identity, pod_root)
+    cluster_cgroups(identity, pod_root, deadline=deadline)
     return identity
 
 
@@ -303,18 +304,18 @@ def prepare_controller_client(cluster, local, deadline):
     """Run the pinned node's client in the controller, not its runtime task cap."""
     executable = local / "kubectl"
     gate.command(["docker", "cp", "--follow-link", cluster + ":/bin/kubectl", executable],
-                 timeout=max(0.1, min(20, deadline - time.monotonic())))
+                 timeout=work_timeout(deadline, 20))
     metadata = executable.lstat()
     gate.require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
                  and 4 <= metadata.st_size <= 256 * 1024 * 1024, "invalid pinned kubectl executable")
     with executable.open("rb") as source:
         gate.require(source.read(4) == b"\x7fELF", "pinned kubectl must be a Linux ELF")
     executable.chmod(0o500)
-    expected = gate.output(["docker", "exec", cluster, "sha256sum", "/bin/kubectl"], timeout=5).split()[0]
+    expected = gate.output(["docker", "exec", cluster, "sha256sum", "/bin/kubectl"], timeout=work_timeout(deadline, 5)).split()[0]
     gate.require(gate.digest(executable) == expected, "pinned kubectl copy differs")
     config = json.loads(gate.output(["docker", "exec", cluster, "kubectl", "config", "view", "--raw",
-                                    "--flatten", "-o", "json"], timeout=5))
-    inspection = json.loads(gate.output(["docker", "inspect", cluster], timeout=5))[0]
+                                    "--flatten", "-o", "json"], timeout=work_timeout(deadline, 5)))
+    inspection = json.loads(gate.output(["docker", "inspect", cluster], timeout=work_timeout(deadline, 5)))[0]
     port = int(inspection["NetworkSettings"]["Ports"]["6443/tcp"][0]["HostPort"])
     gate.require(len(config["clusters"]) == 1 and 0 < port < 65536, "invalid owned client endpoint")
     config["clusters"][0]["cluster"]["server"] = "https://127.0.0.1:" + str(port)
@@ -332,10 +333,10 @@ def serial_sql(args, local, oracle, token, cpus, deadline):
         "--cgroup-parent", args.slice, "--cpuset-cpus", cpus, "--cpus", ".5",
         "--memory", "1024m", "--memory-swap", "1024m", "--pids-limit", "64",
         "--tmpfs", "/var/lib/postgresql:rw,size=512m", "--publish", "127.0.0.1::5432",
-        "--env", "POSTGRES_PASSWORD=development-only", "--env", "POSTGRES_DB=git_rs", PG_IMAGE])
+        "--env", "POSTGRES_PASSWORD=development-only", "--env", "POSTGRES_DB=git_rs", PG_IMAGE], timeout=work_timeout(deadline, 30))
     gate.require(re.fullmatch(r"[0-9a-f]{64}", identity), "invalid PostgreSQL fixture identity")
-    gate.command(["docker", "start", identity])
-    row = json.loads(gate.output(["docker", "inspect", identity]))[0]
+    gate.command(["docker", "start", identity], timeout=work_timeout(deadline, 30))
+    row = json.loads(gate.output(["docker", "inspect", identity], timeout=work_timeout(deadline, 30)))[0]
     port = int(row["NetworkSettings"]["Ports"]["5432/tcp"][0]["HostPort"])
     environment = local / ".metadata-env"
     descriptor = os.open(environment, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -353,15 +354,17 @@ def serial_sql(args, local, oracle, token, cpus, deadline):
         ready_deadline = min(deadline, time.monotonic() + 30)
         while True:
             result = subprocess.run(list(map(str, [*runner, "--entrypoint", "psql", oracle,
-                "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1"])), capture_output=True, timeout=10)
+                "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1"])), capture_output=True,
+                timeout=work_timeout(ready_deadline, 10))
+            gate.require(time.monotonic() < ready_deadline, "PostgreSQL TCP readiness deadline expired")
             if result.returncode == 0 and result.stdout.strip() == b"1":
                 break
-            gate.require(time.monotonic() < ready_deadline, "PostgreSQL TCP readiness deadline expired")
             time.sleep(0.05)
         results = {}
         for suite, binary in suites.items():
             executable = "/contracts/" + binary.name
-            names = gate.inventory(gate.output([*runner, "--entrypoint", executable, oracle, "--ignored", "--list"]), suite)
+            names = gate.inventory(gate.output([*runner, "--entrypoint", executable, oracle, "--ignored", "--list"],
+                                               timeout=work_timeout(deadline, 30)), suite)
             log = local / (suite + ".log")
             with log.open("xb") as stream:
                 for ordinal, name in enumerate(names):
@@ -372,13 +375,13 @@ def serial_sql(args, local, oracle, token, cpus, deadline):
                     sql = ["docker", "exec", identity, "psql", "-X", "-qAt",
                            "--username=postgres", "--dbname=git_rs", "-v", "ON_ERROR_STOP=1", "-c"]
                     gate.command([*sql, "CREATE DATABASE " + database],
-                                 timeout=max(0.1, deadline - time.monotonic()), stdout=stream, stderr=subprocess.STDOUT)
+                                 timeout=work_timeout(deadline), stdout=stream, stderr=subprocess.STDOUT)
                     stream.write(f"\ncontract: {name}\n".encode())
                     stream.flush()
                     start = stream.tell()
                     gate.command([*runner, "--env", "PGDATABASE=" + database, "--entrypoint", executable, oracle,
                         "--ignored", "--exact", name, "--nocapture", "--test-threads=1"],
-                        timeout=max(0.1, deadline - time.monotonic()), stdout=stream, stderr=subprocess.STDOUT)
+                        timeout=work_timeout(deadline), stdout=stream, stderr=subprocess.STDOUT)
                     gate.require(log.stat().st_size <= MAX_DIAGNOSTIC_BYTES, "PostgreSQL contract log exceeded its bound")
                     with log.open("rb") as source:
                         source.seek(start)
@@ -389,12 +392,15 @@ def serial_sql(args, local, oracle, token, cpus, deadline):
                     # database prevents another test's legitimate queued work
                     # from being claimed by this test's synthetic leader.
                     drained = min(deadline, time.monotonic() + 5)
-                    while gate.output([*sql, "SELECT count(*) FROM pg_stat_activity WHERE datname='" + database + "'"],
-                                      timeout=max(0.1, drained - time.monotonic())).strip() != "0":
+                    while True:
+                        sessions = gate.output([*sql, "SELECT count(*) FROM pg_stat_activity WHERE datname='" + database + "'"],
+                                               timeout=work_timeout(drained)).strip()
                         gate.require(time.monotonic() < drained, "PostgreSQL contract sessions did not stop")
+                        if sessions == "0":
+                            break
                         time.sleep(0.01)
                     gate.command([*sql, "DROP DATABASE " + database],
-                                 timeout=max(0.1, deadline - time.monotonic()), stdout=stream, stderr=subprocess.STDOUT)
+                                 timeout=work_timeout(deadline), stdout=stream, stderr=subprocess.STDOUT)
             results[suite] = {"binary_sha256": gate.digest(binary), "inventory": names,
                               "fresh_database_per_contract": True, "executed": len(names)}
         return results
@@ -452,9 +458,12 @@ def run(args):
     ready = (local / "trace-ready").lstat()
     gate.require(stat.S_ISREG(ready.st_mode) and ready.st_uid == 0
                  and stat.S_IMODE(ready.st_mode) == 0o644, "process tracing must precede runtime work")
-    runtime = inspect_image(args.runtime_image, args.revision, "runtime")
-    fixture = inspect_image(args.fixture_image, args.revision, "runtime-fixture")
-    oracle = inspect_image(args.oracle_image, args.revision, "external-client-oracle")
+    deadline = args.deadline
+    gate.require(math.isfinite(deadline) and 0 < deadline - time.monotonic() <= gate.RUNTIME_SECONDS,
+                 "invalid runtime work deadline")
+    runtime = inspect_image(args.runtime_image, args.revision, "runtime", deadline=deadline)
+    fixture = inspect_image(args.fixture_image, args.revision, "runtime-fixture", deadline=deadline)
+    oracle = inspect_image(args.oracle_image, args.revision, "external-client-oracle", deadline=deadline)
     gate.require(len({runtime, fixture, oracle}) == 3, "distinct prebuilt image roles required")
     if args.phase in {"metadata", "leader"}:
         verify_contracts(args.target_dir.resolve(strict=True), args.revision)
@@ -464,10 +473,8 @@ def run(args):
               "envelope": owned["envelope"],
               "limit_scope": "aggregate controller, backend, PG/S3, k3s and CRI pods; excludes Docker daemon overhead"}
     started = time.monotonic()
-    deadline = args.deadline
-    gate.require(math.isfinite(deadline) and 0 < deadline - started <= gate.RUNTIME_SECONDS,
-                 "invalid runtime work deadline")
     try:
+        work_timeout(deadline)
         cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))))
         group = owned["group"]
         pod_root = group + "/pods"
@@ -501,20 +508,19 @@ def run(args):
                 "--env", "GIT_RS_TEST_KUBECONFIG=/opt/git-rs/.local/controller-kubeconfig.json",
                 "--env", "GIT_RS_TEST_CLUSTER_CONTAINER=" + cluster]
         with (local / "controller.log").open("xb") as log:
-            remaining = max(0.1, deadline - time.monotonic())
             if args.phase == "runtime":
                 for image, role, output in ((runtime, "runtime", "inventory"),
                                             (fixture, "runtime-fixture", "fixture-inventory")):
                     gate.command([sys.executable, "-B", ROOT / "tools/check-runtime-boundaries.py",
                         "--runtime-image", image, "--role", role, "--revision", args.revision, "--directory", local / output],
-                        timeout=max(0.1, deadline - time.monotonic()), stdout=log, stderr=subprocess.STDOUT)
+                        timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
             elif args.phase == "metadata":
                 report["contracts"] = serial_sql(args, local, oracle, token, cpus, deadline)
             elif args.phase == "leader":
                 binary = contracts(args.target_dir.resolve() / "debug", "leader_dependency")
                 gate.command([sys.executable, "-B", ROOT / "tests/leader_dependency.py", "--cluster-container", cluster,
                     "--test-binary", binary, "--directory", local / "candidate"],
-                    timeout=remaining, stdout=log, stderr=subprocess.STDOUT)
+                    timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
             else:
                 gate.command(["docker", "run", "--rm", "--pull=never", "--init", "--read-only", "--network", "host",
                     "--name", "git-rs-runtime-controller-" + token, "--label", gate.LABEL + token,
@@ -540,9 +546,10 @@ def run(args):
                     "--env", "GIT_RS_TEST_POD_CGROUP_ROOT=" + pod_root,
                     "--entrypoint", "/opt/test-python/bin/python3", oracle, "-B", "/opt/git-rs/tests/runtime_gate.py", "inside",
                     "--phase", args.phase, *(["--cluster-container", cluster] if cluster else [])],
-                    timeout=remaining, stdout=log, stderr=subprocess.STDOUT)
+                    timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
         if cluster:
-            report["cri_tasks"] = cluster_cgroups(cluster, pod_root)
+            report["cri_tasks"] = cluster_cgroups(cluster, pod_root, deadline=deadline)
+        work_timeout(deadline)  # Even a successful last command may have returned too late.
         report["work_completed"] = True
     except BaseException as error:
         report["failure"] = type(error).__name__
@@ -575,7 +582,10 @@ def inside(args):
             "--revision", os.environ["GIT_RS_TEST_REVISION"], "--helm", "/usr/local/bin/helm",
             "--artifacts", "/opt/git-rs/istio-inputs"]
     elif args.phase == "kubernetes":
+        from istio_artifacts import digest
         gate.require(args.cluster_container, "supervisor-owned Kubernetes cluster required")
+        gate.require(digest("/usr/local/bin/helm") == os.environ["GIT_RS_TEST_HELM_SHA256"],
+                     "prebuilt Helm identity changed")
         arguments = [sys.executable, "-B", "/opt/git-rs/tests/kubernetes.py",
             "--cluster-container", args.cluster_container, "--fixture-dir", "/opt/git-rs/.local/fixture",
             "--runtime-image", os.environ["GIT_RS_TEST_RUNTIME_IMAGE"],

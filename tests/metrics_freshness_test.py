@@ -112,6 +112,9 @@ def serving_text(success=0, count=0, version=VERSION, start=START):
         family(name, "counter", [({label: value}, 0) for value in values.split()])
     for unit in ("pack_bytes", "objects", "logical_bytes", "decoder_checkpoints"):
         family(boot + unit + "_total", "counter", [({}, 0)])
+    family("git_rs_blame_group_reuses_total", "counter", [({}, 7)])
+    family("git_rs_blame_lineage_extension_steps_total", "counter", [
+        ({"kind": "fresh"}, 11), ({"kind": "reused"}, 3)])
     family(segment + "sampled_capacity_bytes_max", "gauge", [({}, 0)])
     return ("\n".join(lines) + "\n").encode()
 
@@ -246,6 +249,31 @@ def config(**changes):
 
 
 class FreshnessTests(unittest.TestCase):
+    def test_prometheus_last_scrape_rfc3339nano(self):
+        for raw, expected in (("1970-01-01T00:00:01Z", 1.0),
+                              ("1970-01-01T00:00:01.1Z", 1.1),
+                              ("1970-01-01T03:00:01.123456789+03:00", 1.123456),
+                              ("1969-12-31T23:00:01.123456789-01:00", 1.123456)):
+            self.assertEqual(probe.timestamp(raw), expected)
+        for suffix in ("", ".1", ".Z", ".1234567890Z", "+00:60", "Zextra"):
+            with self.assertRaisesRegex(probe.ProbeError, "^invalid_last_scrape$"):
+                probe.timestamp("1970-01-01T00:00:01" + suffix)
+
+    def test_serving_cardinality_and_lineage_counters(self):
+        # Match the independent Registry::render contract in tests/metrics.rs.
+        body = serving_text()
+        samples, counters, _ = probe.exposition(body, VERSION, NOW, 1)
+        self.assertEqual(len(samples), 1051)
+        steps = "git_rs_blame_lineage_extension_steps_total"
+        for key, value in [(("git_rs_blame_group_reuses_total", ()), 7),
+                           ((steps, (("kind", "fresh"),)), 11), ((steps, (("kind", "reused"),)), 3)]:
+            self.assertEqual(samples[key], value)
+            self.assertIn(key, counters)
+        reused = b'git_rs_blame_lineage_extension_steps_total{kind="reused"} 3\n'
+        for replacement in (b"", reused + reused.replace(b"reused", b"extra")):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(probe.ProbeError, "metric_schema_mismatch"):
+                probe.exposition(body.replace(reused, replacement), VERSION, NOW, 1)
+
     def run_fixture(self, mode="ok", **changes):
         settings = config(**changes)
         clock = Clock()

@@ -96,6 +96,43 @@ def import_image(cluster, image, *, base_name=None):
                 raise primary
 
 
+MANIFEST_TYPES = {"application/vnd.oci.image.manifest.v1+json",
+                  "application/vnd.docker.distribution.manifest.v2+json"}
+
+
+def imported_ids(cluster, record, run, *, named=False):
+    # Named public images may point at a multi-platform index. The sealed
+    # runtime/oracle handoff still requires a single manifest, never an index.
+    def content(digest):
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid imported manifest digest"
+        raw = run(["docker", "exec", cluster, "ctr", "content", "get", digest]).stdout
+        assert "sha256:" + hashlib.sha256(raw).hexdigest() == digest, "imported manifest content digest differs"
+        try:
+            return json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as error:
+            raise AssertionError("invalid imported image manifest JSON") from error
+
+    media, digest = record[1:3]
+    if named and media in {"application/vnd.oci.image.index.v1+json",
+                           "application/vnd.docker.distribution.manifest.list.v2+json"}:
+        index = content(digest)
+        assert index["schemaVersion"] == 2 and index.get("mediaType", media) == media
+        selected = [item for item in index["manifests"] if item.get("platform", {}).get("os") == "linux"
+                    and item["platform"].get("architecture") == "amd64"]
+        assert len(selected) == 1, "expected one linux/amd64 dependency manifest"
+        media, digest = selected[0]["mediaType"], selected[0]["digest"]
+    assert media in MANIFEST_TYPES, "unsupported imported manifest type"
+    manifest = content(digest)
+    assert (isinstance(manifest, dict) and type(manifest.get("schemaVersion")) is int
+            and manifest["schemaVersion"] == 2 and "manifests" not in manifest
+            and isinstance(manifest.get("config"), dict)
+            and isinstance(manifest.get("layers"), list)), "invalid imported schema-2 image manifest"
+    assert manifest.get("mediaType", media) == media, "imported manifest media type differs"
+    config = manifest["config"].get("digest")
+    assert isinstance(config, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", config), "invalid imported config digest"
+    return config, {config, digest, record[2]}
+
+
 def bound_image(cluster, image, revision, role):
     identity = inspect_image(image, revision, role)
     repository = "git-rs.fixture.invalid/" + role
@@ -109,24 +146,9 @@ def bound_image(cluster, image, revision, role):
     assert len(matches) == 1, "expected exactly one imported image manifest"
     record = matches[0]
     assert len(record) >= 3 and re.fullmatch(r"sha256:[0-9a-f]{64}", record[2]), "invalid imported manifest digest"
-    assert record[1] in {"application/vnd.oci.image.manifest.v1+json",
-                         "application/vnd.docker.distribution.manifest.v2+json"}, "unsupported imported manifest type"
     reference = record[0]
     assert reference == base_name + "@" + record[2], "imported reference differs from its manifest digest"
-    raw_manifest = command(["docker", "exec", cluster, "ctr", "content", "get", record[2]]).stdout
-    assert "sha256:" + hashlib.sha256(raw_manifest).hexdigest() == record[2], "imported manifest content digest differs"
-    try:
-        manifest = json.loads(raw_manifest)
-    except (ValueError, UnicodeDecodeError) as error:
-        raise AssertionError("invalid imported image manifest JSON") from error
-    assert (isinstance(manifest, dict) and type(manifest.get("schemaVersion")) is int
-            and manifest["schemaVersion"] == 2 and "manifests" not in manifest
-            and isinstance(manifest.get("config"), dict)
-            and isinstance(manifest.get("layers"), list)), "invalid imported schema-2 image manifest"
-    assert manifest.get("mediaType", record[1]) == record[1], "imported manifest media type differs"
-    config_digest = manifest["config"].get("digest")
-    assert isinstance(config_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", config_digest), "invalid imported config digest"
-    proven_ids = (config_digest, record[2])
+    config_digest, proven_ids = imported_ids(cluster, record, command)
     # Classic Docker exposes the config ID; manifest-backed stores can expose
     # the manifest ID. Both must be linked by these exact verified bytes.
     assert identity in proven_ids, (
@@ -168,11 +190,12 @@ def bound_dependency(cluster, image):
     reference = repository + "@" + matches[0][2]
     command(["docker", "exec", cluster, "ctr", "images", "tag", alias, reference])
     imported = json.loads(command(["docker", "exec", cluster, "crictl", "inspecti", reference]).stdout)
-    assert identity in {imported["status"]["id"], matches[0][2]}, "imported dependency image identity changed"
+    _, proven_ids = imported_ids(cluster, matches[0], command, named=True)
+    assert identity in proven_ids and imported["status"]["id"] in proven_ids, "imported dependency image identity changed"
     return {"docker_id": identity, "reference": reference, "cri_id": imported["status"]["id"]}
 
 
-def assert_runtime_pods(cluster, image):
+def assert_runtime_pods(cluster, image, *, restart_snapshot=False):
     pods = json.loads(cluster.kubectl("get", "pods", "-l",
         "app.kubernetes.io/instance=smoke,app.kubernetes.io/component=serving", "-o", "json").stdout)["items"]
     assert len(pods) == 2 and all(not pod["metadata"].get("deletionTimestamp") for pod in pods)
@@ -188,6 +211,8 @@ def assert_runtime_pods(cluster, image):
                 assert status["ready"]
             else:
                 assert status["state"]["terminated"]["exitCode"] == 0
+    if restart_snapshot:
+        cluster.process_watch.inventory.expect_serving(pods, ssh=True)
     if root := os.environ.get("GIT_RS_TEST_POD_CGROUP_ROOT"):
         assert cluster_cgroups(cluster.container, root), "missing actual CRI task observations"
     return {pod["metadata"]["name"] for pod in pods}
@@ -252,12 +277,31 @@ def cold_restart(cluster, old_names):
     cluster.kubectl("rollout", "status", "deployment/backend", "--timeout=120s")
 
 
+def wait_for_leader(leadership, previous=0):
+    leader = None
+
+    def elected():
+        nonlocal leader
+        leader = leadership()
+        return leader["live"] and leader["owner"] and leader["fence"] > previous
+
+    wait_for(elected, "committed PostgreSQL maintenance fence")
+    return leader  # Keep the exact snapshot which satisfied the predicate.
+
+
+def require_cleanup_result(sql, identifier, fence):
+    # Check all successes, not just those already filtered to the expected fence.
+    rows = sql("SELECT leader_fence FROM git_rs.maintenance_job_results WHERE job_id='" + identifier +
+               "' AND requested_outcome='succeeded' AND outcome='succeeded'").splitlines()
+    assert rows == [str(fence)], ("expected one success under the elected fence", fence, rows)
+
+
 def maintenance_contract(cluster, runtime, values, values_path, install, client):
     def sql(query):
         return cluster.kubectl("exec", "deployment/postgres", "--", "psql", "-X", "-qAt", "-U", "git_rs",
             "-d", "git_rs", "-v", "ON_ERROR_STOP=1", "-c", query).stdout.decode().strip()
 
-    assert sql("SELECT version FROM git_rs.schema_version") == "2", "upgrade schema before enabling workers"
+    assert sql("SELECT version FROM git_rs.schema_version") == "3", "upgrade schema before enabling workers"
     # The preceding upgrades exercised the migration hook already. This is the
     # separate schema-first worker enablement, not another concurrent migration.
     values["migration"] = {"enabled": False}
@@ -292,19 +336,14 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
                   "FROM git_rs.maintenance_leadership WHERE name='source'").split("|")
         return {"fence": int(row[0]), "owner": row[1], "live": row[2] == "t"}
 
-    def elected(previous=0):
-        leader = leadership()
-        return leader["live"] and leader["fence"] > previous
-
-    wait_for(elected, "committed PostgreSQL maintenance fence")
-    leader = leadership()
+    leader = wait_for_leader(leadership)
     probes = client("probes", [argument for pod in current for argument in ("--maintenance-address", pod["status"]["podIP"])])["probes"]
     assert all(probe["/readyz"] == 200 for probe in probes), "both eligible standbys must be ready"
     assert sorted(probe["/leaderz"] for probe in probes) == [200, 503], "exactly one locally authoritative leader expected"
     lease_before = json.loads(cluster.kubectl("get", "lease/backend-source", "-o", "json").stdout)
     assert lease_before["spec"]["holderIdentity"] == leader["owner"]
 
-    def cleanup_job():
+    def cleanup_job(fence):
         queued = cluster.kubectl("exec", "deployment/backend", "-c", "backend", "--", "/usr/local/bin/git-rs",
             "cleanup", "team/project", "alice").stdout.decode().rstrip("\n").split("\t")
         assert len(queued) == 3 and queued[1:] == ["queued", ""], queued
@@ -317,11 +356,10 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
             return state == ["succeeded", ""]
 
         wait_for(finished, "elected same-binary cleanup completion")
-        assert sql("SELECT count(*) FROM git_rs.maintenance_job_results WHERE job_id='" + identifier +
-                   "' AND requested_outcome='succeeded' AND outcome='succeeded'") == "1"
+        require_cleanup_result(sql, identifier, fence)
         return identifier
 
-    first_job = cleanup_job()
+    first_job = cleanup_job(leader["fence"])
     # Reapplying the chart's empty Lease spec must preserve the controller's
     # acquired fields and its ownership rather than seeding a second campaign.
     command(install)
@@ -337,16 +375,29 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
                     "-f", "-", data=json.dumps(options).encode())
     cluster.kubectl("wait", "--for=delete", "pod/" + holder["metadata"]["name"], "--timeout=120s")
     cluster.kubectl("rollout", "status", "deployment/backend-maintenance", "--timeout=120s")
-    wait_for(lambda: elected(leader["fence"]), "new PostgreSQL fence after leader replacement")
-    successor = leadership()
+    successor = wait_for_leader(leadership, leader["fence"])
     assert successor["owner"].split("/", 1)[0] != owner_uid
-    second_job = cleanup_job()
+    second_job = cleanup_job(successor["fence"])
     pods()
     assert_runtime_pods(cluster, runtime)
     client("upgrade")
     return {"eligible_replicas": 2, "first_fence": leader["fence"], "replacement_fence": successor["fence"],
             "jobs": [first_job, second_job], "standby_probes": probes,
             "upgrade_preserved_lease": True, "replacement_completed_work": True}
+
+
+def check_pg_controls(cluster, version):
+    execute = ("exec", "deployment/backend", "-c", "backend", "--", "/usr/bin/env")
+    binary = "/usr/local/bin/git-rs"
+    assert cluster.kubectl(*execute, binary, "--version").stdout == f"git-rs {version}\n".encode()
+    pg_service = json.loads(cluster.kubectl("get", "service/postgres", "-o", "json").stdout)
+    for setting in ["PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt",
+                    "PGHOST=" + pg_service["spec"]["clusterIP"]]:
+        result = cluster.kubectl(*execute, setting, binary, "migrate", ok=False)
+        # A kubectl failure is not an application observation. The production
+        # CLI deliberately coalesces all connection acquisition errors.
+        assert result.returncode == 1 and b"git-rs: PostgreSQL connection acquisition failed" in result.stderr.splitlines(), \
+            "expected PostgreSQL connection acquisition failure for " + setting.split("=")[0]
 
 
 def exercise(args, base, cluster):
@@ -426,15 +477,8 @@ def exercise(args, base, cluster):
     print("Installing the independent chart with verified TLS PostgreSQL/S3", flush=True)
     command(install)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
-    assert cluster.kubectl("exec", "deployment/backend", "-c", "backend", "--",
-                           "/usr/local/bin/git-rs", "--version").stdout == f"git-rs {version}\n".encode()
-    print("In-process SQL rejects an untrusted CA and a mismatched TLS hostname", flush=True)
-    pg_service = json.loads(cluster.kubectl("get", "service/postgres", "-o", "json").stdout)
-    for setting in ["PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt",
-                    "PGHOST=" + pg_service["spec"]["clusterIP"]]:
-        result = cluster.kubectl("exec", "deployment/backend", "-c", "backend", "--",
-            "/usr/bin/env", setting, "/usr/local/bin/git-rs", "migrate", ok=False)
-        assert result.returncode != 0, "PostgreSQL TLS verification must reject " + setting.split("=")[0]
+    print("Checking PostgreSQL connection failures with a different CA and hostname", flush=True)
+    check_pg_controls(cluster, version)
 
     service = json.loads(cluster.kubectl("get", "service/backend", "-o", "json").stdout)
     ssh_port = next(p["nodePort"] for p in service["spec"]["ports"] if p["name"] == "ssh")
@@ -483,10 +527,10 @@ def exercise(args, base, cluster):
     history = cluster.kubectl("exec", "deployment/backend", "-c", "backend", "--",
         "/usr/local/bin/git-rs", "history", "team/project", "alice", "--ref", "refs/heads/main").stdout.decode().splitlines()
     assert history == state["history"], "Rust history differs from the independent native traversal"
-    old_names = assert_runtime_pods(cluster, runtime)
+    old_names = assert_runtime_pods(cluster, runtime, restart_snapshot=True)
     cold_restart(cluster, old_names)
     wait_ssh(address, ssh_port)
-    assert_runtime_pods(cluster, runtime)
+    assert_runtime_pods(cluster, runtime, restart_snapshot=True)
     client("cold")
     command(install)
     wait_ssh(address, ssh_port)
@@ -525,9 +569,11 @@ def main():
         base = Path(directory)
         namespace = NamespaceFixture(args.cluster_container, base)
         cluster = Cluster(args.cluster_container, namespace.namespace)
+        completed = False
         try:
             namespace.setup()
             exercise(args, base, cluster)
+            completed = True
         except Exception:
             try:
                 cluster.logs()
@@ -537,7 +583,8 @@ def main():
         finally:
             try:
                 if cluster.process_watch:
-                    cluster.process_watch.close()
+                    # Install and the first post-restart upgrade both run the hook.
+                    cluster.process_watch.close(expected_migrations=2 if completed else 0)
             finally:
                 try:
                     namespace.close()
