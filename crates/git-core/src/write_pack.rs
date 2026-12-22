@@ -124,7 +124,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             self.control.check()?;
             let start = output.inner.bytes;
             output.inner.crc = Some(crc32fast::Hasher::new());
-            let packed = self.provider.packed_object(&id, &self.control)?;
+            let packed = self
+                .provider
+                .packed_object_for_output(&id, &self.control, objects)?;
             let packed =
                 packed.filter(|packed| packed.base.is_none_or(|base| objects.contains(&base)));
             if let Some(packed) = packed {

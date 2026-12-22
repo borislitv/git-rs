@@ -704,6 +704,96 @@ fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<(
 }
 
 #[test]
+fn duplicate_delta_does_not_increase_compacted_expansion() -> CoreResult<()> {
+    let dir = Directory::new();
+    let full = full_blob(b"abcd");
+    let x = full_blob(b"abcdX");
+    let y = ofs_delta_with_suffix(full.len(), 4, 5, b'Y');
+    let z = replace_fifth_byte(y.len(), b'Z');
+    let shared = blob(b"abcdY");
+    let target = blob(b"abcdZ");
+    let other_y = replace_fifth_byte(x.len(), b'Y');
+    let first = dir.write("first", &[(blob(b"abcdX"), x), (shared, other_y)]);
+    let second = dir.write("second", &[(blob(b"abcd"), full), (shared, y), (target, z)]);
+    // Both chains need 22 bytes of workspace. The source expands to 26
+    // (4+6+5+6+5); using the first Y instead would require 27 after compaction.
+    let limits = ReadLimits {
+        max_decode_bytes: 26,
+        ..ReadLimits::default()
+    };
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let open = |catalog: TestCatalog| {
+        catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+    };
+    let source = open(TestCatalog::from_files(&[first, second])?)?;
+    let selected = source.catalog_objects()?;
+    assert_eq!(
+        source.verified_object(&target)?.unwrap().as_slice(),
+        b"abcdZ"
+    );
+    let mut pack = Vec::new();
+    let mut index = Vec::new();
+    source
+        .write_pack(&selected, &mut pack, Default::default())?
+        .write_index(&mut index)?;
+    let restored = open(TestCatalog(vec![(pack, index)]))?;
+    for id in selected.iter() {
+        assert_eq!(
+            restored.verified_object(&id)?.unwrap().as_slice(),
+            source.verified_object(&id)?.unwrap().as_slice()
+        );
+    }
+    Ok(())
+}
+
+fn replace_fifth_byte(distance: usize, suffix: u8) -> Vec<u8> {
+    let mut entry = vec![0x66, u8::try_from(distance).unwrap()];
+    entry.extend(compressed(&[5, 5, 0x90, 4, 1, suffix]));
+    entry
+}
+
+#[test]
+fn duplicate_delta_outside_selection_does_not_constrain_a_full_write() -> CoreResult<()> {
+    let dir = Directory::new();
+    let full = full_blob(b"abcd");
+    let x = ofs_delta_with_suffix(full.len(), 4, 5, b'X');
+    let y = replace_fifth_byte(x.len(), b'Y');
+    let shared = blob(b"abcdY");
+    let first = dir.write(
+        "deep",
+        &[(blob(b"abcd"), full), (blob(b"abcdX"), x), (shared, y)],
+    );
+    let full = full_blob(b"abcdY");
+    let z = replace_fifth_byte(full.len(), b'Z');
+    let target = blob(b"abcdZ");
+    let second = dir.write("shallow", &[(shared, full), (target, z)]);
+    let limits = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let open = |catalog: TestCatalog| {
+        catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+    };
+    let source = open(TestCatalog::from_files(&[first, second])?)?;
+    let selected = source.select_objects([target], None, &[])?;
+    assert!(!selected.contains(&shared));
+    let mut pack = Vec::new();
+    let mut index = Vec::new();
+    source
+        .write_pack(&selected, &mut pack, Default::default())?
+        .write_index(&mut index)?;
+    let restored = open(TestCatalog(vec![(pack, index)]))?;
+    assert_eq!(
+        restored.verified_object(&target)?.unwrap().as_slice(),
+        b"abcdZ"
+    );
+    Ok(())
+}
+
+#[test]
 fn duplicate_delta_with_the_same_chain_preserves_transfer_only_reuse() -> CoreResult<()> {
     let dir = Directory::new();
     let [a, b, c] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];

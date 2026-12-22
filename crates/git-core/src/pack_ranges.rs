@@ -882,6 +882,15 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     pub fn packed_object(&self, id: &oid, control: &Control) -> Result<Option<PackedObject>> {
+        self.packed_with_bases(id, control, None)
+    }
+
+    fn packed_with_bases(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: Option<&crate::selection::ObjectSelection>,
+    ) -> Result<Option<PackedObject>> {
         drop(self.pending_read.take());
         let Some(location) = self.locate(id, control)? else {
             return Ok(None);
@@ -899,6 +908,13 @@ impl<S: PackSource> RangePackSet<S> {
         let [Some(root), parent] = chain else {
             return Err(invalid("missing authenticated entry plan"));
         };
+        if let (Some(output), Some(base)) = (output, &parent)
+            && !output.contains(&base.frame.id)
+        {
+            // This entry must be reconstructed from its physical chain. An
+            // unrelated first-match encoding won't participate in that read.
+            return Ok(None);
+        }
         let bytes = self.authenticated_bytes(root.frame, control)?;
         let entry = gix_pack::data::Entry::from_bytes(
             bytes.as_slice(),
@@ -913,8 +929,9 @@ impl<S: PackSource> RangePackSet<S> {
             gix_pack::data::entry::Header::OfsDelta { .. } => {
                 let base = parent.ok_or_else(|| invalid("missing authenticated base plan"))?;
                 // Output uses REF and the first encoding of each OID. Keep
-                // depth strictly decreasing along each substituted edge, and
-                // never increase either component of the checked workspace.
+                // depth strictly decreasing along each substituted edge. Neither
+                // workspace component nor cumulative decode bytes may grow:
+                // compaction must preserve the ability to reconstruct the result.
                 // This permits equivalent duplicate deltas without splicing
                 // two physically valid chains into a cycle or a longer chain.
                 if location.pack != 0 {
@@ -933,6 +950,7 @@ impl<S: PackSource> RangePackSet<S> {
                         )?;
                         if first.header != base.plan.header
                             || first.depth > base.plan.depth
+                            || first.expanded > base.plan.expanded
                             || first.max_object > base.plan.max_object
                             || first.instructions > base.plan.instructions
                         {
@@ -1756,6 +1774,14 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
     }
     fn packed_object(&self, id: &oid, control: &Control) -> Result<Option<PackedObject>> {
         self.packed_object(id, control)
+    }
+    fn packed_object_for_output(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: &crate::selection::ObjectSelection,
+    ) -> Result<Option<PackedObject>> {
+        self.packed_with_bases(id, control, Some(output))
     }
 }
 

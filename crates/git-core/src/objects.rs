@@ -423,6 +423,17 @@ pub trait VerifiedObjectProvider {
     ) -> Result<Option<crate::pack::ranges::PackedObject>> {
         Ok(None)
     }
+
+    /// A range provider can skip checking alternate encodings of a base that
+    /// won't be written. The writer still checks membership before emitting REF.
+    fn packed_object_for_output(
+        &self,
+        id: &oid,
+        control: &Control,
+        _output: &crate::selection::ObjectSelection,
+    ) -> Result<Option<crate::pack::ranges::PackedObject>> {
+        self.packed_object(id, control)
+    }
 }
 
 /// A session owns its provider (which may itself borrow a pinned workspace).

@@ -522,6 +522,17 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for RewrittenProvider<P> 
         }
         self.base.packed_object(id, control)
     }
+    fn packed_object_for_output(
+        &self,
+        id: &oid,
+        control: &Control,
+        output: &crate::selection::ObjectSelection,
+    ) -> Result<Option<crate::pack::ranges::PackedObject>> {
+        if self.lookup.get(&id.to_owned()).is_some() {
+            return Ok(None);
+        }
+        self.base.packed_object_for_output(id, control, output)
+    }
 }
 
 fn check(control: &Control) -> gix_error::Result {
