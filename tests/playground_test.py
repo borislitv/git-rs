@@ -114,6 +114,39 @@ class LifecycleContracts(unittest.TestCase):
         with patch.object(sys, "argv", ["playground.py", *arguments]):
             PLAYGROUND.main()
 
+    def test_interrupted_initial_credentials(self):
+        write = PLAYGROUND.private_write
+        for name in ("config.json", "pg.env", "s3.env", "s3.curl", "app.env"):
+            with self.subTest(after=name), tempfile.TemporaryDirectory() as tmp:
+                self.state = Path(tmp) / "state"
+                self.volumes.clear()
+                self.containers.clear()
+
+                def interrupt(path, content):
+                    write(path, content)
+                    if path.name == name:
+                        raise OSError("interrupted")
+
+                with patch.object(PLAYGROUND, "STATE", self.state):
+                    with patch.object(PLAYGROUND, "private_write", side_effect=interrupt):
+                        with self.assertRaisesRegex(OSError, "interrupted"):
+                            self.main("init", "--image", self.image, "--resource-profile", "large-v1")
+                    self.assertFalse(self.volumes or self.containers)
+                    before = {p: p.read_bytes() for p in self.state.iterdir() if p.name != "lock"}
+                    self.main("up")
+                    for path, saved in before.items():
+                        self.assertEqual(path.read_bytes(), saved)
+
+                    def env(service):
+                        lines = self.containers["git-rs-playground-" + service]["Config"]["Env"]
+                        return dict(line.split("=", 1) for line in lines)
+
+                    self.assertEqual(env("app")["PGPASSWORD"], env("pg")["POSTGRES_PASSWORD"])
+                    key = env("s3")["ROOT_SECRET_ACCESS_KEY"]
+                    self.assertEqual(env("app")["GIT_RS_S3_SECRET_KEY"], key)
+                    self.assertIn(f'user = "playground:{key}"', (self.state / "s3.curl").read_text())
+                    self.assertEqual(env("app")["GIT_RS_BLAME_RESOURCE_PROFILE"], "large-v1")
+
     def docker(self, *args, **kwargs):
         def result(value="", code=0, error=""):
             return subprocess.CompletedProcess(args, code, value, error)
@@ -144,7 +177,13 @@ class LifecycleContracts(unittest.TestCase):
                 return result()
             name = args[args.index("--name") + 1]
             key, value = args[args.index("--label") + 1].split("=", 1)
-            memory = int(args[args.index("--memory") + 1][:-1]) * 1024 * 1024
+
+            def memory_bytes(option):
+                self.assertEqual(args.count(option), 1, option)
+                value = args[args.index(option) + 1]
+                self.assertRegex(value, r"^[1-9][0-9]*m$")
+                return int(value[:-1]) * 1024 * 1024
+
             image = next(value for value in args if value.startswith("sha256:") or value in
                          (PLAYGROUND.PG_IMAGE, PLAYGROUND.S3_IMAGE))
             self.next_identity += 1
@@ -152,7 +191,7 @@ class LifecycleContracts(unittest.TestCase):
                 "Id": format(self.next_identity, "064x"), "Image": image,
                 "State": {"Running": True},
                 "Config": {"Labels": {key: value}, "Env": env},
-                "HostConfig": {"Memory": memory, "MemorySwap": memory,
+                "HostConfig": {"Memory": memory_bytes("--memory"), "MemorySwap": memory_bytes("--memory-swap"),
                                "NanoCpus": int(float(args[args.index("--cpus") + 1]) * 1e9),
                                "PidsLimit": int(args[args.index("--pids-limit") + 1])}}
             return result()

@@ -67,7 +67,7 @@ Verify and load the supplied runtime, then start the persistent loopback demo:
 
 ```sh
 sha256sum --check SHA256SUMS
-docker load --input git-rs-runtime.tar
+env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock docker load --input git-rs-runtime.tar
 runtime_image=$(python3 -c 'import json; print(json.load(open("release.json"))["image"]["id"])')
 python3 examples/playground/playground.py up --image "$runtime_image"
 ```

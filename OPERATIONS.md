@@ -19,7 +19,8 @@ and active clients can receive an unknown outcome. Durable leases expire indepen
 
 `git-rs warm-reconcile` is an optional worker, not a serving mode. It immediately scans its
 configured targets, then waits `GIT_RS_WARM_INTERVAL_SECONDS` (default 60, range 1–3600) after
-each full pass. `GIT_RS_WARM_JOB_SECONDS` bounds each slot (default 120, range 1–300). Each replica
+each full pass. `GIT_RS_WARM_JOB_SECONDS` bounds each slot (default 120, range 2–300,
+minimum 3 for adaptive warming). Each replica
 has one serial worker, no queue, a 32 MiB source RAM cache, its own per-job capacity budget and
 its own bounded PG/S3 clients. Long targets can delay later slots in a pass; these settings are
 not a freshness SLA. `--once` runs one pass for diagnostics; success does not mean every slot
@@ -530,9 +531,10 @@ order; create both subjects before adding membership. Batches are limited to
 
 ## Publication, crashes and retries
 
-The catalog admits at most 4096 physical packs per repository on supported
-publication paths. An actual new insert taking it above that limit raises
-`maintenance catalog pack bound exceeded` in the AFTER INSERT trigger. The entire
+The catalog admits at most 4096 physical packs and 128 MiB of indexes per repository
+on supported publication paths. An actual new insert taking it above either
+limit raises SQLSTATE `P1C01` (pack count) or `P1C02` (index bytes) in the
+AFTER INSERT trigger. The entire
 publication rolls back, including refs, audit/journal, generation and earlier pack
 inserts in the same transaction. Previously committed staged upload intents remain
 available for fenced cleanup. Deduplicated `ON CONFLICT DO NOTHING` attachments
@@ -545,8 +547,15 @@ updated binary even on schema v3: it
 refreshes the trigger function transactionally and is repeatable. Verify that the
 enabled `maintenance_catalog_enqueue` trigger on `git_rs.packs` calls the installed
 `git_rs.maintenance_compact_enqueue()` function, and that its definition matches
-the updated migration. The migration does not scan/reject or repair existing
-oversized catalogs. Legacy metadata can still be read through the
+the updated migration. Check for existing excess before upgrading:
+
+```sql
+SELECT repo_id, count(*), sum(idx_size) FROM git_rs.packs GROUP BY repo_id
+HAVING count(*) > 4096 OR sum(idx_size) > 134217728;
+```
+
+The migration does not scan/reject or repair existing oversized catalogs.
+Legacy metadata can still be read through the
 metadata API, but bounded source loading and compaction can reject such catalogs;
 this guard is prevention, not an oversized-catalog recovery procedure. Do not
 delete catalog rows or objects as an improvised recovery. The concurrency guarantee
@@ -564,6 +573,8 @@ SQL using stale repeatable-read snapshots.
    permissions, old OIDs and complete ref namespace post-image, and publishes refs/catalog/audit.
 4. If the COMMIT transport is lost, the same operation/manifest is confirmed with a fresh
    WAL-producing synchronous transaction. Without confirmation the client receives failure.
+   HTTP pushes that negotiate `report-status` use Git's status report. Without
+   it a failed publication returns HTTP 500, never an empty success response.
 
 A failed client request can still have committed when confirmation also becomes unavailable.
 Inspect remote refs and `git_rs.operations` after reconnecting; do not infer rollback from a lost
@@ -580,7 +591,9 @@ finish. Expired leases cannot authorize publication, even if their process is st
 
 SSH and HTTP share the request's absolute lifetime; periodic client traffic cannot
 extend it. Health retains its independent one-second budget. PostgreSQL connection/statement/lock
-limits and the 110-second per-object S3 transfer limit still apply within a longer request budget.
+limits and the baseline 110-second per-object S3 transfer limit still apply within a longer
+request budget. The [RAM bootstrap](docs/large-receive.md) pack PUT can use the entire
+remaining operation budget.
 Configure gateway timeouts consistently when opting into longer operations. Pod termination is
 still a crash-safe stop, not application-level request draining.
 
@@ -599,7 +612,15 @@ umask 077
 mkdir -p /secure/git-backups
 git-rs backup team/project alice \
   --output /secure/git-backups/project-before-maintenance.bundle
-git bundle verify /secure/git-backups/project-before-maintenance.bundle
+```
+
+On a client with access to the completed bundle, verify it in a fresh empty
+repository so that existing objects cannot satisfy missing prerequisites:
+
+```sh
+verify_repo=$(mktemp -d) &&
+  git init --bare --object-format=sha1 "$verify_repo" &&
+  git -C "$verify_repo" bundle verify /secure/git-backups/project-before-maintenance.bundle
 ```
 
 The Rust bundle writer uses a leased snapshot, admitted object selection and streaming
@@ -664,14 +685,18 @@ Ordered maintenance procedure:
    verified backup.
 4. After success, fetch/clone anew, inspect retained history and verify the backup. If the command
    reports an unknown publication outcome, inspect current refs/catalog before any retry.
-5. Keep the backup. Physical deletion is separate queued work; enqueue or inspect cleanup:
+5. Keep the backup. Physical deletion is separate queued work. Enqueue a job and
+   wait up to two minutes for its outcome:
 
    ```sh
-    git-rs cleanup team/project alice --wait 120
+   GIT_RS_OPERATION_SECONDS=150 git-rs cleanup team/project alice --wait 120
    ```
 
-Cleanup returns `job-id<TAB>state<TAB>error-code`; without `--wait` it only enqueues.
-Waiting accepts `1..300` seconds and does not run a worker. A separate elected worker
+Cleanup prints `job-id<TAB>state<TAB>error-code`; without `--wait` it only enqueues.
+Waiting accepts `1..300` seconds and shares the operation deadline with enqueue.
+If time runs out, the last confirmed state may still be queued or running. A
+polling error also prints the last receipt and returns a nonzero exit status.
+Keep the ID: another invocation enqueues a new request. A separate elected worker
 uses PostgreSQL authority, job tokens, reader fencing, durable retirement rows and
 a storage epoch. Failed DELETEs remain retryable. Bucket versioning enabled,
 suspended or unknown is rejected; version-aware permanent
@@ -737,9 +762,11 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
 
 ## Resource and service checks
 
-- Default 64 MiB RAM range cache is shared by a process, not replicas. Entries over 8 MiB
-  bypass it. Reservations, metadata, in-flight fills and evicted reader pins retain actual
-  capacity charges, rounded to 4 KiB. There are at most 256 lookup slots; invalidation drops
+- The serving process shares one RAM range cache (default 64 MiB) across requests.
+  The entry size limit is 8 MiB for `baseline-v1` and half the configured capacity
+  clamped to 8–128 MiB for `large-v1`. Total admission still applies. Metadata, buffer
+  capacity, in-flight fills and evicted reader pins are charged in bytes without 4 KiB
+  rounding. There are at most 256 lookup slots; invalidation drops
   lookups without refunding pinned readers or allowing a crossed fill to reinstall itself.
   Accounting excludes allocator/kernel/TLS/runtime overhead and is not total pod RSS.
 - Four admitted transports share one CPU runtime, default one worker/no queue. Raising

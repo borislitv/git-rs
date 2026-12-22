@@ -67,12 +67,16 @@ node --test docs/site/tests/*.test.cjs
 
 The main graph works without Archify. An additional, independently explorable
 component map uses the pinned upstream tool and public committed source spans.
-`archify-pin.json` records tool/source/package-tree/locale identity. Nothing is
-installed, downloaded or updated by this recipe:
+`archify-pin.json` records tool/source/package-tree/locale identity. Run the
+scripts from the current checkout. For `--repo-root`, use a separate existing
+Git worktree at `da6f02f1cba3852c899fc74e129fba20556e5cf8` with `origin` set to
+`https://github.com/borislitv/git-rs.git`. Having that commit locally is not
+enough: the cited files on disk must match its blobs byte for byte. Nothing
+is installed, downloaded or updated by this recipe:
 
 ```sh
 ARCHIFY_CHROME=/path/to/existing/chromium node docs/site/build-graph.cjs \
-  --tool-root /path/to/pinned/archify-tool --repo-root /path/to/git-rs \
+  --tool-root /path/to/pinned/archify-tool --repo-root /path/to/git-rs-da6f02f1 \
   --out /tmp/git-rs-archify
 node docs/site/build.cjs --out /tmp/git-rs-atlas-with-graph --graph /tmp/git-rs-archify
 ```
@@ -81,9 +85,10 @@ The builder checks cited working files against pinned committed blobs, merges
 the complete Russian locale, then runs source-aware `finalize` including its
 real-browser gate. It retains failed outputs; a success manifest is written
 only after all gates, source/provenance/hash and offline-resource checks pass.
-The static site builder verifies that manifest against the authored candidate
-and copies only the HTML plus its five required license/notice files. Generated
-HTML, receipts, tool code and internal observations are not committed.
+The static site builder checks that manifest against the authored graph, current
+pin, graph builder and pinned Russian locale. Rebuild the companion after changing
+these inputs. Only the HTML and its five required license/notice files are copied.
+Generated HTML, receipts, tool code and internal observations are not committed.
 
 The companion is linked only in an explicitly built distribution. Serving the
 authored directory directly (including Pages) uses the main graph without
@@ -104,7 +109,8 @@ The test uses synthetic evidence and an ephemeral loopback HTTP server. It
 checks desktop HTTP and mobile `file://` navigation, all request steps,
 responsive overflow, keyboard and history navigation, local evidence import,
 clearing and rejection, text rendering, and unexpected external requests. When
-the build includes Archify, the test also opens its standalone Russian SVG map.
+the build includes Archify, the test also opens its standalone Russian SVG map
+and checks requests, console errors and uncaught exceptions in both windows.
 
 `BASE_URL` checks an already served build (including a Pages subdirectory) in
 desktop and mobile browsers. `SITE_DIRECTORY` selects a built directory for

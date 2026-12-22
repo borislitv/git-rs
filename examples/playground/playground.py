@@ -92,9 +92,7 @@ def owned(kind, name, owner):
 
 
 def private_write(path, content):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as output:
-        output.write(content)
+    private_replace(path, content, create_only=True)
 
 
 def private_read(path):
@@ -110,7 +108,7 @@ def private_read(path):
         return content
 
 
-def private_replace(path, content):
+def private_replace(path, content, *, create_only=False):
     temporary = path.with_name("." + path.name + "." + secrets.token_hex(16))
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -118,7 +116,12 @@ def private_replace(path, content):
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, path)
+        if create_only:
+            # Publish the complete file without replacing an existing name.
+            os.link(temporary, path)
+            temporary.unlink()
+        else:
+            os.replace(temporary, path)
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -280,11 +283,26 @@ def cli(config, *args):
         *app_options(config), *args)
 
 
+def initial_secret(path, prefix):
+    try:
+        saved = private_read(path)
+    except FileNotFoundError:
+        secret = secrets.token_hex(24)
+        private_write(path, prefix + secret + "\n")
+        return secret
+    match = re.fullmatch(re.escape(prefix) + r"([0-9a-f]{48})\n", saved)
+    if not match:
+        raise RuntimeError(f"Unexpected partial playground configuration: {path}")
+    return match[1]
+
+
 def up(config):
     # Check every name/port before starting any service. Never attach foreign data.
+    has_containers = False
     for service, ports in PORTS.items():
         item = owned("container", PREFIX + "-" + service, config["owner"])
         if item:
+            has_containers = True
             check_container_resources(config, service, item)
         if item and item["State"]["Running"]:
             continue
@@ -303,14 +321,21 @@ def up(config):
         if run("docker", "image", "inspect", image, capture=True, check=False).returncode:
             run("docker", "pull", image)
     if not (STATE / "app.env").exists():
-        if any(inspect("volume", v) for v in volumes.values()):
-            raise RuntimeError("Existing volumes without credentials; restore .state rather than regenerate it.")
-        password, secret = secrets.token_hex(24), secrets.token_hex(24)
-        private_write(STATE / "pg.env", f"POSTGRES_DB=git_rs\nPOSTGRES_PASSWORD={password}\n")
-        private_write(STATE / "s3.env", f"ROOT_ACCESS_KEY_ID=playground\nROOT_SECRET_ACCESS_KEY={secret}\n")
-        private_write(STATE / "s3.curl", 'url = "http://127.0.0.1:17070/git-playground"\n'
-                      'aws-sigv4 = "aws:amz:us-east-1:s3"\n'
-                      f'user = "playground:{secret}"\n')
+        if has_containers or any(inspect("volume", v) for v in volumes.values()):
+            raise RuntimeError("Existing resources without credentials; restore .state rather than regenerate it.")
+        # Resume only a prefix of first-time setup. Publish app.env last, before any volume.
+        pg, s3, curl = STATE / "pg.env", STATE / "s3.env", STATE / "s3.curl"
+        if (s3.exists() and not pg.exists()) or (curl.exists() and not s3.exists()):
+            raise RuntimeError("Incomplete playground credentials; restore .state")
+        password = initial_secret(pg, "POSTGRES_DB=git_rs\nPOSTGRES_PASSWORD=")
+        secret = initial_secret(s3, "ROOT_ACCESS_KEY_ID=playground\nROOT_SECRET_ACCESS_KEY=")
+        curl_config = ('url = "http://127.0.0.1:17070/git-playground"\n'
+                       'aws-sigv4 = "aws:amz:us-east-1:s3"\n'
+                       f'user = "playground:{secret}"\n')
+        if not curl.exists():
+            private_write(curl, curl_config)
+        elif private_read(curl) != curl_config:
+            raise RuntimeError("Partial playground S3 settings differ; restore .state")
         private_write(STATE / "app.env", f"PGHOST=127.0.0.1\nPGPORT=15432\n"
                       f"PGUSER=postgres\nPGDATABASE=git_rs\nPGPASSWORD={password}\n"
                       "PGSSLMODE=disable\nPGGSSENCMODE=disable\nPGCONNECT_TIMEOUT=2\n"

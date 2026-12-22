@@ -109,7 +109,7 @@ linear-history optimizations need complete semantic alternatives. Test varied
 history shapes and unrelated-path changes as well as large-file stress cases.
 
 Data-plane paths use demand-driven indexes and 4 MiB immutable ranges, bounded by
-4096 refs, 1 MiB ref names, 4096 packs and 128 MiB aggregate index bytes. An
+10,000 refs, 1,024 bytes per ref name, 4,096 packs and 128 MiB aggregate index bytes. An
 individual source pack is at most 12 GiB; it is not loaded as one buffer. Encoded
 pack reuse first authenticates its full catalogued byte stream in bounded ranges
 and retains proof only for that job. Metadata has a separate <=128 MiB bound.

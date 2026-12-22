@@ -41,10 +41,15 @@ function buildSite({ output, evidencePath, graphPath } = {}) {
   const files = new Map(assets.map((name) => [name, fs.readFileSync(path.join(source, name))]));
   if (graphPath) {
     const graph = JSON.parse(fs.readFileSync(path.join(graphPath, 'manifest.json'), 'utf8'));
-    const pin = JSON.parse(fs.readFileSync(path.join(source, 'archify-pin.json'), 'utf8'));
+    const pinBytes = fs.readFileSync(path.join(source, 'archify-pin.json'));
+    const pin = JSON.parse(pinBytes);
     const expectedSource = sha256(fs.readFileSync(path.join(source, 'graphs/git-rs.source.json')));
     if (graph.format !== 'git-rs-archify-build/v1' || graph.revision !== pin.source.revision
       || graph.source?.sha256 !== expectedSource || graph.tool?.packageTreeSha256 !== pin.packageTreeSha256
+      || graph.pin?.sha256 !== sha256(pinBytes)
+      || graph.builder?.sha256 !== sha256(fs.readFileSync(path.join(source, 'build-graph.cjs')))
+      || graph.locale?.language !== 'ru' || graph.locale.keys !== pin.localeKeys
+      || graph.locale.sha256 !== pin.localeSha256
       || graph.checks?.finalize !== 'pass' || graph.checks?.staticOfflineAudit !== 'pass'
       || graph.html?.name !== 'git-rs.html') throw new Error('Graph is not a passing current authored-source build.');
     const names = pin.licenses.map((name) => `licenses/${path.basename(name)}`);
