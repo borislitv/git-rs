@@ -18,6 +18,9 @@ impl Boundaries {
     pub fn boundaries(&self) -> &[ObjectId] {
         self.desired.as_slice()
     }
+    pub fn unshallow(&self) -> &[ObjectId] {
+        self.removed.as_slice()
+    }
     pub fn changed(&self) -> bool {
         !self.added.as_slice().is_empty() || !self.removed.as_slice().is_empty()
     }
@@ -44,25 +47,25 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     session: &mut UploadSession<P>,
     request: &Request,
 ) -> Result<Boundaries> {
-    for id in request.shallow.as_slice() {
-        if !session.is_common(id)? {
-            return Err(invalid(
-                "client shallow boundary is not an authorized reachable commit",
-            ));
-        }
-    }
     if request.relative && request.depth.is_none() {
         return Err(invalid("deepen-relative requires a depth"));
+    }
+    // A client may retain shallow history from a different remote or a
+    // replaced branch. Such boundaries are neither wants nor common commits.
+    let mut client = Set::new(
+        session.snapshot.capacity.clone(),
+        session.snapshot.limits.max_graph_objects,
+    )?;
+    for id in request.shallow.as_slice() {
+        if session.is_common(id)? {
+            client.insert(*id, &session.snapshot.control)?;
+        }
     }
     let snapshot = &session.snapshot;
     let max = snapshot.limits.max_graph_objects;
     let mut desired = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut added = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut removed = ChargedVec::new(snapshot.capacity.clone(), max)?;
-    let mut client = Set::new(snapshot.capacity.clone(), max)?;
-    for id in request.shallow.as_slice() {
-        client.insert(*id, &snapshot.control)?;
-    }
     if !request.deepening() {
         for id in client.iter() {
             desired.push(*id, &snapshot.control)?;
@@ -100,7 +103,7 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     let mut included = Set::new(snapshot.capacity.clone(), max)?;
     let mut ordered = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut pending = ChargedVec::new(snapshot.capacity.clone(), snapshot.limits.max_graph_edges)?;
-    let relative = request.relative && !request.shallow.as_slice().is_empty();
+    let relative = request.relative && client.iter().next().is_some();
     if relative {
         // First retain the client's existing history up to its old frontier.
         // Then count only additional parent steps from that frontier. This avoids

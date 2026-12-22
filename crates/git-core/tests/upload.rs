@@ -72,6 +72,7 @@ fn object(source: &mut Source, kind: Kind, bytes: Vec<u8>) -> ObjectId {
 
 struct Fixture {
     upload: UploadSession<'static, Source>,
+    root: ObjectId,
     middle: ObjectId,
     tip: ObjectId,
     budget: CapacityBudget,
@@ -80,6 +81,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(version: Version) -> Self {
+        Self::graph(version, false)
+    }
+
+    fn graph(version: Version, merge: bool) -> Self {
         let dropped = Arc::new(AtomicBool::new(false));
         let identity = SnapshotIdentity {
             source: b"upload-depth-round".to_vec(),
@@ -92,12 +97,18 @@ impl Fixture {
             dropped: dropped.clone(),
         };
         let tree = object(&mut source, Kind::Tree, Vec::new());
+        let side = object(&mut source, Kind::Commit, format!(
+            "tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\nside\n"
+        ).into_bytes());
         let mut parent = None;
         let mut commits = Vec::new();
-        for time in 1..=3 {
+        for time in 2_147_483_646i64..=2_147_483_648 {
             let mut bytes = format!("tree {tree}\n");
             if let Some(parent) = parent {
                 bytes.push_str(&format!("parent {parent}\n"));
+            }
+            if merge && commits.len() == 2 {
+                bytes.push_str(&format!("parent {side}\n"));
             }
             bytes.push_str(&format!(
                 "author A <a@example.invalid> {time} +0000\ncommitter A <a@example.invalid> {time} +0000\n\nsynthetic {time}\n"
@@ -115,15 +126,14 @@ impl Fixture {
             ReadLimits::default(),
         )
         .unwrap();
-        let upload = UploadSession::new(
-            snapshot,
-            [(b"refs/heads/main".as_slice(), commits[2])],
-            b"refs/heads/main",
-            version,
-        )
-        .unwrap();
+        let mut refs = vec![(b"refs/heads/main".as_slice(), commits[2])];
+        if merge {
+            refs.push((b"refs/heads/side", side));
+        }
+        let upload = UploadSession::new(snapshot, refs, b"refs/heads/main", version).unwrap();
         Self {
             upload,
+            root: commits[0],
             middle: commits[1],
             tip: commits[2],
             budget,
@@ -150,6 +160,174 @@ impl Fixture {
 
 fn packet(line: &str) -> Vec<u8> {
     format!("{:04x}{line}", line.len() + 4).into_bytes()
+}
+
+#[test]
+fn unshallow_sends_the_missing_parent_even_when_the_wanted_merge_is_shallow() -> Result<()> {
+    for version in [Version::V0, Version::V1, Version::V2] {
+        let mut f = Fixture::graph(version, true);
+        let mut request = Vec::new();
+        if version == Version::V2 {
+            request.extend(packet("command=fetch\n"));
+            request.extend(b"0001");
+            request.extend(packet("include-tag\n"));
+            request.extend(packet(&format!("want {}\n", f.tip)));
+        } else {
+            request.extend(packet(&format!("want {} include-tag\n", f.tip)));
+        }
+        request.extend(packet(&format!("shallow {}\n", f.middle)));
+        request.extend(packet("deepen-not side\n"));
+        if version != Version::V2 {
+            request.extend(b"0000");
+        }
+        request.extend(packet(&format!("have {}\n", f.middle)));
+        request.extend(packet("done\n"));
+        if version == Version::V2 {
+            request.extend(b"0000");
+        }
+        let mut output = Vec::new();
+        f.upload.run(&mut Cursor::new(request), &mut output, true)?;
+        let mut response = output.as_slice();
+        if version == Version::V2 {
+            response = response
+                .strip_prefix(packet("shallow-info\n").as_slice())
+                .unwrap();
+        }
+        for line in [
+            format!("shallow {}\n", f.tip),
+            format!("unshallow {}\n", f.middle),
+        ] {
+            response = response.strip_prefix(packet(&line).as_slice()).unwrap();
+        }
+        let mut pack = Vec::new();
+        if version == Version::V2 {
+            response = response
+                .strip_prefix(b"0001")
+                .unwrap()
+                .strip_prefix(packet("packfile\n").as_slice())
+                .unwrap();
+            while response != b"0000" {
+                let size = usize::from_str_radix(std::str::from_utf8(&response[..4])?, 16)?;
+                assert_eq!(response[4], 1);
+                pack.extend_from_slice(&response[5..size]);
+                response = &response[size..];
+            }
+        } else {
+            let ack = packet(&format!("ACK {}\n", f.middle));
+            pack.extend_from_slice(
+                response
+                    .strip_prefix(b"0000")
+                    .unwrap()
+                    .strip_prefix(ack.as_slice())
+                    .unwrap(),
+            );
+        }
+        // The common middle commit already owns the shared empty tree. Only
+        // the merge and the previously missing root should cross the wire.
+        assert_eq!(&pack[..12], b"PACK\0\0\0\x02\0\0\0\x02");
+        let mut offset = 12;
+        let mut commits = Vec::new();
+        for _ in 0..2 {
+            let entry = gix_pack::data::Entry::from_bytes(
+                &pack[offset..],
+                offset as u64,
+                gix_hash::Kind::Sha1,
+            )?;
+            assert_eq!(entry.header, gix_pack::data::entry::Header::Commit);
+            let mut decoder = gix_zlib::Decompress::default();
+            let mut bytes = [0; 1024];
+            decoder.decompress(
+                &pack[entry.data_offset as usize..],
+                &mut bytes,
+                gix_zlib::FlushDecompress::None,
+            )?;
+            assert_eq!(decoder.total_out(), entry.decompressed_size);
+            commits.push(gix_object::compute_hash(
+                gix_hash::Kind::Sha1,
+                Kind::Commit,
+                &bytes[..decoder.total_out() as usize],
+            )?);
+            offset = (entry.data_offset + decoder.total_in()) as usize;
+        }
+        assert_eq!(offset + 20, pack.len());
+        assert!(commits.contains(&f.tip) && commits.contains(&f.root));
+        f.assert_released();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_foreign_shallow_boundary_does_not_prevent_fetching_a_new_history() -> Result<()> {
+    let foreign = "a".repeat(40);
+    for version in [Version::V0, Version::V1, Version::V2] {
+        let mut f = Fixture::new(version);
+        let mut request = if version == Version::V2 {
+            [
+                packet("command=fetch\n"),
+                b"0001".to_vec(),
+                packet(&format!("want {}\n", f.tip)),
+                packet(&format!("shallow {foreign}\n")),
+            ]
+            .concat()
+        } else {
+            f.request("shallow", &[format!("shallow {foreign}\n")])
+        };
+        request.extend(packet(&format!("have {foreign}\n")));
+        request.extend(packet("done\n"));
+        if version == Version::V2 {
+            request.extend(b"0000");
+        }
+        let mut output = Vec::new();
+        f.upload.run(&mut Cursor::new(request), &mut output, true)?;
+        assert!(output.windows(4).any(|w| w == b"PACK"));
+        assert!(!output.windows(40).any(|w| w == foreign.as_bytes()));
+        f.assert_released();
+    }
+    Ok(())
+}
+
+#[test]
+fn deepen_since_accepts_post_2038_times_but_depth_stays_bounded() {
+    let mut f = Fixture::new(Version::V1);
+    for (argument, ok) in [
+        ("deepen-since 2147483648", true),
+        ("deepen 2147483648", false),
+        ("deepen-since 9223372036854775808", false),
+    ] {
+        let mut output = Vec::new();
+        let request = f.request("deepen-since", &[format!("{argument}\n")]);
+        assert_eq!(
+            f.upload
+                .run(&mut Cursor::new(request), &mut output, true)
+                .is_ok(),
+            ok
+        );
+        if ok {
+            assert_eq!(output, format!("0035shallow {}\n0000", f.tip).as_bytes());
+        }
+    }
+    f.assert_released();
+}
+
+#[test]
+fn want_list_requires_a_terminal_flush() {
+    for version in [Version::V0, Version::V1] {
+        for stateless in [true, false] {
+            let mut f = Fixture::new(version);
+            for arguments in [vec![], vec!["deepen 1\n".into()]] {
+                let mut request = f.request("shallow", &arguments);
+                request.truncate(request.len() - 4);
+                let mut output = Vec::new();
+                assert!(
+                    f.upload
+                        .run(&mut Cursor::new(request), &mut output, stateless)
+                        .is_err()
+                );
+                assert!(output.is_empty());
+            }
+            f.assert_released();
+        }
+    }
 }
 
 struct Output {
