@@ -76,6 +76,15 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.11** lets ordinary pushes reuse previously validated tips. Maintenance
+can compact groups of similar-sized packs and leave large packs in place.
+Full clones and backups can stream larger histories within the catalog and
+resource limits. The chart adds an optional Grafana dashboard and PodMonitor.
+Drain old processes and [run `git-rs migrate`](OPERATIONS.md#source-layout-3)
+even on layout 3 before restarting with matching binaries. Migration preserves
+existing data; [older histories](docs/large-receive.md#re-importing-older-repositories)
+still need validation before a push can reuse their tips.
+
 **0.1.10** adds group membership, multiple write prefixes and `git-rs access` for
 operators and automation. Anonymous HTTP and the custom SSH adapter default to off.
 Drain old processes and [migrate the source database to layout 3](OPERATIONS.md#source-layout-3)
@@ -130,17 +139,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-Use the **0.1.10** release with this revision's examples:
+Use the **0.1.11** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.10` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.11` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,

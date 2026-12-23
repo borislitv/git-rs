@@ -94,6 +94,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(digest, "sha256:" + "2" * 64)
             self.assertIn(digest, payload["body"])
             self.assertNotIn("sha256:" + "1" * 64, payload["body"])
+            self.assertIn("`git-rs migrate` as the source owner even on layout 3", payload["body"])
+            self.assertIn(f"/blob/{SHA}/OPERATIONS.md#source-layout-3", payload["body"])
 
 
 if __name__ == "__main__":

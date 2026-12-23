@@ -694,6 +694,12 @@ the live S3 bucket. A verified backup is mandatory. Retained commits receive new
 change; signatures/mergetag are removed. For merge histories, N is the topo-ordered count per branch,
 not first-parent depth. Boundary commits become roots; each branch tip tree is preserved.
 
+**Before truncating a writable repository**, rehearse the rewrite and a subsequent
+ordinary push on an isolated copy. Truncation removes the original validation
+journal. If the retained graph exceeds the ordinary walk budget, even a small
+push can fail after a successful clone. To remove an obsolete branch, delete
+its ref. Normal compaction preserves validated tips.
+
 Allow memory for `GIT_RS_CACHE_BYTES` in addition to the job budget. The backup and rewrite
 share one source cache. Disabling it can cause a separate storage request for each object
 header during selection. The new pack and index are always read back independently.
