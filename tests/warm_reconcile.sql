@@ -49,6 +49,12 @@ BEGIN
        OR has_table_privilege('git_rs.warm_targets','SELECT, INSERT, UPDATE, DELETE') THEN
         RAISE EXCEPTION 'worker has unexpected direct access';
     END IF;
+    IF EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace='git_rs'::regnamespace
+               AND p.proname IN ('maintenance_swap_group','receive_prepare_tips','receive_record_tips',
+                                 'receive_carry_tips','record_full_pack')
+               AND has_function_privilege(p.oid,'EXECUTE')) THEN
+        RAISE EXCEPTION 'worker has unexpected publication privileges';
+    END IF;
 END $$;
 
 SET SESSION AUTHORIZATION warm_fixture_b;

@@ -196,7 +196,8 @@ pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
     auth::principal(principal)?;
     let path = openssl::base64::decode_block(path)?;
     let query = format!("SELECT git_rs.warm_snapshot({id});");
-    let Some(snapshot) = read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None)?
+    let Some(snapshot) =
+        read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None, None)?
     else {
         return Ok(None);
     };

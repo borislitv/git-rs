@@ -1023,21 +1023,68 @@ def repeated_blob_target(f, gateway):
     (source / "noise").write_bytes(random.Random(451).randbytes(9 << 20))
     (source / "target").write_text("tag target\n")
     f.git(source, "add", ".")
+    f.git(source, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",links/vendor")
     f.git(source, "commit", "-qm", "Initial")
     _, port = f.start("blob-writer")
     f.git(source, "push", f"http://127.0.0.1:{port}/{slug}.git", "main")
-    blob = f.git(source, "rev-parse", "HEAD:target").stdout.strip()
-    reads = []
-    for name in (b"refs/tags/first", b"refs/tags/second"):
-        gateway.arm("observe")
-        try:
-            assert b"ok " + name in raw_push(port, blob, [name], slug=slug)
-            reads.append(gateway.pack_gets)
-        finally:
-            gateway.reset()
-    assert 0 < reads[0] == reads[1], reads
+    for path, kind in (("target", "blob"), ("links", "gitlink_tree")):
+        oid = f.git(source, "rev-parse", "HEAD:" + path).stdout.strip()
+        reads = []
+        for suffix in ("first", "second"):
+            name = f"refs/tags/{path}-{suffix}".encode()
+            gateway.arm("observe")
+            try:
+                assert b"ok " + name in raw_push(port, oid, [name], slug=slug)
+                reads.append(gateway.pack_gets)
+            finally:
+                gateway.reset()
+        assert 0 < reads[0] == reads[1], (kind, reads)
+        f.results[f"uncached_{kind}_target_reads"] = reads
     f.stop("blob-writer")
-    f.results["uncached_blob_target_reads"] = reads
+
+
+def concurrent_push(f, port, peer, slug, body, name, oid, pack=None):
+    """Wait for the first snapshot to finish, then commit a tag from a second process."""
+    def snapshots():
+        status, metrics = f.health("incremental-cold", "/metrics")
+        assert status == 200
+        return metric_value(metrics, 'git_rs_phase_duration_seconds_count{phase="snapshot"}')
+
+    before = snapshots()
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
+        conn.putrequest("POST", f"/{slug}.git/git-receive-pack")
+        conn.putheader("Content-Type", "application/x-git-receive-pack-request")
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders()
+        conn.send(body[:-1])
+        wait_for(lambda: snapshots() > before, "first receive snapshot")
+        assert b"ok " + name in raw_push(peer, oid, [name], pack=pack, slug=slug)
+        conn.send(body[-1:])
+        response = conn.getresponse()
+        result = response.read()
+        assert response.status == 200, result
+        return result
+
+
+def overlapping_receive(f, source, port, peer, slug, repo):
+    """Keep the original main proof while another writer appends a different pack."""
+    parent = f.git(source, "rev-parse", "main").stdout.strip()
+    tip = f.git(source, "commit-tree", "main^{tree}", "-p", "main", "-m", "Concurrent update").stdout.strip()
+    f.git(source, "update-ref", "refs/heads/main", tip.decode(), parent.decode())
+    commit = f.git(source, "cat-file", "commit", "main").stdout
+    # A historical tag without a tagger emits a warning. Only the tag is
+    # ineligible for a proof, even though it points to the new commit.
+    tag = b"object " + tip + b"\ntype commit\ntag old\n\n"
+    tag_id = hashlib.sha1(b"tag %d\0" % len(tag) + tag).hexdigest().encode()
+    body = (pkt(parent + b" " + tip + b" refs/heads/main\0report-status side-band-64k atomic")
+            + pkt(b"0" * 40 + b" " + tag_id + b" refs/tags/old") + b"0000" + pack_objects([(1, commit), (4, tag)]))
+    payload = b"independent tag"
+    blob = hashlib.sha1(b"blob %d\0" % len(payload) + payload).hexdigest().encode()
+    result = concurrent_push(f, port, peer, slug, body, b"refs/tags/parallel", blob, pack_objects([(3, payload)]))
+    assert b"ok refs/heads/main" in result and b"ok refs/tags/old" in result, result
+    for oid, count in ((tip, "1"), (blob, "1"), (tag_id, "0")):
+        assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo} "
+                     f"AND oid=decode('{oid.decode()}','hex')") == count
 
 
 def incremental_history(f):
@@ -1090,6 +1137,21 @@ def incremental_history(f):
     f.git(source, "push", "--quiet", "--atomic", url, "refs/tags/*:refs/tags/*")
     assert f.sql(f"SELECT count(*) FROM git_rs.refs WHERE repo_id={repo}") == "4097"
     assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "4097"
+    # A lightweight tag refreshes the only proof for the old main. Even
+    # with an unchanged catalog, the first writer needs its original row.
+    _, peer = f.start("incremental-peer")
+    parent = f.git(source, "rev-parse", "main^").stdout.strip()
+    tip = f.git(source, "rev-parse", "main").stdout.strip()
+    pack = command(["git", "-C", source, "pack-objects", "--revs", "--stdout"],
+                   env=f.env, data=tip + b"\n^" + parent + b"\n").stdout
+    body = pkt(parent + b" " + tip + b" refs/heads/main\0report-status side-band-64k") + b"0000" + pack
+    result = concurrent_push(f, port, peer, slug, body, b"refs/tags/alias", parent)
+    assert b"ok refs/heads/main" in result, result
+    assert f.sql(f"SELECT count(*) FROM git_rs.packs WHERE repo_id={repo}") == "5"
+    assert f.git(source, "ls-remote", url, "refs/tags/alias").stdout == parent + b"\trefs/tags/alias\n"
+    overlapping_receive(f, source, port, peer, slug, repo)
+    f.stop("incremental-peer")
+    f.git(source, "commit", "--allow-empty", "-qm", "After the mixed push")
     f.git(source, "push", url, "main")
     f.stop("incremental-cold")
     _, port = f.start("incremental-reader")

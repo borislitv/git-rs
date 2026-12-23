@@ -28,8 +28,8 @@ CREATE OR REPLACE VIEW receive_closed_catalog AS
         = (p.operation_id,p.native_hash,p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size);
 REVOKE ALL ON receive_closed_catalog FROM PUBLIC;
 
--- A warning-free receive proves the typed graph below each new target, not
--- that its pack is self-contained. Only object-preserving swaps carry these
+-- A warning-free target proves the typed graph below it. Its pack may
+-- depend on other packs. Only object-preserving swaps carry these
 -- facts across epochs. Truncation deletes ref_updates and cascades the facts.
 CREATE TABLE IF NOT EXISTS receive_tip_catalog (
     repo_id uuid PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
@@ -55,23 +55,29 @@ REVOKE ALL ON receive_tips FROM PUBLIC;
 -- before appending any new pack. An unrecognized catalog must never inherit
 -- a proof simply because its generation or epoch has caught up.
 CREATE OR REPLACE FUNCTION receive_prepare_tips(p_repo uuid,p_epoch bigint)
-RETURNS void LANGUAGE sql SET search_path = pg_catalog, git_rs, pg_temp AS $$
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, git_rs, pg_temp AS $$
+DECLARE current_manifest bytea := maintenance_catalog_manifest(p_repo);
+BEGIN
     DELETE FROM receive_tip_catalog WHERE repo_id=p_repo
-        AND (storage_epoch<>p_epoch OR manifest<>maintenance_catalog_manifest(p_repo))
-$$;
+        AND (storage_epoch<>p_epoch OR manifest<>current_manifest);
+    INSERT INTO receive_tip_catalog VALUES(p_repo,p_epoch,current_manifest)
+        ON CONFLICT (repo_id) DO NOTHING;
+END $$;
 
-CREATE OR REPLACE FUNCTION receive_record_tips(p_repo uuid,p_operation uuid,p_epoch bigint,p_validator integer)
+CREATE OR REPLACE FUNCTION receive_record_tips(p_repo uuid,p_operation uuid,p_epoch bigint,p_validator integer,p_clean boolean[])
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, git_rs, pg_temp AS $$
 BEGIN
-    INSERT INTO receive_tip_catalog VALUES(p_repo,p_epoch,maintenance_catalog_manifest(p_repo))
-        ON CONFLICT (repo_id) DO UPDATE SET storage_epoch=excluded.storage_epoch,manifest=excluded.manifest;
-    IF p_validator IS NULL THEN RETURN; END IF;
+    -- An alias or deduplicated push leaves the checked manifest unchanged.
+    IF EXISTS (SELECT FROM packs WHERE repo_id=p_repo AND operation_id=p_operation) THEN
+        UPDATE receive_tip_catalog SET manifest=maintenance_catalog_manifest(p_repo)
+            WHERE repo_id=p_repo AND storage_epoch=p_epoch;
+    END IF;
     -- publish has locked the repository. Neither the command names nor their
     -- previous values alone are evidence. Collapse aliases of the same target.
     INSERT INTO receive_tips(repo_id,oid,operation_id,ordinal,generation,validator)
         SELECT DISTINCT ON (u.new_oid) o.repo_id,u.new_oid,o.id,u.ordinal,o.generation,p_validator
         FROM operations o JOIN ref_updates u ON u.operation_id=o.id
-        WHERE o.id=p_operation AND o.repo_id=p_repo AND u.new_oid IS NOT NULL
+        WHERE o.id=p_operation AND o.repo_id=p_repo AND u.new_oid IS NOT NULL AND p_clean[u.ordinal]
         ORDER BY u.new_oid,u.ordinal
         ON CONFLICT (repo_id,oid) DO UPDATE SET
             operation_id=excluded.operation_id, ordinal=excluded.ordinal, generation=excluded.generation,
@@ -115,3 +121,7 @@ RETURNS void LANGUAGE sql SET search_path = pg_catalog, git_rs, pg_temp AS $$
             p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size))
         FROM packs p WHERE p.repo_id=p_repo AND p.operation_id=p_operation AND p.pack_key=p_key
 $$;
+
+REVOKE EXECUTE ON FUNCTION receive_prepare_tips(uuid,bigint),
+    receive_record_tips(uuid,uuid,bigint,integer,boolean[]), receive_carry_tips(uuid,bigint,bytea,bytea),
+    record_full_pack(uuid,uuid,text) FROM PUBLIC;

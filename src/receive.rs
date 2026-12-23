@@ -43,6 +43,7 @@ pub mod wire;
 /// Error/queue-discard cleanup may run Barrier's existing separate five-second
 /// metadata-only Drop under the actual work permit; acquisition never runs there.
 struct Source {
+    tips: std::collections::BTreeSet<Oid>,
     held: Arc<HeldSource>,
     store: Store,
     cache: Arc<crate::cache::Cache>,
@@ -83,12 +84,25 @@ impl<'cpu> ReceiveSession<'cpu> {
             auth::principal(principal)?;
             operation.check()?;
             io.control().check()?;
-            let held =
-                HeldSource::acquire(slug, principal, true, operation.clone(), admitted.budget())?;
+            let (held, tips) =
+                metrics::measure(Metric::Phase(Phase::Snapshot), || -> Result<_> {
+                    let capacity = admitted.budget().reservation(SOURCE_METADATA_BYTES)?;
+                    let (snapshot, lease, tips) = metadata::receive_snapshot(slug, principal)?;
+                    let held = HeldSource::held(
+                        snapshot,
+                        lease,
+                        principal,
+                        false,
+                        operation.clone(),
+                        capacity,
+                    )?;
+                    Ok((held, tips))
+                })?;
             let operation_id = crate::scratch::identifier()?;
             operation.check()?;
             io.control().check()?;
             Ok(Source {
+                tips,
                 held,
                 store: engine.store.clone(),
                 cache: engine.cache.clone(),
@@ -502,7 +516,7 @@ impl RefSnapshot for Snapshot {
 struct ReceiveHistory<'a> {
     old: &'a SnapshotSession<RangePackSet<RangeStore>>,
     packs: std::collections::BTreeSet<usize>,
-    tips: std::collections::BTreeSet<Oid>,
+    tips: &'a std::collections::BTreeSet<Oid>,
 }
 
 impl ReceiveHistory<'_> {
@@ -533,8 +547,8 @@ impl PriorClosure for ReceiveHistory<'_> {
         self.in_bootstrap(id)
     }
 
-    fn contains_blob(&self, id: &gix::hash::oid) -> Result<bool> {
-        // The walk has verified the blob bytes, type and filename context.
+    fn contains_leaf(&self, id: &gix::hash::oid) -> Result<bool> {
+        // The walk has verified the leaf bytes, type and filename context.
         // Exempt a proven leaf from the new-object count only if the held
         // index also contains it (the bytes may be an incoming duplicate).
         // There are no descendants to skip, so no whole-pack scan is needed.
@@ -626,7 +640,7 @@ fn validate(
         Some(ReceiveHistory {
             old: &old,
             packs: metadata::receive_closed_packs(&session.snapshot)?,
-            tips: metadata::receive_tips(&session.snapshot)?,
+            tips: &session.tips,
         })
     };
     let validated = metrics::measure(Metric::Phase(Phase::Graph), || {
@@ -646,9 +660,10 @@ fn validate(
     ff_capacity.resize(fast_forward.capacity())?;
     fast_forward.extend_from_slice(validated.fast_forward());
     let incoming = validated.incoming_objects();
-    let warning_free = validated.warnings().is_empty();
     validated.check()?;
-    drop(validated);
+    let targets = validated
+        .into_target_proofs()
+        .ok_or_else(|| invalid("missing receive target evidence"))?;
     drop(normalized);
     let pack = if incoming == 0 {
         None
@@ -661,15 +676,19 @@ fn validate(
             index: outcome.index.into_owned(budget.clone())?,
         })
     };
+    let evidence = if delete_only {
+        metadata::ReceiveEvidence::None
+    } else {
+        ff_capacity.resize(fast_forward.capacity() + std::mem::size_of_val(&targets))?;
+        metadata::ReceiveEvidence::Normalized {
+            targets: Box::new(targets),
+        }
+    };
     control.check()?;
     Ok(ValidatedPack {
         pack,
         fast_forward,
-        evidence: if delete_only {
-            metadata::ReceiveEvidence::None
-        } else {
-            metadata::ReceiveEvidence::Normalized { warning_free }
-        },
+        evidence,
         _capacity: ff_capacity,
     })
 }
@@ -771,7 +790,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                 prepared.commands.updates(),
                 &files.fast_forward,
                 &packs,
-                files.evidence,
+                &files.evidence,
             )
         })?;
         stage.complete();
