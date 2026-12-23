@@ -47,6 +47,9 @@ spec:
           env:
             {{- include "git-rs.pgEnv" . | nindent 12 }}
             {{- include "git-rs.s3Env" . | nindent 12 }}
+            {{- if .Values.maintenance.useApiServiceDns }}
+            - {name: KUBERNETES_SERVICE_HOST, value: kubernetes.default.svc}
+            {{- end }}
             - name: GIT_RS_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
             - name: GIT_RS_LEADER_LEASE_NAME

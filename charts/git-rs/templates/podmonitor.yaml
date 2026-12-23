@@ -1,0 +1,33 @@
+{{- $cfg := .Values.monitoring.podMonitor -}}
+{{- if $cfg.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "git-rs.fullname" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- merge (include "git-rs.labels" . | fromYaml) $cfg.labels | toYaml | nindent 4 }}
+  {{- with $cfg.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [serving{{ if .Values.maintenance.enabled }}, maintenance{{ end }}]
+  podMetricsEndpoints:
+    - port: health
+      path: /metrics
+      scheme: http
+      relabelings:
+        - targetLabel: git_rs_namespace
+          replacement: {{ .Release.Namespace | quote }}
+        - targetLabel: git_rs_release
+          replacement: {{ .Release.Name | quote }}
+        - sourceLabels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+          targetLabel: git_rs_component
+{{- end }}

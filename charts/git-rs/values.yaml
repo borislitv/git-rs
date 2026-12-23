@@ -12,6 +12,19 @@ imagePullSecrets: []
 # Additional Kubernetes objects, rendered literally. Use operator resources, not Secrets with credentials.
 extraObjects: []
 
+grafana:
+  dashboards:
+    enabled: false
+    namespace: "" # Empty installs the ConfigMap in the release namespace.
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
+monitoring:
+  podMonitor:
+    enabled: false # Requires the Prometheus Operator PodMonitor CRD.
+    labels: {}
+    annotations: {}
+
 service:
   type: ClusterIP
   sshPort: 22
@@ -52,6 +65,7 @@ maintenance:
     create: true
     name: ""
   tokenAudience: "" # Empty uses the API server's default service-account audience.
+  useApiServiceDns: false # Use kubernetes.default.svc on dual-stack clusters.
   leaseSeconds: 30
   renewGraceSeconds: 15
   expirySafetySeconds: 2

@@ -4,6 +4,39 @@ An independent Helm v3/v4 chart with **no chart dependencies**. Kubernetes stand
 the stateless backend and an OpenSSH sidecar; optional operator resources are rendered directly.
 Chart/app version and the Cargo package version must match.
 
+## Monitoring
+
+Both features are opt-in. For Grafana with a dashboard sidecar and Prometheus
+Operator, enable them on the same release:
+
+```yaml
+grafana:
+  dashboards:
+    enabled: true
+    namespace: monitoring
+    labels: {grafana_dashboard: "1"}
+    annotations: {}
+monitoring:
+  podMonitor:
+    enabled: true
+    labels: {release: monitoring}
+```
+
+By default the ConfigMap lives in the release namespace. An override requires
+an existing namespace, installer permissions there and a sidecar watching it.
+The ConfigMap name, file and dashboard UID distinguish installations by release
+and namespace. Choose a Prometheus data source for this cluster in Grafana.
+Set the PodMonitor labels and Prometheus namespace selector to match your
+installation. Permit the scraper to read `/metrics` on the named `health`
+port (TCP 8081) of serving and optional maintenance Pods. No new Service,
+external route or network permission is created. If using another scraper,
+set `git_rs_namespace`, `git_rs_release` and `git_rs_component` (`serving` or
+`maintenance`) on each target. Without maintenance the last two panels are empty.
+
+On clusters where the injected API Service IP is unreachable from Pods,
+`maintenance.useApiServiceDns: true` selects `kubernetes.default.svc` for the
+maintenance client. The cluster must provide DNS and a matching API certificate.
+
 ## Prerequisites and profiles
 
 | Profile | Values | Required infrastructure |

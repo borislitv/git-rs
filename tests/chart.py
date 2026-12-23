@@ -347,6 +347,62 @@ def repository_ha_contracts(helm, reject):
     return docs
 
 
+def monitoring_contracts(helm, reject):
+    defaults = render(helm)
+    assert not any(doc["kind"] == "PodMonitor" or
+                   doc["metadata"]["name"].endswith("-dashboard") for doc in defaults)
+    config = {"enabled": True, "labels": {"team": "platform"}, "annotations": {"folder": "Git"}}
+    values = {"grafana": {"dashboards": dict(config, namespace="monitoring")},
+              "monitoring": {"podMonitor": config},
+              "maintenance": {"enabled": True, "useApiServiceDns": True}}
+    docs = render(helm, values)
+    assert resource(docs, "Service") == resource(defaults, "Service")
+    monitor = resource(docs, "PodMonitor")
+    assert monitor["metadata"]["namespace"] == "git-test"
+    selector = monitor["spec"]["selector"]
+    assert selector["matchLabels"] == {"app.kubernetes.io/instance": "contract"}
+    assert selector["matchExpressions"] == [{"key": "app.kubernetes.io/component", "operator": "In",
+                                             "values": ["serving", "maintenance"]}]
+    endpoint, = monitor["spec"]["podMetricsEndpoints"]
+    assert (endpoint["port"], endpoint["path"], endpoint["scheme"]) == ("health", "/metrics", "http")
+    namespace, release, component = endpoint["relabelings"]
+    assert namespace == {"targetLabel": "git_rs_namespace", "replacement": "git-test"}
+    assert release == {"targetLabel": "git_rs_release", "replacement": "contract"}
+    assert component == {"targetLabel": "git_rs_component",
+                         "sourceLabels": ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]}
+    for name in ("contract-git-rs", "contract-git-rs-maintenance"):
+        pod = resource(docs, "Deployment", name)["spec"]["template"]
+        container = pod["spec"]["containers"][0]
+        assert {"name": "health", "containerPort": 8081} in container["ports"]
+        host = [v["value"] for v in container["env"] if v["name"] == "KUBERNETES_SERVICE_HOST"]
+        assert host == (["kubernetes.default.svc"] if name.endswith("-maintenance") else [])
+
+    def dashboard(resources):
+        cm, = [d for d in resources if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-dashboard")]
+        assert cm["metadata"]["labels"]["grafana_dashboard"] == "1"
+        (key, data), = cm["data"].items()
+        board = json.loads(data)
+        assert key == board["uid"] + ".json" and len(board["uid"]) <= 40
+        return cm, board
+
+    cm, board = dashboard(docs)
+    assert cm["metadata"]["namespace"] == "monitoring"
+    for obj in (cm, monitor):
+        assert obj["metadata"]["labels"]["team"] == "platform"
+        assert obj["metadata"]["annotations"] == {"folder": "Git"}
+    assert len({p["id"] for p in board["panels"]}) == len(board["panels"]) >= 10
+    queries = [target["expr"] for panel in board["panels"] for target in panel["targets"]]
+    assert all('git_rs_namespace="git-test",git_rs_release="contract"' in q for q in queries)
+    assert any("git_rs_maintenance_leader{" in q for q in queries)
+    assert any("git_rs_request_duration_seconds_bucket{" in q for q in queries)
+    other = render(helm, {"grafana": {"dashboards": {"enabled": True}}}, release="another")
+    other_cm, other_board = dashboard(other)
+    assert other_cm["metadata"]["namespace"] == "git-test" and other_board["uid"] != board["uid"]
+    assert not any(obj["kind"] == "PodMonitor" for obj in other)
+    reject({"grafana": {"dashboards": {"namespace": "invalid/ns"}}}, error="namespace")
+    reject({"monitoring": {"podMonitor": {"labels": {"bad": 1}}}}, error="labels")
+
+
 def maintenance_contracts(helm):
     documents = render(helm, {"maintenance": {"enabled": True}})
     serving = resource(documents, "Deployment", "contract-git-rs")
@@ -621,6 +677,7 @@ def main():
         rejected += 1
 
     access_contracts(args.helm, reject)
+    monitoring_contracts(args.helm, reject)
     maintenance_contracts(args.helm)
     repository_ha = repository_ha_contracts(args.helm, reject)
 

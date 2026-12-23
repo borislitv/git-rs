@@ -1,6 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "stringMap": {"type":"object","additionalProperties":{"type":"string"}},
     "adapterProcess": {
       "type":"object", "additionalProperties":false, "required":["image"],
       "properties":{
@@ -120,6 +121,29 @@
     }},
     "debugTimings": {"type": "boolean"},
     "terminationGracePeriodSeconds": {"type": "integer", "minimum": 1},
+    "grafana": {
+      "type":"object","additionalProperties":false,
+      "properties":{"dashboards":{
+        "type":"object","additionalProperties":false,
+        "properties":{
+          "enabled":{"type":"boolean"},
+          "namespace":{"type":"string","maxLength":63,"pattern":"^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"},
+          "labels":{"$ref":"#/definitions/stringMap"},
+          "annotations":{"$ref":"#/definitions/stringMap"}
+        }
+      }}
+    },
+    "monitoring": {
+      "type":"object","additionalProperties":false,
+      "properties":{"podMonitor":{
+        "type":"object","additionalProperties":false,
+        "properties":{
+          "enabled":{"type":"boolean"},
+          "labels":{"$ref":"#/definitions/stringMap"},
+          "annotations":{"$ref":"#/definitions/stringMap"}
+        }
+      }}
+    },
     "maintenance": {
       "type": "object", "additionalProperties": false,
       "properties": {
@@ -130,6 +154,7 @@
           "create": {"type": "boolean"}, "name": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"}
         }},
         "tokenAudience": {"type": "string", "maxLength": 256},
+        "useApiServiceDns": {"type":"boolean"},
         "leaseSeconds": {"type": "integer", "minimum": 20, "maximum": 300},
         "renewGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 299},
         "expirySafetySeconds": {"type": "integer", "minimum": 1, "maximum": 10},
