@@ -158,41 +158,62 @@ fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) ->
             continue;
         }
         tier.sort_unstable_by_key(|&i| (packs[i].pack_size, packs[i].idx_size, i));
-        let mut bytes = empty.map_or(0, |i| packs[i].pack_size);
-        let mut indexes = empty.map_or(0, |i| packs[i].idx_size);
+        let mut bytes = (8 << 30) - empty.map_or(0, |i| packs[i].pack_size);
+        let mut indexes = (24_u64 << 20).saturating_sub(empty.map_or(0, |i| packs[i].idx_size));
+        let Some((first, start)) = first_pair(packs, &tier, bytes, indexes) else {
+            continue;
+        };
         let mut group: Vec<_> = empty.into_iter().collect();
-        let first = group.len();
-        for i in tier {
-            // Each normalized v2 index entry costs at least 28 bytes. Stay below the
-            // million-object builder limit even when there are no duplicates.
-            if bytes.saturating_add(packs[i].pack_size) > 8 << 30 {
+        group.push(first);
+        bytes -= packs[first].pack_size;
+        indexes -= packs[first].idx_size;
+        // Each normalized v2 index entry costs at least 28 bytes. Stay below
+        // the million-object builder limit even with no duplicates.
+        for &i in &tier[start..] {
+            if packs[i].pack_size > bytes {
                 break;
             }
-            if indexes.saturating_add(packs[i].idx_size) > 24 << 20 {
-                // A tiny compressed pack can have a very large index. Until
-                // a pair fits, keep the cheapest index among the inputs seen.
-                // Pack sizes are nondecreasing, so a pair that exceeds the
-                // byte budget cannot fit with a later, larger second input.
-                if group.len() == first + 1 && packs[i].idx_size < packs[group[first]].idx_size {
-                    let old = &packs[group[first]];
-                    bytes = bytes - old.pack_size + packs[i].pack_size;
-                    indexes = indexes - old.idx_size + packs[i].idx_size;
-                    group[first] = i;
-                }
+            if packs[i].idx_size > indexes {
                 continue;
             }
-            bytes += packs[i].pack_size;
-            indexes += packs[i].idx_size;
+            bytes -= packs[i].pack_size;
+            indexes -= packs[i].idx_size;
             group.push(i);
             if group.len() == 8 {
                 break;
             }
         }
-        if group.len() >= first + 2 {
-            return group;
-        }
+        return group;
     }
     Vec::new()
+}
+
+// Return the first pack's ordinal and the start of the remaining tier.
+// In increasing pack size order keep only strictly cheaper indexes. A pack
+// too large for this second input can never fit a later one, but an earlier,
+// smaller pack may still fit. Each candidate is pushed and popped at most once.
+fn first_pair(packs: &[Pack], tier: &[usize], bytes: u64, indexes: u64) -> Option<(usize, usize)> {
+    let mut choices: Vec<usize> = Vec::new();
+    for (pos, &i) in tier.iter().enumerate() {
+        let next = &packs[i];
+        while let Some(&j) = choices.last() {
+            let first = &packs[j];
+            if first.pack_size.saturating_add(next.pack_size) <= bytes {
+                if first.idx_size.saturating_add(next.idx_size) <= indexes {
+                    return Some((j, pos));
+                }
+                break;
+            }
+            choices.pop();
+        }
+        if choices
+            .last()
+            .is_none_or(|&j| next.idx_size < packs[j].idx_size)
+        {
+            choices.push(i);
+        }
+    }
+    None
 }
 
 impl CpuJob for Build {
@@ -216,9 +237,7 @@ impl CpuJob for Build {
             SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)?;
         // Keep only verified independent physical representations in place.
         let objects = snapshot.catalog_objects_except(&self.retained)?;
-        let (pack, full) = self
-            .plan
-            .write_with_layout(&snapshot, &objects, control, budget)?;
+        let (pack, full) = self.plan.write(&snapshot, &objects, control, budget)?;
         let replaced = self
             .source
             .snapshot
@@ -272,7 +291,6 @@ pub(super) fn run(
         queue::refresh(&job, source.snapshot.generation)?;
         return Ok(Outcome::Complete);
     }
-    let input = Input::snapshot(&source.snapshot)?;
     let bootstrap = metadata::receive_closed_packs(&source.snapshot)?;
     let rows = metadata::sql(&format!(
         "SELECT native_hash FROM full_object_catalog WHERE repo_id={}::uuid;",
@@ -282,6 +300,7 @@ pub(super) fn run(
     if selected.is_empty() {
         return Ok(Outcome::Complete);
     }
+    let input = Input::snapshot(&source.snapshot)?;
     let mut retained: BTreeSet<usize> = (0..source.snapshot.packs.len()).collect();
     for i in selected {
         retained.remove(&i);
@@ -412,6 +431,19 @@ mod tests {
         assert_eq!(plan(&packs), [1, 2, 3, 4, 5, 6, 7]);
         packs.push(pack(8, 32, 1072));
         assert_eq!(plan(&packs), [8, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn competing_budgets_keep_a_smaller_pack_with_a_larger_index() {
+        // A+B exceeds the index limit; B+C and C+C exceed the data limit.
+        let mut packs = vec![
+            pack(0, 2560 << 20, 1072 + 28 * 560_000),
+            pack(1, 3840 << 20, 1072 + 28 * 371_200),
+        ];
+        packs.extend((2..8).map(|i| pack(i, 4608 << 20, 1072 + 28 * 102_400)));
+        assert_eq!(plan(&packs), [0, 2]);
+        packs.push(pack(8, 32, 1072));
+        assert_eq!(plan(&packs), [8, 0, 2]);
     }
 
     #[test]

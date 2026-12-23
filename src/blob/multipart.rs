@@ -266,18 +266,8 @@ impl UploadPlan {
         Ok(plan)
     }
 
+    /// Return the verified pack and whether all emitted entries are full objects.
     pub fn write<P: VerifiedObjectProvider>(
-        &self,
-        source: &SnapshotSession<P>,
-        selection: &ObjectSelection,
-        control: &Control,
-        budget: &CapacityBudget,
-    ) -> Result<Pack> {
-        self.write_with_layout(source, selection, control, budget)
-            .map(|(pack, _)| pack)
-    }
-
-    pub(crate) fn write_with_layout<P: VerifiedObjectProvider>(
         &self,
         source: &SnapshotSession<P>,
         selection: &ObjectSelection,

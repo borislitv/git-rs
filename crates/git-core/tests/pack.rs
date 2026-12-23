@@ -1230,7 +1230,8 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
     let all = [base, middle, tip];
     let selected = session.select_objects(all, None, &[])?;
     let mut output = Vec::new();
-    session.write_pack(&selected, &mut output, Default::default())?;
+    let written = session.write_pack(&selected, &mut output, Default::default())?;
+    assert!(!written.all_entries_full());
     let mut expected = pack[..12].to_vec();
     expected.push(0x76); // OFS -> REF; the base appears later in the output.
     expected.extend_from_slice(middle.as_slice());
@@ -1288,6 +1289,8 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
     // A common base cannot be referenced by a standalone pack. Materialize
     // the middle if it fits, but never silently emit a thin pack for the tip.
     let common = session.select_objects([base], None, &[])?;
+    let full = session.write_pack(&common, &mut Vec::new(), Default::default())?;
+    assert!(full.all_entries_full());
     let subset = session.select_objects(all, Some(&common), &[])?;
     let mut partial = Vec::new();
     session.write_pack(&subset, &mut partial, Default::default())?;

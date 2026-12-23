@@ -593,6 +593,9 @@ def truncation_range_test(f, gateway, source, normal_url):
         f.cli("truncate", slug, "alice", "--keep", "1", "--backup", backup,
               env=dict(f.env, GIT_RS_CACHE_BYTES=str(capacity)))
         reads.append(gateway.pack_gets - before)
+        repo = f"(SELECT id FROM git_rs.repositories WHERE slug='{slug}')"
+        assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id={repo}") == "1"
+        assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "0"
         restored = f.base / f"original-{capacity}.git"
         f.git(source, "clone", "--mirror", backup, restored)
         f.git(restored, "fsck", "--strict", "--full")
