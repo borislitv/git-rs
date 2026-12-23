@@ -21,6 +21,15 @@ use crate::{
     objects::{Result, VerifiedObject, invalid},
 };
 
+/// One source pack must fit a cold reader's index, even when the complete
+/// catalog is larger. Check planned replacements before starting their upload.
+pub fn check_index_object_count(count: usize) -> Result<()> {
+    if count > 4_000_000 {
+        return Err(invalid("range-backed index object count exceeded"));
+    }
+    Ok(())
+}
+
 /// An authorized immutable catalog with a source hold owned by the implementor.
 /// Index acquisition must verify its complete catalog digest. Range reads must
 /// return exactly the requested bytes or fail, enforce an absolute deadline and
@@ -592,9 +601,7 @@ impl<S: PackSource> RangePackSet<S> {
             &|| check(control),
         )?;
         let count = file.num_objects() as usize;
-        if count > 4_000_000 {
-            return Err(invalid("range-backed index object count exceeded"));
-        }
+        check_index_object_count(count)?;
         let end = size
             .checked_sub(hash_len as u64)
             .filter(|end| *end >= 12)

@@ -818,7 +818,10 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   as the visible graph grows.
 - Receive accepts at most 10,000 commands; truncation N is `1..10000` with retained
   commit metadata up to 64 MiB per branch. The rewrite shares the export
-  session's graph limits. History listing traverses at most one million commits.
+  session's graph limits and must fit one source pack (at most 4,000,000
+  index entries). If the selection exceeds that count, the verified backup
+  remains available and the source catalog stays unchanged. History listing
+  traverses at most one million commits.
 - `/livez` checks process responsiveness; `/readyz` checks a reachable writable PostgreSQL primary.
   Serving readiness does not certify the schema, S3 or replication health. Maintenance readiness
   additionally requires an eligible Lease observation and recent schema-v3 writable-primary check;

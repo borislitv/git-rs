@@ -284,6 +284,7 @@ impl UploadPlan {
         control: &Control,
         budget: &CapacityBudget,
     ) -> Result<(Pack, bool)> {
+        git_rs_core::pack::ranges::check_index_object_count(selection.len())?;
         let mut output =
             Multipart::new(self.store.clone(), &self.pack_key, control.clone(), budget)?;
         let mut manifest = source.write_pack(

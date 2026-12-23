@@ -12,6 +12,13 @@ use git_rs_core::{CapacityBudget, Control, ReadLimits};
 // OFS chain uses one codec, each live external REF resolution needs another.
 const INFLATE: usize = gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate;
 
+#[test]
+fn replacement_pack_must_fit_one_range_index() {
+    use git_rs_core::pack::ranges::check_index_object_count;
+    check_index_object_count(4_000_000).unwrap();
+    assert!(check_index_object_count(4_000_001).is_err());
+}
+
 // Tiny synthetic pack fixtures. These writers intentionally use fixed Git v2
 // entry headers and v1 indexes; product decoding remains entirely in gix-pack.
 // Stored DEFLATE blocks keep corruption/offset fixtures independently readable.
