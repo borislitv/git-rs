@@ -99,7 +99,14 @@ struct BackupReady {
 impl CpuJob for Backup {
     type Output = BackupReady;
     fn run(mut self, control: &Control, budget: &CapacityBudget) -> Result<Self::Output> {
-        let snapshot = open(self.source.clone(), self.store, self.cache, control, budget)?;
+        let snapshot = open(
+            self.source.clone(),
+            self.store,
+            self.cache,
+            control,
+            budget,
+            self.source.export_limits(),
+        )?;
         let manifest = snapshot.export_bundle(
             self.source
                 .snapshot
@@ -139,13 +146,9 @@ fn open(
     cache: Arc<Cache>,
     control: &Control,
     budget: &CapacityBudget,
+    limits: ReadLimits,
 ) -> Result<SnapshotSession<git_rs_core::pack::ranges::RangePackSet<RangeStore>>> {
     let identity = source.identity();
-    let limits = ReadLimits {
-        max_graph_objects: 1_000_000,
-        max_graph_edges: 10_000_000,
-        ..ReadLimits::default()
-    };
     let provider = RangeStore::open(source, store, cache, budget.clone(), limits, control)?;
     SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)
 }
@@ -169,7 +172,19 @@ impl CpuJob for ListHistory {
     type Output = HistoryReady;
 
     fn run(self, control: &Control, budget: &CapacityBudget) -> Result<Self::Output> {
-        let snapshot = open(self.source.clone(), self.store, self.cache, control, budget)?;
+        let limits = ReadLimits {
+            max_graph_objects: 1_000_000,
+            max_graph_edges: 10_000_000,
+            ..ReadLimits::default()
+        };
+        let snapshot = open(
+            self.source.clone(),
+            self.store,
+            self.cache,
+            control,
+            budget,
+            limits,
+        )?;
         let history = match &self.path {
             Some(path) => {
                 let hints = crate::blame::history_index::Hints::load(
@@ -332,7 +347,14 @@ struct TruncateReady {
 impl CpuJob for Truncate {
     type Output = TruncateReady;
     fn run(mut self, control: &Control, budget: &CapacityBudget) -> Result<Self::Output> {
-        let snapshot = open(self.source.clone(), self.store, self.cache, control, budget)?;
+        let snapshot = open(
+            self.source.clone(),
+            self.store,
+            self.cache,
+            control,
+            budget,
+            self.source.export_limits(),
+        )?;
         let manifest = snapshot.export_bundle(
             self.source
                 .snapshot

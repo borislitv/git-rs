@@ -5,7 +5,6 @@ use crate::{
     CapacityBuffer, MAX_REF_BYTES, MAX_REFS, SnapshotSession, VerifiedObjectProvider,
     objects::{Result, invalid, metadata_header_end},
     storage::{ChargedVec, Set},
-    write_pack::PackWriteLimits,
 };
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -602,15 +601,13 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             }
         }
         if sideband == 0 {
-            self.snapshot
-                .write_pack(&selection, output, PackWriteLimits::default())?;
+            self.snapshot.write_transfer(&selection, output)?;
         } else {
             let mut bands = Sideband {
                 output: &mut *output,
                 max: sideband,
             };
-            self.snapshot
-                .write_pack(&selection, &mut bands, PackWriteLimits::default())?;
+            self.snapshot.write_transfer(&selection, &mut bands)?;
             encode::flush_to_write(&mut *bands.output)?;
         }
         output.flush()?;

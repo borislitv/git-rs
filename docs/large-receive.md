@@ -148,11 +148,16 @@ amount of work. This is source metadata, not a derived cache or a
 dependency on a blame warmer.
 
 An ordinary warning-free receive also records its distinct new targets in the
-publication transaction. The 4096 most recent targets (OID breaks ties) are
-bound to their journal entries, validator version, storage epoch and the exact
-ordered catalog manifest. A later push checks the held manifest and authenticates
-the pack containing the boundary object before pruning its descendants. It
-relies on continued availability of immutable objects in the rest of the catalog;
+publication transaction. The server keeps proven targets of live refs plus
+the 4096 most recent targets (OID breaks ties), at most 14,096 distinct IDs.
+Removing a ref leaves its proof eligible for eviction on the next warning-free
+publication. Proofs bind to journal entries, validator version, storage epoch
+and the exact ordered catalog manifest. A later push checks the held manifest
+and authenticates the pack containing the boundary object before pruning its
+descendants. An ordinary blob target has no descendants: the receiver checks
+the object and its context directly. A delete-only push neither loads these
+proofs nor rewrites the catalog manifest. Reuse relies on continued availability
+of immutable objects in the rest of the catalog;
 it does not re-read every ancestor pack or serve as a storage integrity scan.
 Continue independent pack and index verification. The original fast-forward
 walk, incoming entry validation, ACL and expected-ref checks still apply.
@@ -233,12 +238,17 @@ The receive integration fixture pauses before HTTP EOF, interrupts a partial
 upload, changes authority during validation, and injects lost responses, short
 reads and changed data after page eviction. It checks retained intents, exact
 pack and index bytes, a native clone and an independent bundle restore.
+The regular fixture also takes an ordinary branch past 100,000 objects,
+checks failure with a mismatched catalog manifest, publishes 4096 unrelated
+tag targets and verifies the next fast-forward and a cold mirror clone.
 The optional
 `GIT_RS_TEST_LARGE_RECEIVE=1` lane of the existing receive integration fixture
 generates a synthetic native repack above the baseline count cap, pushes it to
 an empty repository, checks the exact published ref and pack object inventory,
-and compares the uploaded v2 index to native `git index-pack --strict`. It is
-not a multigigabyte or private-history resource qualification. For the latter,
+and compares the uploaded v2 index to native `git index-pack --strict`. A
+second repository crosses one million distinct objects through ordinary
+pushes, then exercises full clone, strict fsck and bundle backup. For a
+multigigabyte or private-history resource qualification,
 use an actual push into an empty target, record the emitted body bytes, physical
 count, successful complete ref batch and repository inventory, phase durations,
 and host peak memory. A pack can still fail an object/chain/edge/decoder limit,

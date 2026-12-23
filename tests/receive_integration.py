@@ -261,10 +261,15 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
     status, report = post(port, gzip.compress(commands(b"refs/heads/gzip") + pack_objects([])),
                           {"Content-Encoding": "gzip"})
     assert status == 200 and b"ok refs/heads/gzip" in report, (status, report)
+    evidence = ("SELECT xmin::text FROM git_rs.receive_tip_catalog WHERE repo_id="
+                "(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    catalog_version = f.sql(evidence)
+    assert catalog_version
     delete = pkt(tip + b" " + zero + b" refs/heads/gzip\0report-status side-band-64k") + b"0000"
     status, report = post(port, delete)
     assert status == 200 and b"ok refs/heads/gzip" in report, (status, report)
     assert f.sql("SELECT count(*) FROM git_rs.packs") == counts
+    assert f.sql(evidence) == catalog_version, "a pure deletion must not rewrite the catalog proof"
     f.results["gzip_and_packless_delete"] = True
     # A no-report delete has no pkt-line result. The HTTP status must still
     # distinguish a confirmed commit from both SQL failure and stale old OID.
@@ -1009,6 +1014,32 @@ def streaming_bootstrap(f, gateway):
         f.stop("staging")
 
 
+def repeated_blob_target(f, gateway):
+    """Reusing a blob target must not add a whole-pack history scan."""
+    slug = "team/blob-target"
+    f.cli("create", slug, "alice")
+    source = f.base / "blob-target"
+    f.git(f.base, "init", "-b", "main", source)
+    (source / "noise").write_bytes(random.Random(451).randbytes(9 << 20))
+    (source / "target").write_text("tag target\n")
+    f.git(source, "add", ".")
+    f.git(source, "commit", "-qm", "Initial")
+    _, port = f.start("blob-writer")
+    f.git(source, "push", f"http://127.0.0.1:{port}/{slug}.git", "main")
+    blob = f.git(source, "rev-parse", "HEAD:target").stdout.strip()
+    reads = []
+    for name in (b"refs/tags/first", b"refs/tags/second"):
+        gateway.arm("observe")
+        try:
+            assert b"ok " + name in raw_push(port, blob, [name], slug=slug)
+            reads.append(gateway.pack_gets)
+        finally:
+            gateway.reset()
+    assert 0 < reads[0] == reads[1], reads
+    f.stop("blob-writer")
+    f.results["uncached_blob_target_reads"] = reads
+
+
 def incremental_history(f):
     """Cross the baseline graph bound through ordinary, independently checked pushes."""
     slug = "team/incremental"
@@ -1044,13 +1075,75 @@ def incremental_history(f):
     assert failed.returncode and f.git(source, "ls-remote", "--refs", url).stdout == before
     assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "3"
     f.sql(f"UPDATE git_rs.receive_tip_catalog SET manifest=decode('{saved}','hex') WHERE repo_id={repo}")
+    # Fill the entire historical window with unrelated targets. They must
+    # neither displace the active branch nor hide the stale-proof failure.
+    labels = bytearray(b"commit refs/heads/labels\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                       b"data 6\nlabels\n")
+    for i in range(4096):
+        labels.extend(f"M 100644 inline v{i:04d}\ndata 8\ntag {i:04d}\n".encode())
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(labels) + b"\n")
+    tags = bytearray()
+    for row in f.git(source, "ls-tree", "labels").stdout.splitlines():
+        _, _, oid, tag = row.split()
+        tags.extend(b"create refs/tags/" + tag + b" " + oid + b"\n")
+    command(["git", "-C", source, "update-ref", "--stdin"], env=f.env, data=bytes(tags))
+    f.git(source, "push", "--quiet", "--atomic", url, "refs/tags/*:refs/tags/*")
+    assert f.sql(f"SELECT count(*) FROM git_rs.refs WHERE repo_id={repo}") == "4097"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "4097"
     f.git(source, "push", url, "main")
+    f.stop("incremental-cold")
+    _, port = f.start("incremental-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
     restored = f.base / "incremental-restored.git"
     f.git(source, "clone", "--mirror", url, restored)
     f.git(restored, "fsck", "--strict", "--full")
     assert f.git(restored, "rev-parse", "HEAD").stdout == f.git(source, "rev-parse", "HEAD").stdout
-    f.stop("incremental-cold")
+    f.stop("incremental-reader")
     f.results["ordinary_receive_over_baseline"] = True
+
+
+def large_incremental_export(f):
+    """Full fetch and backup must still work beyond a million distinct objects."""
+    slug = "team/incremental-export"
+    f.cli("create", slug, "alice")
+    source = f.base / "export-source"
+    f.git(f.base, "init", "-b", "main", source)
+    stream = bytearray()
+    # Each batch has 49,749 blobs in 249 subtrees plus a root tree and
+    # commit. Small directories keep fast-import's entry searches short.
+    # The last, tiny fast-forward crosses the old reader limit.
+    for batch in range(21):
+        stream.extend(b"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                      b"data 6\nexport\ndeleteall\n")
+        for i in range(49_749 if batch < 20 else 1):
+            prefix = f"d{i // 200:03d}/" if batch < 20 else ""
+            stream.extend(f"M 100644 inline {prefix}file-{i:05d}\ndata 9\n{batch:02d}-{i:06d}\n".encode())
+        stream.extend(b"\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    del stream
+    count = f.git(source, "rev-list", "--objects", "--no-object-names", "HEAD").stdout.count(b"\n")
+    assert count == 1_000_003
+    _, port = f.start("export-publisher")
+    for depth in reversed(range(21)):
+        f.git(source, "-c", "pack.window=0", "push", f"http://127.0.0.1:{port}/{slug}.git",
+              f"HEAD~{depth}:refs/heads/main")
+    f.stop("export-publisher")
+    _, port = f.start("export-reader")
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    mirror = f.base / "export-mirror.git"
+    f.git(source, "clone", "--mirror", f"http://127.0.0.1:{port}/{slug}.git", mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    assert f.git(mirror, "rev-parse", "HEAD").stdout.strip() == tip
+    f.stop("export-reader")
+    bundle = f.server / "incremental.bundle"
+    f.cli("backup", slug, "alice", "--output", bundle)
+    recovered = f.base / "export-recovered.git"
+    f.git(f.base, "init", "--bare", recovered)
+    f.git(recovered, "bundle", "verify", bundle)
+    f.git(recovered, "fetch", bundle, "refs/heads/main:refs/heads/main")
+    f.git(recovered, "fsck", "--strict", "--full")
+    assert f.git(recovered, "rev-parse", "refs/heads/main").stdout.strip() == tip
+    f.results["incremental_export_objects"] = count
 
 
 def large_bootstrap(f, helper):
@@ -1168,13 +1261,20 @@ def run(args):
             bootstrap_publication(f, commit_gateway, gateway)
             streaming_bootstrap(f, gateway)
             staging_failures(f, gateway)
+            regular = f.env.copy()
             f.env.update(GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()),
                          GIT_RS_CACHE_PGPORT=str(cache_outage.server_address[1]))
             helper = str(args.receive_fixture_binary.resolve()) if args.receive_fixture_binary else None
             exercise(f, helper, gateway, commit_gateway, cache_outage)
+            f.env = regular
+            f.env["GIT_RS_CACHE_BYTES"] = "0"
+            repeated_blob_target(f, gateway)
+            f.env["GIT_RS_CACHE_BYTES"] = str(64 << 20)
+            incremental_history(f)
             if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
                 large_bootstrap(f, helper)
-                incremental_history(f)
+                f.env["GIT_RS_CACHE_BYTES"] = str(256 << 20)
+                large_incremental_export(f)
             f.results["status"] = "passed"
         finally:
             close_gateways(cache_outage, commit_gateway, gateway)

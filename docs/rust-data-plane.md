@@ -117,6 +117,14 @@ and retains proof only for that job. Metadata has a separate <=128 MiB bound.
 Decoder, graph, selection, output and overlap capacity remain independently charged.
 These bounds do not promise every repository fits one job or shared graph work.
 
+Fetch and bundle export derive the object-count ceiling from the held catalog:
+each SHA-1 v1 index entry uses at least 24 bytes, and v2 uses at least 28.
+The [operational limits](../OPERATIONS.md) include a floor for small catalogs
+and separate edge, output, memory and time budgets. With no excluded objects,
+the selection itself tracks visited IDs alongside the active path. Writers
+stream transfer packs without collecting an unused output index. Maintenance
+and history rewrites still retain index entries for their published packs.
+
 ## Storage and failure semantics
 
 `derived_cache` is connected to complete blame bodies and, with an explicit signing

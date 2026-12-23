@@ -544,17 +544,22 @@ so a catalog at exactly 4096 can still be compacted.
 
 After draining old writers and running `migrate`, ordinary pushes can reuse
 [previously verified tips](docs/large-receive.md#later-ordinary-pushes).
-Check for `receive_tip_catalog`, `receive_tips`, `full_object_catalog` and
-`maintenance_swap_group` even on layout 3. Back up these source tables together
-with refs, operations and immutable pack/index objects. Never rebuild a proof
-by assigning the current epoch or digest to stale data. Prefer a coordinated
-roll-forward with the compatible worker and server.
+Check for `receive_tip_catalog`, `receive_tips`, `full_object_packs`, the
+`full_object_catalog` view and the `maintenance_swap_group` function even on
+layout 3. Back up the entire source database consistently with its immutable
+pack/index objects. This includes `ref_updates`, `operations`, refs, the pack
+catalog and the underlying proof tables. Never rebuild a proof by assigning
+the current epoch or digest to stale data. Prefer a coordinated roll-forward
+with the compatible worker and server.
 
 The eight-pack trigger queues a planning pass. A successful pass can leave
 several packs or find no eligible group. Check `maintenance_operations` and
 the catalog to distinguish a committed swap from a planning pass. Larger
 full-object catalogs combine up to eight similarly sized inputs at a time,
-with at most 8 GiB of pack data and 24 MiB of indexes per group. Small catalogs
+with at most 8 GiB of pack data and 24 MiB of indexes per group. When all
+selected objects also exist in retained packs, the result can be an empty
+pack. The next group includes that empty pack so the same hash can be reused
+without a catalog conflict. Small catalogs
 (up to 32 eligible packs, 4 MiB of data and 24 MiB of indexes) can merge in
 one pass if no single pack accounts for over half the data. An original
 validated bootstrap stays pinned. Unknown layouts need
@@ -803,8 +808,17 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   1 GiB CPU-job budget. The [bootstrap profiles](docs/large-receive.md) have separate
   wire and memory limits and require an empty repository.
   Chart defaults are provisional, not a guarantee that worst-case concurrent work fits.
+- Fetch and bundle export (including the backup before truncation) use a graph
+  object limit of `max(1000000, floor(total_index_bytes / 24))`, capped at
+  5,592,405. Each physical SHA-1 index entry takes at least 24 bytes. This
+  ceiling covers the catalog's distinct objects while retaining the existing
+  limits of 10 million edges, 64 GiB of pack output, job capacity and deadline.
+  A successful small push does not guarantee that a full clone fits these
+  independent limits. Rehearse cold clones and restore from verified backups
+  as the visible graph grows.
 - Receive accepts at most 10,000 commands; truncation N is `1..10000` with retained
-  commit metadata up to 64 MiB per branch. History traverses at most one million commits.
+  commit metadata up to 64 MiB per branch. The rewrite shares the export
+  session's graph limits. History listing traverses at most one million commits.
 - `/livez` checks process responsiveness; `/readyz` checks a reachable writable PostgreSQL primary.
   Serving readiness does not certify the schema, S3 or replication health. Maintenance readiness
   additionally requires an eligible Lease observation and recent schema-v3 writable-primary check;

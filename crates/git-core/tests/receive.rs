@@ -236,6 +236,28 @@ fn zero() -> ObjectId {
 }
 
 #[test]
+fn an_existing_tag_target_needs_one_verified_read_and_still_checks_type() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"target".to_vec());
+    for (name, valid) in [
+        (b"refs/tags/one".as_slice(), true),
+        (b"refs/heads/one".as_slice(), false),
+    ] {
+        let session = f.session(
+            std::slice::from_ref(&blob),
+            ReceiveLimits {
+                max_object_reads: 1,
+                ..ReceiveLimits::default()
+            },
+        );
+        let batch = f.batch(&command_bytes(&[(zero(), blob.id, name)], b""));
+        let result = session.run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[]));
+        assert_eq!(result.is_ok(), valid);
+    }
+    assert_eq!(f.budget.used(), 0);
+}
+
+#[test]
 fn a_deep_fast_forward_requires_exact_prior_closure_under_the_same_limits() {
     let tree = physical(Kind::Tree, []);
     let mut old = vec![tree.clone(), commit(tree.id, &[], 1)];

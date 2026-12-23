@@ -505,6 +505,16 @@ struct ReceiveHistory<'a> {
     tips: std::collections::BTreeSet<Oid>,
 }
 
+impl ReceiveHistory<'_> {
+    fn in_bootstrap(&self, id: &gix::hash::oid) -> Result<bool> {
+        if self.packs.is_empty() {
+            return Ok(false);
+        }
+        self.old
+            .in_authenticated_packs(id, self.packs.iter().copied())
+    }
+}
+
 impl PriorClosure for ReceiveHistory<'_> {
     fn identity(&self) -> &git_rs_core::SnapshotIdentity {
         self.old.identity()
@@ -516,11 +526,13 @@ impl PriorClosure for ReceiveHistory<'_> {
             // Require the boundary to exist in the held, authenticated source.
             return self.old.in_authenticated_pack(id, |_| true);
         }
-        if self.packs.is_empty() {
-            return Ok(false);
-        }
-        self.old
-            .in_authenticated_packs(id, self.packs.iter().copied())
+        self.in_bootstrap(id)
+    }
+
+    fn contains_blob(&self, id: &gix::hash::oid) -> Result<bool> {
+        // Keep the existing bootstrap accounting. An ordinary tip proof
+        // would scan the whole pack without saving any descendant visits.
+        self.in_bootstrap(id)
     }
 }
 
@@ -598,14 +610,26 @@ fn validate(
         capacity.clone(),
         limits,
     )?;
-    let history = ReceiveHistory {
-        old: &old,
-        packs: metadata::receive_closed_packs(&session.snapshot)?,
-        tips: metadata::receive_tips(&session.snapshot)?,
+    // Both transports have checked their delete-only framing. There are no
+    // incoming objects or new roots, but normal validation and SQL CAS apply.
+    let delete_only = commands.delete_only();
+    let history = if delete_only {
+        None
+    } else {
+        Some(ReceiveHistory {
+            old: &old,
+            packs: metadata::receive_closed_packs(&session.snapshot)?,
+            tips: metadata::receive_tips(&session.snapshot)?,
+        })
     };
     let validated = metrics::measure(Metric::Phase(Phase::Graph), || {
         git_rs_core::receive::ReceiveSession::new(snapshot, ReceiveLimits::default())?
-            .run_with_prior_closure(commands, &session.snapshot, &mut entries, Some(&history))
+            .run_with_prior_closure(
+                commands,
+                &session.snapshot,
+                &mut entries,
+                history.as_ref().map(|prior| prior as &dyn PriorClosure),
+            )
     })?;
     validated.check()?;
     projection.check(validated.commands(), control)?;
@@ -634,7 +658,11 @@ fn validate(
     Ok(ValidatedPack {
         pack,
         fast_forward,
-        evidence: metadata::ReceiveEvidence::Normalized { warning_free },
+        evidence: if delete_only {
+            metadata::ReceiveEvidence::None
+        } else {
+            metadata::ReceiveEvidence::Normalized { warning_free }
+        },
         _capacity: ff_capacity,
     })
 }

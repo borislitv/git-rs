@@ -69,6 +69,12 @@ pub trait RefSnapshot {
 pub trait PriorClosure {
     fn identity(&self) -> &crate::SnapshotIdentity;
     fn contains(&self, id: &oid) -> Result<bool>;
+
+    /// A type-checked blob has no descendants. Implementations can avoid
+    /// expensive history lookups here while preserving packed boundaries.
+    fn contains_blob(&self, id: &oid) -> Result<bool> {
+        self.contains(id)
+    }
 }
 
 /// The provider owns/borrows the source hold and immutable old+incoming objects.

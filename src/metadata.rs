@@ -696,11 +696,12 @@ pub(crate) fn receive_tips(snapshot: &Snapshot) -> Result<BTreeSet<Oid>> {
          JOIN operations o ON o.id=t.operation_id AND o.repo_id=t.repo_id AND o.generation=t.generation \
          JOIN ref_updates u ON u.operation_id=o.id AND u.ordinal=t.ordinal AND u.new_oid=t.oid \
          WHERE t.repo_id={}::uuid AND t.generation<={} AND c.storage_epoch={} AND c.manifest=decode({},'hex') \
-         AND t.validator={RECEIVE_CLOSURE_VALIDATOR} LIMIT 4096;",
+         AND t.validator={RECEIVE_CLOSURE_VALIDATOR} LIMIT {};",
         text(&snapshot.id),
         snapshot.generation,
         snapshot.storage_epoch,
-        text(&catalog_manifest(snapshot.packs.iter()))
+        text(&catalog_manifest(snapshot.packs.iter())),
+        git_rs_core::MAX_REFS + 4096
     ))?;
     rows.lines()
         .map(|line| {

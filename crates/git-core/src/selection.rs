@@ -92,6 +92,10 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             return Err(invalid("excluded closure belongs to a different snapshot"));
         }
         let mut selection = ObjectSelection::empty(self)?;
+        // For a full clone or backup every visited ID is in the output.
+        // After the active-path check, membership already means complete.
+        // Incremental fetches also visit omitted IDs and need a separate set.
+        let full = excluded.is_none_or(ObjectSelection::is_empty);
         let mut complete = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let mut active = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let mut boundaries = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
@@ -114,7 +118,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             let (id, expected) = match frame {
                 Frame::Leave(id) => {
                     active.remove(&id);
-                    complete.insert(id, &self.control)?;
+                    if !full {
+                        complete.insert(id, &self.control)?;
+                    }
                     continue;
                 }
                 Frame::Enter { id, expected } => (id, expected),
@@ -125,7 +131,15 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             if expected.is_some_and(|expected| header.kind != expected) {
                 return Err(invalid("selected graph edge type mismatch"));
             }
-            if complete.contains(&id) {
+            if active.contains(&id) {
+                return Err(invalid("selected object graph cycle"));
+            }
+            let seen = if full {
+                selection.contains(&id)
+            } else {
+                complete.contains(&id)
+            };
+            if seen {
                 continue;
             }
             let omitted = excluded.is_some_and(|selection| selection.contains(&id));
@@ -135,9 +149,6 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             if omitted && matches!(header.kind, Kind::Tree | Kind::Blob) {
                 complete.insert(id, &self.control)?;
                 continue;
-            }
-            if active.contains(&id) {
-                return Err(invalid("selected object graph cycle"));
             }
             active.insert(id, &self.control)?;
             if !omitted {

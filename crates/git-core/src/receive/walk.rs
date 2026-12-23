@@ -136,13 +136,22 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             }
             return Ok(());
         }
-        let kind = if self.packed_complete.is_some() {
-            self.snapshot
-                .header(&root)?
-                .ok_or_else(|| invalid("missing packed receive root"))?
-                .kind
+        // An ordinary root needs a verified read to establish its type.
+        // Consume that same object on the first frame; never hold its bytes
+        // across the traversal of its children. Packed roots use headers.
+        let mut root_object = if self.packed_complete.is_none() {
+            Some(self.read(&root)?)
         } else {
-            self.read(&root)?.header().kind
+            None
+        };
+        let kind = match &root_object {
+            Some(object) => object.header().kind,
+            None => {
+                self.snapshot
+                    .header(&root)?
+                    .ok_or_else(|| invalid("missing packed receive root"))?
+                    .kind
+            }
         };
         if expected.is_some_and(|expected| expected != kind) {
             return Err(invalid("unexpected receive root object type"));
@@ -192,7 +201,13 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                     }
                     // Check type even if a different typed edge visited this ID.
                     // An OID-only visited fast path before this check is unsound.
-                    let object = self.read(&edge.id)?;
+                    let object = match root_object.take() {
+                        Some(object) => {
+                            debug_assert_eq!(edge.id, root);
+                            object
+                        }
+                        None => self.read(&edge.id)?,
+                    };
                     if object.header().kind != edge.kind {
                         return Err(invalid("receive graph edge type mismatch"));
                     }
@@ -229,10 +244,14 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                     {
                         continue;
                     }
-                    if let Some(prior) = prior
-                        && prior.contains(&edge.id)?
-                    {
-                        continue;
+                    if let Some(prior) = prior {
+                        let closed = match edge.kind {
+                            Kind::Blob => prior.contains_blob(&edge.id)?,
+                            _ => prior.contains(&edge.id)?,
+                        };
+                        if closed {
+                            continue;
+                        }
                     }
                     active.insert(edge.id, &snapshot.control)?;
                     stack.push(Frame::Leave(edge.id, edge.kind), &snapshot.control)?;

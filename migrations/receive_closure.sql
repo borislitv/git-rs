@@ -76,11 +76,13 @@ BEGIN
         ON CONFLICT (repo_id,oid) DO UPDATE SET
             operation_id=excluded.operation_id, ordinal=excluded.ordinal, generation=excluded.generation,
             validator=excluded.validator;
-    -- Historical forks can reuse recent targets even after ref deletion. Bound
-    -- both the working set and the SQL read independently of journal length.
+    -- A long branch can depend on its last proof to accept even one more
+    -- commit. Never evict that proof because unrelated refs were published.
+    -- Both oid columns are NOT NULL. The refs cap bounds the live targets,
+    -- and the generation index bounds the additional history we keep.
     DELETE FROM receive_tips WHERE repo_id=p_repo AND oid IN (
         SELECT oid FROM receive_tips WHERE repo_id=p_repo ORDER BY generation DESC,oid OFFSET 4096
-    );
+    ) AND oid NOT IN (SELECT oid FROM refs WHERE repo_id=p_repo);
 END $$;
 
 CREATE OR REPLACE FUNCTION receive_carry_tips(p_repo uuid,p_epoch bigint,p_before bytea,p_after bytea)
