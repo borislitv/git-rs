@@ -293,6 +293,24 @@ fn maintenance_carries_only_exact_bootstrap_proofs_and_confirms_the_whole_catalo
         let partial = format!("sha256({prefix}||int8send(1::bigint)||maintenance_manifest_entry({}))", entry(7));
         let full = format!("sha256({prefix}||int8send(2::bigint)||maintenance_manifest_entry({})||maintenance_manifest_entry({}))", entry(1), entry(7));
         let swap = |output: &str| format!("SELECT * FROM maintenance_swap({tuple},{hold},7,2,{input},{output},{});", entry(7));
+        let group = |selection: &[u8], output: &str| {
+            let hashes = selection.iter().map(|n| format!("repeat('{n}',40)")).collect::<Vec<_>>().join(",");
+            format!("SELECT * FROM maintenance_swap_group({tuple},{hold},7,2,{input},{output},{},ARRAY[{hashes}]::text[],true);", entry(7))
+        };
+        // These attempts must leave the same live job, both intents, and the
+        // bootstrap proof intact. The legacy call below must still succeed.
+        for selection in [
+            &[2][..],
+            &[2, 2],
+            &[2, 9],
+            &[1, 2, 3, 4, 5, 6],
+        ] {
+            rejected(&group(selection, &full));
+        }
+        let unverified = format!("sha256({prefix}||int8send(3::bigint)||maintenance_manifest_entry({})||maintenance_manifest_entry({})||maintenance_manifest_entry({}))", entry(1), entry(6), entry(7));
+        rejected(&group(&[2, 3, 4, 5], &unverified));
+        rejected(&group(&[2, 3, 4, 5, 6], &partial));
+        assert_eq!(metadata::sql("SELECT count(*) FROM full_object_packs;")?.trim(), "0");
         rejected(&swap(&partial));
         assert_eq!(markers()?.trim(), "p1\t2");
         assert_eq!(metadata::sql(&format!(

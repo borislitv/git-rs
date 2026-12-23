@@ -299,7 +299,11 @@ fn validate(
     }
     // Reuse must not erase historical semantic warnings. Packs from earlier
     // releases or packs that produced warnings remain on the bounded walk.
-    let closed_entries = validated.warnings().is_empty().then_some(count);
+    let evidence = if validated.warnings().is_empty() {
+        crate::metadata::ReceiveEvidence::Bootstrap { entries: count }
+    } else {
+        crate::metadata::ReceiveEvidence::None
+    };
     let mut ff_capacity = capacity.reservation(validated.fast_forward().len())?;
     let mut fast_forward = Vec::new();
     fast_forward.try_reserve_exact(validated.fast_forward().len())?;
@@ -336,7 +340,7 @@ fn validate(
             index,
         }),
         fast_forward,
-        closed_entries,
+        evidence,
         _capacity: ff_capacity,
     })
 }

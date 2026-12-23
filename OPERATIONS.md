@@ -539,8 +539,29 @@ publication rolls back, including refs, audit/journal, generation and earlier pa
 inserts in the same transaction. Previously committed staged upload intents remain
 available for fenced cleanup. Deduplicated `ON CONFLICT DO NOTHING` attachments
 and ref-only pushes do not consume a catalog slot. Final DB-clock lease checks
-still apply. Compaction deletes the old catalog before inserting its replacement,
+still apply. Compaction deletes the selected inputs before inserting their replacement,
 so a catalog at exactly 4096 can still be compacted.
+
+After draining old writers and running `migrate`, ordinary pushes can reuse
+[previously verified tips](docs/large-receive.md#later-ordinary-pushes).
+Check for `receive_tip_catalog`, `receive_tips`, `full_object_catalog` and
+`maintenance_swap_group` even on layout 3. Back up these source tables together
+with refs, operations and immutable pack/index objects. Never rebuild a proof
+by assigning the current epoch or digest to stale data. Prefer a coordinated
+roll-forward with the compatible worker and server.
+
+The eight-pack trigger queues a planning pass. A successful pass can leave
+several packs or find no eligible group. Check `maintenance_operations` and
+the catalog to distinguish a committed swap from a planning pass. Larger
+full-object catalogs combine up to eight similarly sized inputs at a time,
+with at most 8 GiB of pack data and 24 MiB of indexes per group. Small catalogs
+(up to 32 eligible packs, 4 MiB of data and 24 MiB of indexes) can merge in
+one pass if no single pack accounts for over half the data. An original
+validated bootstrap stays pinned. Unknown layouts need
+the legacy complete rewrite to avoid stranding delta bases. The worker preserves
+unreachable objects; compaction cannot reclaim history or replace backups.
+Track cumulative index bytes and pack count. Large single inputs, mixed delta
+layouts, active tree size and cold reads can still require operator planning.
 
 Retire older source migrators before upgrading. Run `git-rs migrate` with the
 updated binary even on schema v3: it

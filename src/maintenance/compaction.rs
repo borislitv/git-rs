@@ -1,4 +1,4 @@
-//! All-catalog compaction, not reachability collection. Build on a committed
+//! Physical pack compaction, including unreachable objects. Build on a committed
 //! reader hold, release that hold, then drain readers with the existing barrier.
 
 use super::{
@@ -11,39 +11,20 @@ use crate::{
     cache::Cache,
     cpu_jobs::{CpuJob, CpuJobs},
     invalid,
-    metadata::{self, Barrier, Pack, Snapshot, bytes, text},
+    metadata::{self, Barrier, Pack, Snapshot, bytes, catalog_manifest, text},
     object_source::{RangeStore, Source},
     process,
 };
 use git_rs_core::{CapacityBudget, Control, ReadLimits, SnapshotSession};
-use openssl::sha::Sha256;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(super) struct Input {
     pub generation: u64,
     pub epoch: u64,
     pub manifest: String,
-}
-
-fn manifest<'a>(packs: impl ExactSizeIterator<Item = &'a Pack>) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"git-rs/catalog/v1\0");
-    hash.update(&(packs.len() as u64).to_be_bytes());
-    for pack in packs {
-        for field in [
-            &pack.hash,
-            &pack.pack_key,
-            &pack.idx_key,
-            &pack.pack_digest,
-            &pack.idx_digest,
-        ] {
-            hash.update(&(field.len() as u64).to_be_bytes());
-            hash.update(field.as_bytes());
-        }
-        hash.update(&pack.pack_size.to_be_bytes());
-        hash.update(&pack.idx_size.to_be_bytes());
-    }
-    crate::protocol::hex(&hash.finish())
 }
 
 impl Input {
@@ -58,7 +39,7 @@ impl Input {
         Ok(Self {
             generation: snapshot.generation,
             epoch: snapshot.storage_epoch,
-            manifest: manifest(snapshot.packs.iter()),
+            manifest: catalog_manifest(snapshot.packs.iter()),
         })
     }
 
@@ -131,8 +112,74 @@ struct Built {
     output: String,
     plan: UploadPlan,
     input: Input,
+    replaced: Vec<String>,
+    full: bool,
     // Drop the provider and this LAST hold before waiting for exclusive access.
     source: Option<Arc<Source>>,
+}
+
+// Cold packs stop participating until enough peers accumulate. Never omit an
+// unknown layout: an old REF delta may depend on any other catalog entry.
+fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) -> Vec<usize> {
+    let candidates: Vec<_> = (0..packs.len())
+        .filter(|i| !bootstrap.contains(i))
+        .collect();
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let mut total = 0u64;
+    let mut index_total = 0u64;
+    let mut largest = 0;
+    let mut tiers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for &i in &candidates {
+        let pack = &packs[i];
+        if !full.contains(pack.hash.as_str()) {
+            // Legacy catalogs still require the original all-catalog builder
+            // and its hard output and object limits. A full rewrite upgrades
+            // layout evidence only if the resulting pack has no deltas.
+            return candidates;
+        }
+        total = total.saturating_add(pack.pack_size);
+        index_total = index_total.saturating_add(pack.idx_size);
+        // Keep sub-4 KiB pushes together, then increase by the fan-in.
+        // A wide first tier would rewrite its growing output on every batch.
+        largest = largest.max(pack.pack_size);
+        let tier = pack.pack_size.max(1).ilog2().saturating_sub(9) / 3;
+        tiers.entry(tier).or_default().push(i);
+    }
+    if total <= 4 << 20 && largest <= total / 2 && index_total <= 24 << 20 && candidates.len() <= 32
+    {
+        return candidates;
+    }
+    for mut tier in tiers.into_values() {
+        if tier.len() < 8 {
+            continue;
+        }
+        tier.sort_unstable_by_key(|&i| (packs[i].pack_size, packs[i].idx_size, i));
+        let mut bytes = 0u64;
+        let mut indexes = 0u64;
+        let mut group = Vec::new();
+        for i in tier {
+            // Each index entry costs at least 28 bytes. Stay below the
+            // million-object builder limit even when there are no duplicates.
+            if bytes.saturating_add(packs[i].pack_size) > 8 << 30 {
+                break;
+            }
+            if indexes.saturating_add(packs[i].idx_size) > 24 << 20 {
+                continue;
+            }
+            bytes += packs[i].pack_size;
+            indexes += packs[i].idx_size;
+            group.push(i);
+            if group.len() == 8 {
+                break;
+            }
+        }
+        if group.len() >= 2 {
+            return group;
+        }
+    }
+    Vec::new()
 }
 
 impl CpuJob for Build {
@@ -154,10 +201,20 @@ impl CpuJob for Build {
         )?;
         let snapshot =
             SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)?;
-        // A validated bootstrap is a self-contained, immutable closure. Keep
-        // it in place and compact all other packs, including unreachable IDs.
+        // Keep only verified independent physical representations in place.
         let objects = snapshot.catalog_objects_except(&self.retained)?;
-        let pack = self.plan.write(&snapshot, &objects, control, budget)?;
+        let (pack, full) = self
+            .plan
+            .write_with_layout(&snapshot, &objects, control, budget)?;
+        let replaced = self
+            .source
+            .snapshot
+            .packs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.retained.contains(i))
+            .map(|(_, p)| p.hash.clone())
+            .collect();
         let mut output: Vec<_> = self
             .retained
             .iter()
@@ -165,13 +222,15 @@ impl CpuJob for Build {
             .chain(std::iter::once(&pack))
             .collect();
         output.sort_unstable_by_key(|p| &p.hash);
-        let output = manifest(output.into_iter());
+        let output = catalog_manifest(output.into_iter());
         control.check()?;
         Ok(Built {
             pack,
             output,
             plan: self.plan,
             input: self.input,
+            replaced,
+            full,
             source: Some(self.source),
         })
     }
@@ -203,9 +262,18 @@ pub(super) fn run(
         return Ok(Outcome::Complete);
     }
     let input = Input::snapshot(&source.snapshot)?;
-    let retained = metadata::receive_closed_packs(&source.snapshot)?;
-    if source.snapshot.packs.len() <= retained.len() + 1 {
+    let bootstrap = metadata::receive_closed_packs(&source.snapshot)?;
+    let rows = metadata::sql(&format!(
+        "SELECT native_hash FROM full_object_catalog WHERE repo_id={}::uuid;",
+        text(&source.snapshot.id)
+    ))?;
+    let selected = select(&source.snapshot.packs, &bootstrap, &rows.lines().collect());
+    if selected.is_empty() {
         return Ok(Outcome::Complete);
+    }
+    let mut retained: BTreeSet<usize> = (0..source.snapshot.packs.len()).collect();
+    for i in selected {
+        retained.remove(&i);
     }
     let plan = UploadPlan::begin_for_job(store.clone(), &job)?;
     let mut built = admitted
@@ -241,7 +309,7 @@ pub(super) fn run(
     let pack = &built.pack;
     let output = &built.output;
     let query = format!(
-        "BEGIN; SET LOCAL synchronous_commit=on; SELECT * FROM maintenance_swap({},{}::uuid,{},{},{},{},{},{},{},{},{}); COMMIT;",
+        "BEGIN; SET LOCAL synchronous_commit=on; SELECT * FROM maintenance_swap_group({},{}::uuid,{},{},{},{},{},{},{},{},{},ARRAY[{}]::text[],{}); COMMIT;",
         job.args(),
         text(&barrier.id),
         built.input.args()?,
@@ -252,7 +320,14 @@ pub(super) fn run(
         text(&pack.pack_digest),
         text(&pack.idx_digest),
         pack.pack_size,
-        pack.idx_size
+        pack.idx_size,
+        built
+            .replaced
+            .iter()
+            .map(|hash| text(hash))
+            .collect::<Vec<_>>()
+            .join(","),
+        built.full
     );
     let published = match metadata::sql(&query) {
         Ok(row) => result(&row)?,
@@ -264,4 +339,80 @@ pub(super) fn run(
         ));
     }
     Ok(Outcome::Committed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(n: usize, pack_size: u64, idx_size: u64) -> Pack {
+        Pack {
+            hash: format!("{n:040x}"),
+            pack_key: format!("{n}.pack"),
+            idx_key: format!("{n}.idx"),
+            pack_digest: "a".repeat(64),
+            idx_digest: "b".repeat(64),
+            pack_size,
+            idx_size,
+        }
+    }
+
+    fn plan(packs: &[Pack]) -> Vec<usize> {
+        let full = packs.iter().map(|p| p.hash.as_str()).collect();
+        select(packs, &BTreeSet::new(), &full)
+    }
+
+    #[test]
+    fn selection_bounds_bytes_and_entries_and_leaves_bootstrap_alone() {
+        let mut packs: Vec<_> = (0..8).map(|i| pack(i, 2 << 30, 2 << 20)).collect();
+        assert_eq!(plan(&packs), [0, 1, 2, 3]);
+        for p in &mut packs {
+            p.idx_size = 8 << 20;
+        }
+        assert_eq!(plan(&packs), [0, 1, 2]);
+        packs.pop();
+        assert!(plan(&packs).is_empty());
+        // An unknown physical layout requires the complete legacy rewrite.
+        let full = packs[..6].iter().map(|p| p.hash.as_str()).collect();
+        assert_eq!(
+            select(&packs, &BTreeSet::from([0]), &full),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert!(select(&packs, &BTreeSet::from([6]), &full).is_empty());
+    }
+
+    #[test]
+    fn repeated_small_publications_bound_catalog_and_avoid_rewriting_cold_data() {
+        let mut packs = vec![pack(0, 1 << 30, 1 << 20)];
+        let mut rewritten = 0;
+        let mut next = 1;
+        for _ in 0..10_000 {
+            packs.push(pack(next, 8192, 2048));
+            next += 1;
+            while packs.len() >= 8 {
+                let selected = plan(&packs);
+                if selected.is_empty() {
+                    break;
+                }
+                assert!((2..=8).contains(&selected.len()) && !selected.contains(&0));
+                let size = selected.iter().map(|&i| packs[i].pack_size).sum();
+                let index = selected.iter().map(|&i| packs[i].idx_size).sum();
+                rewritten += size;
+                let mut selected = selected;
+                selected.sort_unstable();
+                for i in selected.into_iter().rev() {
+                    packs.remove(i);
+                }
+                packs.push(pack(next, size, index));
+                next += 1;
+            }
+            assert!(packs.len() < 40);
+        }
+        assert_eq!(packs[0].pack_key, "0.pack");
+        assert_eq!(
+            packs[1..].iter().map(|p| p.pack_size).sum::<u64>(),
+            10_000 * 8192
+        );
+        assert!(rewritten <= 5 * 10_000 * 8192);
+    }
 }

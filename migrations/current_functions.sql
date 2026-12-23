@@ -337,9 +337,10 @@ DROP TRIGGER IF EXISTS maintenance_results_nonreuse ON maintenance_job_results;
 CREATE TRIGGER maintenance_results_nonreuse BEFORE UPDATE OR DELETE ON maintenance_job_results
     FOR EACH ROW EXECUTE FUNCTION maintenance_journal_identity();
 
-CREATE OR REPLACE FUNCTION maintenance_swap(p_owner text,p_campaign uuid,p_fence bigint,p_job uuid,p_token uuid,p_attempt bigint,
+CREATE OR REPLACE FUNCTION maintenance_swap_group(p_owner text,p_campaign uuid,p_fence bigint,p_job uuid,p_token uuid,p_attempt bigint,
     p_barrier uuid,p_generation bigint,p_epoch bigint,p_input bytea,p_output bytea,
-    p_hash text,p_pack text,p_idx text,p_pack_digest text,p_idx_digest text,p_pack_size bigint,p_idx_size bigint)
+    p_hash text,p_pack text,p_idx text,p_pack_digest text,p_idx_digest text,p_pack_size bigint,p_idx_size bigint,
+    p_replace text[],p_full boolean)
 RETURNS TABLE(generation bigint,epoch bigint) LANGUAGE plpgsql AS $$
 DECLARE j maintenance_jobs%ROWTYPE; r repositories%ROWTYPE; retained text[];
 BEGIN
@@ -357,6 +358,12 @@ BEGIN
            AND object_key IN(p_pack,p_idx) AND state='uploaded' AND retired_at IS NULL)<>2
        OR EXISTS(SELECT 1 FROM retired_objects WHERE object_key IN(p_pack,p_idx))
     THEN RAISE EXCEPTION 'compaction output intent invalid'; END IF;
+    IF p_replace IS NOT NULL AND (
+        cardinality(p_replace)<2 OR cardinality(p_replace)<>(
+            SELECT count(*) FROM packs p WHERE p.repo_id=r.id AND p.native_hash=ANY(p_replace))
+        OR EXISTS(SELECT 1 FROM receive_closed_catalog c WHERE c.repo_id=r.id
+            AND c.storage_epoch=p_epoch AND c.validator=1 AND c.native_hash=ANY(p_replace))
+    ) THEN RAISE EXCEPTION 'invalid compaction selection'; END IF;
     UPDATE repositories SET generation=repositories.generation+1,storage_epoch=storage_epoch+1
         WHERE id=r.id RETURNING * INTO r;
     -- Keep the original warning-free bootstrap intact. Rebind only exact live
@@ -367,6 +374,15 @@ BEGIN
         WHERE v.repo_id=r.id AND v.storage_epoch=p_epoch AND v.validator=1 AND c.pack_key=v.pack_key
         RETURNING c.pack_key
     ) SELECT ARRAY(SELECT pack_key FROM kept) INTO retained;
+    IF p_replace IS NOT NULL THEN
+        -- Only a known full-object pack or the original closed bootstrap may
+        -- survive outside the selection. Never strand an unverified REF chain.
+        retained:=retained || ARRAY(SELECT p.pack_key FROM full_object_catalog p
+            WHERE p.repo_id=r.id AND p.native_hash<>ALL(p_replace));
+        IF EXISTS(SELECT 1 FROM packs p WHERE p.repo_id=r.id
+            AND p.pack_key<>ALL(retained) AND p.native_hash<>ALL(p_replace))
+        THEN RAISE EXCEPTION 'unverified retained pack'; END IF;
+    END IF;
     INSERT INTO retired_objects(repo_id,object_key,retired_epoch,retirement_operation,reason)
         SELECT p.repo_id,k.object_key,r.storage_epoch,p_token,'compaction'
         FROM packs p CROSS JOIN LATERAL (VALUES(p.pack_key),(p.idx_key)) k(object_key)
@@ -378,6 +394,8 @@ BEGIN
     IF maintenance_catalog_manifest(r.id) IS DISTINCT FROM p_output THEN
         RAISE EXCEPTION 'compaction output manifest mismatch';
     END IF;
+    IF p_full THEN PERFORM record_full_pack(r.id,p_token,p_pack); END IF;
+    PERFORM receive_carry_tips(r.id,p_epoch,p_input,p_output);
     INSERT INTO maintenance_operations(operation_id,job_id,claim_generation,leader_fence,input_generation,input_epoch,
         input_manifest,output_manifest,result_generation,result_epoch)
         VALUES(p_token,p_job,p_attempt,p_fence,p_generation,p_epoch,p_input,p_output,r.generation,r.storage_epoch);
@@ -389,6 +407,16 @@ BEGIN
     PERFORM maintenance_finish(p_owner,p_campaign,p_fence,p_job,p_token,p_attempt,'succeeded');
     RETURN QUERY SELECT r.generation,r.storage_epoch;
 END $$;
+
+-- Existing jobs and administrative callers retain the original all-catalog interface.
+CREATE OR REPLACE FUNCTION maintenance_swap(p_owner text,p_campaign uuid,p_fence bigint,p_job uuid,p_token uuid,p_attempt bigint,
+    p_barrier uuid,p_generation bigint,p_epoch bigint,p_input bytea,p_output bytea,
+    p_hash text,p_pack text,p_idx text,p_pack_digest text,p_idx_digest text,p_pack_size bigint,p_idx_size bigint)
+RETURNS TABLE(generation bigint,epoch bigint) LANGUAGE sql AS $$
+    SELECT * FROM maintenance_swap_group(p_owner,p_campaign,p_fence,p_job,p_token,p_attempt,
+        p_barrier,p_generation,p_epoch,p_input,p_output,p_hash,p_pack,p_idx,p_pack_digest,
+        p_idx_digest,p_pack_size,p_idx_size,NULL,false)
+$$;
 
 CREATE OR REPLACE FUNCTION maintenance_inspect(p_owner text,p_campaign uuid,p_fence bigint,p_job uuid,p_token uuid,p_attempt bigint,
     p_barrier uuid,p_generation bigint,p_epoch bigint,p_manifest bytea,p_batch integer)
@@ -411,6 +439,7 @@ BEGIN
         UPDATE repositories SET generation=repositories.generation+1,storage_epoch=storage_epoch+1
             WHERE id=r.id RETURNING * INTO r;
         -- Only private intents are retired; every live catalog byte is unchanged.
+        PERFORM receive_carry_tips(r.id,p_epoch,p_manifest,p_manifest);
         -- An out-of-epoch row must never become eligible by reaching its epoch.
         DELETE FROM receive_closed_packs c USING packs p
         WHERE p.repo_id=r.id AND p.pack_key=c.pack_key AND c.storage_epoch<>p_epoch;

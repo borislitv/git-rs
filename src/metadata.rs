@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 #[path = "metadata_warm.rs"]
 pub(crate) mod warm;
 
-// Bump when the semantics needed to reuse a whole bootstrap closure change.
+// Bump when the semantics of bootstrap or ordinary receive closure change.
 const RECEIVE_CLOSURE_VALIDATOR: u32 = 1;
 
 #[derive(Clone, Debug)]
@@ -304,7 +304,7 @@ fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>)
     let authorized = authorized_repository(slug, principal, write);
     let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;"
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash COLLATE \"C\"; COMMIT;"
     )
 }
 
@@ -501,12 +501,19 @@ pub fn publish(
         commands,
         fast_forward,
         packs,
-        None,
+        ReceiveEvidence::None,
     )
 }
 
-/// Only receive supplies the entry count, after the exact self-contained pack's
-/// physical inventory and complete typed closure both succeeded.
+/// Only the receive validator supplies evidence. An ordinary pack contains
+/// full entries, but its typed closure can span multiple immutable packs.
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiveEvidence {
+    None,
+    Normalized { warning_free: bool },
+    Bootstrap { entries: usize },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_receive(
     snapshot: &Snapshot,
@@ -516,9 +523,9 @@ pub(crate) fn publish_receive(
     commands: &[Update],
     fast_forward: &[bool],
     packs: &[Pack],
-    closed_entries: Option<usize>,
+    evidence: ReceiveEvidence,
 ) -> Result<u64> {
-    if closed_entries.is_some() && packs.len() != 1 {
+    if matches!(evidence, ReceiveEvidence::Bootstrap { .. }) && packs.len() != 1 {
         return Err(invalid(
             "receive closure requires exactly one validated pack",
         ));
@@ -568,11 +575,28 @@ pub(crate) fn publish_receive(
     }
     transaction.push_str("]::boolean[]);");
     let call_end = transaction.len();
+    if matches!(evidence, ReceiveEvidence::Normalized { .. }) {
+        write!(
+            transaction,
+            "SELECT receive_prepare_tips({}::uuid,{});",
+            text(&snapshot.id),
+            snapshot.storage_epoch
+        )?;
+    }
     for pack in packs {
         transaction.push_str(&format!(
             "INSERT INTO packs(repo_id,operation_id,native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size,generation) VALUES({}::uuid,{}::uuid,{},{},{},{},{},{},{},(SELECT generation FROM repositories WHERE id={}::uuid)) ON CONFLICT(repo_id,native_hash) DO NOTHING;",
              text(&snapshot.id), text(operation), text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size, text(&snapshot.id)));
-        if let Some(entries) = closed_entries {
+        if matches!(evidence, ReceiveEvidence::Normalized { .. }) {
+            write!(
+                transaction,
+                "SELECT record_full_pack({}::uuid,{}::uuid,{});",
+                text(&snapshot.id),
+                text(operation),
+                text(&pack.pack_key)
+            )?;
+        }
+        if let ReceiveEvidence::Bootstrap { entries } = evidence {
             // Never certify a different catalog row that won a native-hash
             // conflict, even if this request fully validated its own input.
             write!(
@@ -597,6 +621,20 @@ pub(crate) fn publish_receive(
                 pack.idx_size,
             )?;
         }
+    }
+    if let ReceiveEvidence::Normalized { warning_free } = evidence {
+        let validator = if warning_free && commands.iter().any(|command| command.new != Oid::ZERO) {
+            RECEIVE_CLOSURE_VALIDATOR.to_string()
+        } else {
+            "NULL".to_owned()
+        };
+        write!(
+            transaction,
+            "SELECT receive_record_tips({}::uuid,{}::uuid,{},{validator});",
+            text(&snapshot.id),
+            text(operation),
+            snapshot.storage_epoch
+        )?;
     }
     transaction.push_str(&format!(
         "DELETE FROM staged_objects s USING packs p WHERE s.repo_id=p.repo_id AND s.repo_id={}::uuid AND (s.object_key=p.pack_key OR s.object_key=p.idx_key); \
@@ -624,6 +662,52 @@ pub(crate) fn publish_receive(
             Ok(confirmed.trim().parse()?)
         }
     }
+}
+
+/// Same length-framed, native-hash ordered bytes as maintenance_catalog_manifest.
+pub(crate) fn catalog_manifest<'a>(packs: impl ExactSizeIterator<Item = &'a Pack>) -> String {
+    let mut hash = openssl::sha::Sha256::new();
+    hash.update(b"git-rs/catalog/v1\0");
+    hash.update(&(packs.len() as u64).to_be_bytes());
+    for pack in packs {
+        for field in [
+            &pack.hash,
+            &pack.pack_key,
+            &pack.idx_key,
+            &pack.pack_digest,
+            &pack.idx_digest,
+        ] {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(&pack.pack_size.to_be_bytes());
+        hash.update(&pack.idx_size.to_be_bytes());
+    }
+    hex(&hash.finish())
+}
+
+pub(crate) fn receive_tips(snapshot: &Snapshot) -> Result<BTreeSet<Oid>> {
+    if snapshot.packs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows = sql(&format!(
+        "SELECT encode(t.oid,'hex') FROM receive_tips t \
+         JOIN receive_tip_catalog c ON c.repo_id=t.repo_id \
+         JOIN operations o ON o.id=t.operation_id AND o.repo_id=t.repo_id AND o.generation=t.generation \
+         JOIN ref_updates u ON u.operation_id=o.id AND u.ordinal=t.ordinal AND u.new_oid=t.oid \
+         WHERE t.repo_id={}::uuid AND t.generation<={} AND c.storage_epoch={} AND c.manifest=decode({},'hex') \
+         AND t.validator={RECEIVE_CLOSURE_VALIDATOR} LIMIT 4096;",
+        text(&snapshot.id),
+        snapshot.generation,
+        snapshot.storage_epoch,
+        text(&catalog_manifest(snapshot.packs.iter()))
+    ))?;
+    rows.lines()
+        .map(|line| {
+            process::check_operation()?;
+            Oid::parse(line.as_bytes())
+        })
+        .collect()
 }
 
 /// The marker and exact current pack/operation tuple must match; identity is

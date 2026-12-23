@@ -295,7 +295,7 @@ fn noop(
 struct ValidatedPack {
     pack: Option<PackBytes>,
     fast_forward: Vec<bool>,
-    closed_entries: Option<usize>,
+    evidence: metadata::ReceiveEvidence,
     _capacity: CapacityReservation,
 }
 
@@ -502,6 +502,7 @@ impl RefSnapshot for Snapshot {
 struct ReceiveHistory<'a> {
     old: &'a SnapshotSession<RangePackSet<RangeStore>>,
     packs: std::collections::BTreeSet<usize>,
+    tips: std::collections::BTreeSet<Oid>,
 }
 
 impl PriorClosure for ReceiveHistory<'_> {
@@ -510,6 +511,11 @@ impl PriorClosure for ReceiveHistory<'_> {
     }
 
     fn contains(&self, id: &gix::hash::oid) -> Result<bool> {
+        if !self.tips.is_empty() && self.tips.contains(&oid(id.to_owned())?) {
+            // The combined provider might have served an incoming duplicate.
+            // Require the boundary to exist in the held, authenticated source.
+            return self.old.in_authenticated_pack(id, |_| true);
+        }
         if self.packs.is_empty() {
             return Ok(false);
         }
@@ -595,6 +601,7 @@ fn validate(
     let history = ReceiveHistory {
         old: &old,
         packs: metadata::receive_closed_packs(&session.snapshot)?,
+        tips: metadata::receive_tips(&session.snapshot)?,
     };
     let validated = metrics::measure(Metric::Phase(Phase::Graph), || {
         git_rs_core::receive::ReceiveSession::new(snapshot, ReceiveLimits::default())?
@@ -608,6 +615,7 @@ fn validate(
     ff_capacity.resize(fast_forward.capacity())?;
     fast_forward.extend_from_slice(validated.fast_forward());
     let incoming = validated.incoming_objects();
+    let warning_free = validated.warnings().is_empty();
     validated.check()?;
     drop(validated);
     drop(normalized);
@@ -626,7 +634,7 @@ fn validate(
     Ok(ValidatedPack {
         pack,
         fast_forward,
-        closed_entries: None,
+        evidence: metadata::ReceiveEvidence::Normalized { warning_free },
         _capacity: ff_capacity,
     })
 }
@@ -728,7 +736,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                 prepared.commands.updates(),
                 &files.fast_forward,
                 &packs,
-                files.closed_entries,
+                files.evidence,
             )
         })?;
         stage.complete();

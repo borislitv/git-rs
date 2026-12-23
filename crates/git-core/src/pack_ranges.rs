@@ -1669,7 +1669,7 @@ impl<S: PackSource> RangePackSet<S> {
 }
 
 impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
-    /// Only self-contained full/OFS bootstraps may be retained. Do not copy
+    /// Only full-object packs or self-contained full/OFS bootstraps may be retained. Do not copy
     /// their OIDs into a replacement: its hash may sort on either side of the
     /// bootstrap, changing which physical base a new REF delta resolves to.
     pub(crate) fn retained_copy(

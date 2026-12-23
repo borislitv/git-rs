@@ -138,7 +138,7 @@ ordinary bounded walk; schema migration alone does not certify an existing pack.
 Retirement removes the marker. A stale epoch or validator never proves closure.
 Under an exclusive barrier, orphan cleanup and compaction carry forward only
 the exact, still-live publication into the new epoch. Compaction retains that
-immutable bootstrap pack and combines the other packs; the replacement receives
+immutable bootstrap pack and combines eligible groups; the replacement receives
 no proof. Its journal covers the entire resulting catalog. Objects already
 present in the retained pack are omitted from the replacement. If changing
 the selected copy would require an out-of-budget decode or increase the cost
@@ -146,6 +146,26 @@ of a shared base across retained packs, the swap fails closed.
 Keep the baseline guards unchanged even when published closure can reduce the
 amount of work. This is source metadata, not a derived cache or a
 dependency on a blame warmer.
+
+An ordinary warning-free receive also records its distinct new targets in the
+publication transaction. The 4096 most recent targets (OID breaks ties) are
+bound to their journal entries, validator version, storage epoch and the exact
+ordered catalog manifest. A later push checks the held manifest and authenticates
+the pack containing the boundary object before pruning its descendants. It
+relies on continued availability of immutable objects in the rest of the catalog;
+it does not re-read every ancestor pack or serve as a storage integrity scan.
+Continue independent pack and index verification. The original fast-forward
+walk, incoming entry validation, ACL and expected-ref checks still apply.
+If the evidence is absent the bounded graph walk must complete. A tree with
+many live objects or a long interval since a known tip can still hit that limit.
+
+Layout evidence is separate: ordinary normalized packs contain full entries,
+even when their commits depend on earlier packs. Maintenance can keep such a
+pack unchanged while writing a disjoint replacement for a different group.
+The SQL swap checks the exact input and output manifests and retains only
+validated bootstrap or full-object layouts outside the selected hashes.
+Only object-preserving transitions can carry tip evidence forward. Truncation
+removes the original journal entries and their tip evidence.
 
 ### Re-importing older repositories
 

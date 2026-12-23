@@ -768,6 +768,8 @@ def bootstrap_publication(f, commit_gateway, gateway):
     assert f.sql("SELECT count(*) FROM git_rs.packs") == "2"
     assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
     assert closure() == "4|t", "ordinary push must not create or invalidate the bootstrap proof"
+    assert f.sql("SELECT encode(oid,'hex') FROM git_rs.receive_tips") == tip.decode()
+    assert f.sql("SELECT count(*) FROM git_rs.full_object_catalog") == "1"
     f.stop("closure-baseline")
     f.results["bootstrap_closure_commit_rollback_confirmation_and_restart"] = True
     f.results["multipart_bootstrap_pack_readback_and_failed_upload_intents"] = True
@@ -1007,6 +1009,50 @@ def streaming_bootstrap(f, gateway):
         f.stop("staging")
 
 
+def incremental_history(f):
+    """Cross the baseline graph bound through ordinary, independently checked pushes."""
+    slug = "team/incremental"
+    f.cli("create", slug, "alice")
+    source = f.base / "incremental-source"
+    f.git(f.base, "init", "-b", "main", source)
+    stream = bytearray()
+    for i in range(34_000):
+        blob = f"synthetic {i:06d}\n".encode()
+        stream.extend(b"commit refs/heads/main\n"
+                      b"committer Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                      b"data 7\nfixture\nM 100644 inline file\n")
+        stream.extend(f"data {len(blob)}\n".encode() + blob + b"\n\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/incremental')"
+    assert len(f.git(source, "rev-list", "--objects", "HEAD").stdout.splitlines()) == 102_000
+    _, port = f.start("incremental-writer")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    for delta in (23_000, 12_000, 1):
+        f.git(source, "push", url, f"HEAD~{delta}:refs/heads/main")
+    assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id={repo}") == "3"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "3"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_closed_catalog WHERE repo_id={repo}") == "0"
+    f.stop("incremental-writer")
+    _, port = f.start("incremental-cold")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    # One new commit still crosses 100,000 objects without a valid proof.
+    # Invalidate the whole set, check atomic failure, then restore exact bytes.
+    before = f.git(source, "ls-remote", "--refs", url).stdout
+    saved = f.sql(f"SELECT encode(manifest,'hex') FROM git_rs.receive_tip_catalog WHERE repo_id={repo}")
+    f.sql(f"UPDATE git_rs.receive_tip_catalog SET manifest=decode(repeat('00',32),'hex') WHERE repo_id={repo}")
+    failed = f.git(source, "push", url, "main", ok=False)
+    assert failed.returncode and f.git(source, "ls-remote", "--refs", url).stdout == before
+    assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "3"
+    f.sql(f"UPDATE git_rs.receive_tip_catalog SET manifest=decode('{saved}','hex') WHERE repo_id={repo}")
+    f.git(source, "push", url, "main")
+    restored = f.base / "incremental-restored.git"
+    f.git(source, "clone", "--mirror", url, restored)
+    f.git(restored, "fsck", "--strict", "--full")
+    assert f.git(restored, "rev-parse", "HEAD").stdout == f.git(source, "rev-parse", "HEAD").stdout
+    f.stop("incremental-cold")
+    f.results["ordinary_receive_over_baseline"] = True
+
+
 def large_bootstrap(f, helper):
     """Real upload of a native repack above the baseline object-count limit."""
     f.cli("create", "team/bootstrap", "alice")
@@ -1128,6 +1174,7 @@ def run(args):
             exercise(f, helper, gateway, commit_gateway, cache_outage)
             if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
                 large_bootstrap(f, helper)
+                incremental_history(f)
             f.results["status"] = "passed"
         finally:
             close_gateways(cache_outage, commit_gateway, gateway)

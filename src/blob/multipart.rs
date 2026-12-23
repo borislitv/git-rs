@@ -273,6 +273,17 @@ impl UploadPlan {
         control: &Control,
         budget: &CapacityBudget,
     ) -> Result<Pack> {
+        self.write_with_layout(source, selection, control, budget)
+            .map(|(pack, _)| pack)
+    }
+
+    pub(crate) fn write_with_layout<P: VerifiedObjectProvider>(
+        &self,
+        source: &SnapshotSession<P>,
+        selection: &ObjectSelection,
+        control: &Control,
+        budget: &CapacityBudget,
+    ) -> Result<(Pack, bool)> {
         let mut output =
             Multipart::new(self.store.clone(), &self.pack_key, control.clone(), budget)?;
         let mut manifest = source.write_pack(
@@ -315,7 +326,7 @@ impl UploadPlan {
             control,
             budget,
         )?;
-        Ok(pack)
+        Ok((pack, manifest.all_entries_full()))
     }
 
     /// Called by the non-CPU publication owner. Planned evidence is deliberately

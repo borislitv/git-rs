@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import time
@@ -222,6 +223,70 @@ def multipart_faults(f):
                 raise BaseExceptionGroup("Multipart fixture cleanup failed", failures)
 
 
+def partial_swap(f):
+    """Keep the original large pack byte-for-byte, including through a cold clone."""
+    slug = "maintenance/tiers"
+    f.cli("create", slug, "alice")
+    source = f.base / "tiers"
+    f.git(f.base, "init", "--initial-branch=main", source)
+    _, port = f.start("tiers-publisher")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    (source / "cold").write_bytes(random.Random(99).randbytes(5 << 20))
+    (source / "shared").write_text("duplicate across selected and retained packs\n")
+    f.git(source, "add", ".")
+    f.git(source, "commit", "-qm", "Cold base")
+    f.git(source, "push", url, "main")
+    repo = f.sql(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+    cold = f"SELECT pack_key,idx_key,pack_digest,idx_digest FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size>4194304"
+    initial = f.sql(cold)
+    assert initial and len(initial.splitlines()) == 1
+    for ordinal in range(7):
+        (source / "hot").write_text(f"small update {ordinal}\n")
+        f.git(source, "add", ".")
+        f.git(source, "commit", "-qm", f"Update {ordinal}")
+        f.git(source, "push", url, "main")
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    hidden = command(["git", "-C", source, "hash-object", "-w", "--stdin"], env=f.env,
+                     data=b"unreachable object in a selected pack\n").stdout.strip()
+    shared = f.git(source, "rev-parse", "HEAD:shared").stdout.strip()
+    pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env,
+                   data=hidden + b"\n" + shared + b"\n").stdout
+    assert b"ok refs/heads/carrier" in raw_push(port, tip, [b"refs/heads/carrier"], pack=pack, slug=slug)
+    count = f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'"
+    assert f.sql(count) == "9"
+    before = f.git(source, "ls-remote", url).stdout
+    f.stop("tiers-publisher")
+    f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE repo_id='{repo}' AND kind='compact' "
+          f"AND payload=convert_to((SELECT generation::text FROM git_rs.repositories WHERE id='{repo}'),'UTF8')")
+    process, _ = worker(f, "tier-worker")
+    try:
+        until(lambda: f.sql(count) == "2", "partial compaction")
+    finally:
+        stop(process)
+    assert f.sql(cold) == initial
+    assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id='{repo}'") == "2"
+    assert f.sql(f"SELECT count(*) FROM git_rs.retired_objects WHERE repo_id='{repo}' AND reason='compaction'") == "16"
+    assert f.sql(f"SET search_path=git_rs,pg_catalog; SELECT count(*) FROM git_rs.receive_tips t JOIN git_rs.receive_tip_catalog c USING(repo_id) "
+                 f"JOIN git_rs.repositories r ON r.id=t.repo_id WHERE r.id='{repo}' AND r.storage_epoch=c.storage_epoch "
+                 f"AND c.manifest=git_rs.maintenance_catalog_manifest(r.id)") == "8"
+    hot = f.sql(f"SELECT pack_key,idx_key FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size<=4194304")
+    pack_key, idx_key = hot.split("|")
+    for key, suffix in ((pack_key, "pack"), (idx_key, "idx")):
+        (source / f"retained.{suffix}").write_bytes(f.s3("GET", key).stdout)
+    inventory = f.git(source, "verify-pack", "-v", source / "retained.idx").stdout
+    assert hidden in inventory and shared not in inventory
+    _, port = f.start("tiers-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    assert f.git(source, "ls-remote", url).stdout == before
+    mirror = f.base / "tiers-mirror.git"
+    f.git(source, "clone", "--mirror", url, mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    f.git(source, "commit", "--allow-empty", "-qm", "After swap")
+    f.git(source, "push", url, "main")
+    f.stop("tiers-reader")
+    f.results["partial_swap_cold_pack_and_unreachable_object"] = True
+
+
 def exercise(f):
     f.cli("migrate")
     slug = "maintenance/source"
@@ -362,6 +427,7 @@ def exercise(f):
     assert set(f.sql(jobs).splitlines()) == before | {receipt[0]}, "lost or duplicated durable receipt"
     f.results["requester_wait_does_not_cancel_durable_job"] = True
     multipart_faults(f)
+    partial_swap(f)
 
 
 def main():

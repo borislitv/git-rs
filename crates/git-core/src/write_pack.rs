@@ -29,12 +29,18 @@ impl Default for PackWriteLimits {
 pub struct PackManifest {
     pub pack_hash: ObjectId,
     pub pack_bytes: u64,
+    has_deltas: bool,
     entries: ChargedVec<(ObjectId, u32, u64)>,
     budget: CapacityBudget,
     control: Control,
 }
 
 impl PackManifest {
+    /// Full entries have no physical base dependency on the rest of the catalog.
+    pub fn all_entries_full(&self) -> bool {
+        !self.has_deltas
+    }
+
     pub fn object_count(&self) -> usize {
         self.entries.as_slice().len()
     }
@@ -120,6 +126,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.deflate)?;
         let mut compressor =
             gix_zlib::stream::deflate::Compress::new(gix_zlib::Compression::default());
+        let mut has_deltas = false;
         for id in objects.iter() {
             self.control.check()?;
             let start = output.inner.bytes;
@@ -137,6 +144,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 // this snapshot need not have used the current writer's limits.
                 packed.validate_transfer(self.limits)?;
                 let header = if let Some(base_id) = packed.base {
+                    has_deltas = true;
                     // REF bases may occur later in the output. This is a complete
                     // pack, not a thin pack referring to client-local objects.
                     gix_pack::data::entry::Header::RefDelta { base_id }
@@ -181,6 +189,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         Ok(PackManifest {
             pack_hash,
             pack_bytes,
+            has_deltas,
             entries,
             budget: self.capacity.clone(),
             control: self.control.clone(),
