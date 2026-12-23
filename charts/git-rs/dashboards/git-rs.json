@@ -94,6 +94,7 @@
     },
     {
       "id": 10, "type": "timeseries", "title": "Maintenance outcomes · last 15 min",
+      "description": "Completed includes planning passes with no swap. Failed includes retryable attempts. Check maintenance_operations for committed swaps.",
       "gridPos": {"x": 12, "y": 21, "w": 12, "h": 7},
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "targets": [

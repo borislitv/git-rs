@@ -552,6 +552,14 @@ catalog and the underlying proof tables. Never rebuild a proof by assigning
 the current epoch or digest to stale data. Prefer a coordinated roll-forward
 with the compatible worker and server.
 
+The migration revokes `PUBLIC EXECUTE` on the five new publication functions.
+The usual schema owner retains access. For separate SQL logins, check the
+intended grants on the new tables and views and grant execution explicitly:
+`receive_prepare_tips` and `receive_record_tips` for serving, `maintenance_swap_group`
+and `receive_carry_tips` for maintenance, and `record_full_pack` for both and
+for the truncation command. These functions run with the caller's privileges.
+The dedicated read-only warmer needs none of these grants.
+
 The eight-pack trigger queues a planning pass. A successful pass can leave
 several packs or find no eligible group. Check `maintenance_operations` and
 the catalog to distinguish a committed swap from a planning pass. Larger
@@ -567,6 +575,12 @@ the legacy complete rewrite to avoid stranding delta bases. The worker preserves
 unreachable objects; compaction cannot reclaim history or replace backups.
 Track cumulative index bytes and pack count. Large single inputs, mixed delta
 layouts, active tree size and cold reads can still require operator planning.
+Before enabling maintenance on an existing installation, rehearse a full
+rewrite of a restored copy if any unpinned layout is unknown. That path
+still has a 1,000,000-object builder limit and a 12 GiB output pack limit.
+Count unreachable objects as well as reachable ones. Leave room for new
+packs and indexes while the worker runs. An over-limit legacy rewrite
+cannot be fixed by retrying the same job.
 
 Retire older source migrators before upgrading. Run `git-rs migrate` with the
 updated binary even on schema v3: it
@@ -700,6 +714,11 @@ journal. If the retained graph exceeds the ordinary walk budget, even a small
 push can fail after a successful clone. To remove an obsolete branch, delete
 its ref. Normal compaction preserves validated tips.
 
+Truncation records the replacement layout only when the writer emitted full
+objects throughout. This lets maintenance combine later packs without
+rewriting a large independent replacement. A replacement with deltas still
+requires the legacy complete rewrite and can exceed its one-million-object limit.
+
 Allow memory for `GIT_RS_CACHE_BYTES` in addition to the job budget. The backup and rewrite
 share one source cache. Disabling it can cause a separate storage request for each object
 header during selection. The new pack and index are always read back independently.
@@ -802,7 +821,9 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   The entry size limit is 8 MiB for `baseline-v1` and half the configured capacity
   clamped to 8–128 MiB for `large-v1`. Total admission still applies. Metadata, buffer
   capacity, in-flight fills and evicted reader pins are charged in bytes without 4 KiB
-  rounding. There are at most 256 lookup slots; invalidation drops
+  rounding. The lookup table targets one slot per 4 KiB of configured
+  capacity, clamped to 256–16,384 slots. It can fall back to 256 slots
+  on allocation failure. At most 256 shared fills run at once. Invalidation drops
   lookups without refunding pinned readers or allowing a crossed fill to reinstall itself.
   Accounting excludes allocator/kernel/TLS/runtime overhead and is not total pod RSS.
 - Four admitted transports share one CPU runtime, default one worker/no queue. Raising
