@@ -304,7 +304,16 @@ fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>)
     let authorized = authorized_repository(slug, principal, write);
     let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash COLLATE \"C\"; COMMIT;"
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; {} COMMIT;",
+        snapshot_contents(&repo)
+    )
+}
+
+// Lookup takes the first physical copy of an object. Preserve the database's
+// original order for serving and use that same order to plan replacements.
+fn snapshot_contents(repo: &str) -> String {
+    format!(
+        "SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash;"
     )
 }
 
@@ -477,7 +486,8 @@ pub(crate) fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> 
         text(&lease.id)
     );
     let query = format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash COLLATE \"C\"; COMMIT;"
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; {} COMMIT;",
+        snapshot_contents(&repo)
     );
     read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None)?
         .ok_or_else(|| invalid("held maintenance source unavailable"))
@@ -664,8 +674,14 @@ pub(crate) fn publish_receive(
     }
 }
 
-/// Same length-framed, native-hash ordered bytes as maintenance_catalog_manifest.
-pub(crate) fn catalog_manifest<'a>(packs: impl ExactSizeIterator<Item = &'a Pack>) -> String {
+/// Match maintenance_catalog_manifest's bytewise order without changing
+/// the physical ordinals used for reads and duplicate selection.
+pub(crate) fn catalog_manifest<'a>(packs: impl IntoIterator<Item = &'a Pack>) -> Result<String> {
+    let mut packs: Vec<_> = packs.into_iter().collect();
+    packs.sort_unstable_by_key(|p| &p.hash);
+    if packs.windows(2).any(|pair| pair[0].hash == pair[1].hash) {
+        return Err(invalid("duplicate native hash in catalog manifest"));
+    }
     let mut hash = openssl::sha::Sha256::new();
     hash.update(b"git-rs/catalog/v1\0");
     hash.update(&(packs.len() as u64).to_be_bytes());
@@ -683,7 +699,7 @@ pub(crate) fn catalog_manifest<'a>(packs: impl ExactSizeIterator<Item = &'a Pack
         hash.update(&pack.pack_size.to_be_bytes());
         hash.update(&pack.idx_size.to_be_bytes());
     }
-    hex(&hash.finish())
+    Ok(hex(&hash.finish()))
 }
 
 pub(crate) fn receive_tips(snapshot: &Snapshot) -> Result<BTreeSet<Oid>> {
@@ -700,7 +716,7 @@ pub(crate) fn receive_tips(snapshot: &Snapshot) -> Result<BTreeSet<Oid>> {
         text(&snapshot.id),
         snapshot.generation,
         snapshot.storage_epoch,
-        text(&catalog_manifest(snapshot.packs.iter())),
+        text(&catalog_manifest(&snapshot.packs)?),
         git_rs_core::MAX_REFS + 4096
     ))?;
     rows.lines()

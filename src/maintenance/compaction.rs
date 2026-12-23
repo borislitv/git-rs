@@ -29,17 +29,10 @@ pub(super) struct Input {
 
 impl Input {
     fn snapshot(snapshot: &Snapshot) -> Result<Self> {
-        if !snapshot
-            .packs
-            .windows(2)
-            .all(|pair| pair[0].hash < pair[1].hash)
-        {
-            return Err(invalid("maintenance catalog is not uniquely ordered"));
-        }
         Ok(Self {
             generation: snapshot.generation,
             epoch: snapshot.storage_epoch,
-            manifest: catalog_manifest(snapshot.packs.iter()),
+            manifest: catalog_manifest(&snapshot.packs)?,
         })
     }
 
@@ -235,14 +228,12 @@ impl CpuJob for Build {
             .filter(|(i, _)| !self.retained.contains(i))
             .map(|(_, p)| p.hash.clone())
             .collect();
-        let mut output: Vec<_> = self
-            .retained
-            .iter()
-            .map(|&p| &self.source.snapshot.packs[p])
-            .chain(std::iter::once(&pack))
-            .collect();
-        output.sort_unstable_by_key(|p| &p.hash);
-        let output = catalog_manifest(output.into_iter());
+        let output = catalog_manifest(
+            self.retained
+                .iter()
+                .map(|&p| &self.source.snapshot.packs[p])
+                .chain(std::iter::once(&pack)),
+        )?;
         control.check()?;
         Ok(Built {
             pack,
@@ -380,6 +371,19 @@ mod tests {
     fn plan(packs: &[Pack]) -> Vec<usize> {
         let full = packs.iter().map(|p| p.hash.as_str()).collect();
         select(packs, &BTreeSet::new(), &full)
+    }
+
+    #[test]
+    fn manifest_order_is_independent_of_physical_lookup_order() {
+        let mut full = pack(1, 2000, 1100);
+        let mut delta = pack(2, 3000, 1200);
+        full.hash = format!("2{}", "a".repeat(39));
+        delta.hash = format!("10{}", "b".repeat(38));
+        let physical = [full, delta];
+        let digest = catalog_manifest(&physical).unwrap();
+        assert_eq!(digest, catalog_manifest(physical.iter().rev()).unwrap());
+        assert_eq!(physical[0].pack_key, "1.pack");
+        assert!(catalog_manifest([&physical[0], &physical[0]]).is_err());
     }
 
     #[test]

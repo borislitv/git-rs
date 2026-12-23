@@ -567,15 +567,49 @@ fn large_pack_catalog_remains_readable() {
     });
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL with ICU, CREATEDB and PG* variables; run serially"]
+fn physical_pack_order_survives_numeric_collation() {
+    if !isolated_database(
+        "physical_pack_order_survives_numeric_collation",
+        "LOCALE_PROVIDER icu ICU_LOCALE 'en-u-kn-true'",
+    ) {
+        return;
+    }
+    process::Operation::new(120).enter(|| {
+        let (slug, initial, lease) = catalog_fixture(0);
+        let repo = metadata::text(&initial.id);
+        // The full copy must still precede the delta when an OID occurs in both.
+        // Only the journal digest uses C order (10b... before 2a...).
+        metadata::sql(&format!(
+            "INSERT INTO packs SELECT {repo}::uuid,{repo}::uuid,h,k||'.pack',k||'.idx', \
+             repeat('a',64),repeat('b',64),1024,1100,0 FROM (VALUES \
+             ('2'||repeat('a',39),'full'),('10'||repeat('b',38),'delta')) p(h,k);"
+        ))
+        .unwrap();
+        drop(lease);
+        let (snapshot, _hold) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
+        assert_eq!(snapshot.packs[0].pack_key, "full.pack");
+        assert_eq!(snapshot.packs[1].pack_key, "delta.pack");
+    });
+}
+
 // Schema migration fixtures need a genuinely fresh database, not a temporarily
 // disabled shared trigger. Child processes also isolate the process-global pool.
 fn isolated_metadata_database(test: &str) -> bool {
+    isolated_database(test, "")
+}
+
+fn isolated_database(test: &str, locale: &str) -> bool {
     const CHILD: &str = "GIT_RS_TEST_ISOLATED_METADATA";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return true;
     }
     let database = format!("metadata_{}", git_rs::scratch::identifier().unwrap());
-    metadata::sql(&format!("CREATE DATABASE {database} TEMPLATE template0;")).unwrap();
+    metadata::sql(&format!(
+        "CREATE DATABASE {database} TEMPLATE template0 {locale};"
+    ))
+    .unwrap();
     struct Database(String);
     impl Drop for Database {
         fn drop(&mut self) {

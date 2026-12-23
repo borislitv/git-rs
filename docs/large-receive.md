@@ -142,7 +142,9 @@ immutable bootstrap pack and combines eligible groups; the replacement receives
 no proof. Its journal covers the entire resulting catalog. Objects already
 present in the retained pack are omitted from the replacement. If changing
 the selected copy would require an out-of-budget decode or increase the cost
-of a shared base across retained packs, the swap fails closed.
+of a shared base across retained packs, the swap fails closed. Serving and
+compaction both look up duplicates in the database's native hash order.
+The bytewise sort for manifest comparison leaves that lookup order intact.
 Keep the baseline guards unchanged even when published closure can reduce the
 amount of work. This is source metadata, not a derived cache or a
 dependency on a blame warmer.
