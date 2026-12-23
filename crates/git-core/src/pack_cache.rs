@@ -948,12 +948,9 @@ pub(super) struct EntryCache<'a> {
     pub prepared: &'a super::Prepared,
 }
 impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
-    fn cache_intermediate_objects(&self) -> bool {
-        self.runtime.is_some()
-    }
     fn get_controlled(
         &mut self,
-        pack_id: u32,
+        _pack_id: gix_pack::cache::Id,
         offset: u64,
         out: &mut Vec<u8>,
         limit: usize,
@@ -965,7 +962,7 @@ impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
         };
         let Some(entry) = runtime.lookup(
             Key {
-                pack: pack_id,
+                pack: self.bundle.pack.id,
                 offset,
             },
             check,
@@ -990,7 +987,7 @@ impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
     }
     fn put_controlled(
         &mut self,
-        pack_id: u32,
+        _pack_id: gix_pack::cache::Id,
         offset: u64,
         data: &[u8],
         kind: Kind,
@@ -998,22 +995,17 @@ impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
         check: &dyn Fn() -> gix_error::Result,
     ) -> gix_error::Result {
         check()?;
-        if self.key
-            != (Key {
-                pack: pack_id,
-                offset,
-            })
-        {
+        // A callback belongs to one open bundle. The opaque library key is
+        // process-local; this cache and its admitted plans use snapshot ordinals.
+        let key = Key {
+            pack: self.bundle.pack.id,
+            offset,
+        };
+        if key != self.key {
             let Some(runtime) = &self.runtime else {
                 return Ok(());
             };
-            let key = Key {
-                pack: pack_id,
-                offset,
-            };
-            if pack_id != self.bundle.pack.id
-                || !runtime.may_store_intermediate(key, data.len(), check)?
-            {
+            if !runtime.may_store_intermediate(key, data.len(), check)? {
                 return Ok(());
             }
             // Prepared metadata is bounded by admitted chain depth. Bind the
@@ -1054,7 +1046,7 @@ impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
                 let Some(position) = self.bundle.index.lookup(id.as_ref()) else {
                     return Ok(());
                 };
-                if self.bundle.index.pack_offset_at_index(position) != prepared.location.offset {
+                if self.bundle.index.pack_offset_at_index(position)? != prepared.location.offset {
                     return Ok(());
                 }
                 check()?;
@@ -1077,8 +1069,8 @@ impl gix_pack::cache::DecodeEntry for EntryCache<'_> {
         Ok(())
     }
     // Legacy entrypoints intentionally never perform hidden uncontrolled work.
-    fn get(&mut self, _: u32, _: u64, _: &mut Vec<u8>) -> Option<(Kind, usize)> {
+    fn get(&mut self, _: gix_pack::cache::Id, _: u64, _: &mut Vec<u8>) -> Option<(Kind, usize)> {
         None
     }
-    fn put(&mut self, _: u32, _: u64, _: &[u8], _: Kind, _: usize) {}
+    fn put(&mut self, _: gix_pack::cache::Id, _: u64, _: &[u8], _: Kind, _: usize) {}
 }

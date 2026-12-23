@@ -708,6 +708,38 @@ fn compaction_cannot_rebind_a_delta_to_a_retained_duplicate() -> CoreResult<()> 
 }
 
 #[test]
+fn retaining_a_ref_pack_cannot_make_its_own_descendant_unreadable() -> CoreResult<()> {
+    let dir = Directory::new();
+    let [a, b, c] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
+    let mut last = vec![0x76];
+    last.extend_from_slice(b.as_slice());
+    last.extend_from_slice(&compressed(&[6, 7, 0x90, 6, 1, b'!']));
+    let retained = dir.write(
+        "retained",
+        &[(a, full_hello()), (b, ref_delta(a)), (c, last)],
+    );
+    let winner = dir.write("winner", &[(b, full_blob(b"hello!"))]);
+    // Removing the winning full B would leave C at depth two although
+    // both the replacement B and the old C independently fit depth one.
+    let limits = ReadLimits {
+        max_delta_depth: 1,
+        ..ReadLimits::default()
+    };
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let budget = CapacityBudget::new(8 << 20);
+    let source = TestCatalog::from_files(&[winner, retained])?.open(
+        &control,
+        &budget,
+        limits,
+        limits,
+        DecoderOptions::default(),
+    )?;
+    assert_eq!(source.verified_object(&c)?.unwrap().as_slice(), b"hello!!");
+    assert!(source.catalog_objects_except(&[1].into()).is_err());
+    Ok(())
+}
+
+#[test]
 fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<()> {
     fn shorten(distance: usize, size: u8) -> Vec<u8> {
         let mut entry = vec![0x64, u8::try_from(distance).unwrap()];

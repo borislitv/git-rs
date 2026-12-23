@@ -24,8 +24,8 @@ impl Budget {
     }
 }
 
-impl gix::odb::pack::memory::Budget for Budget {
-    fn acquire(&self, bytes: usize) -> gix::error::Result {
+impl gix_pack::memory::Budget for Budget {
+    fn acquire(&self, bytes: usize) -> gix_error::Result {
         let mut slots = self
             .slots
             .lock()
@@ -34,12 +34,12 @@ impl gix::odb::pack::memory::Budget for Budget {
             .iter_mut()
             .find(|slot| slot.is_none())
             .ok_or_else(|| {
-                gix::error::Error::from_boxed(invalid("receive budget slot bound exceeded"))
+                gix_error::Error::from_boxed(invalid("receive budget slot bound exceeded"))
             })?;
         let reservation = self
             .capacity
             .reservation(bytes)
-            .map_err(|error| gix::error::Error::from_boxed(Box::new(error)))?;
+            .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))?;
         *slot = Some((bytes, reservation));
         Ok(())
     }

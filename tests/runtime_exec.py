@@ -273,8 +273,8 @@ def inspect_trace(local, group, images, phase):
                               "runtime/native-client execution coverage missing")
     if phase in {"kubernetes", "istio"}:
         serving = {uid for uid, name in runtime_containers.values() if name == "backend"}
-        hooks = {uid for uid, name in runtime_containers.values() if name == "migrate"}
-        runtime.gate.require(len(serving) >= 4 and len(hooks) >= (2 if phase == "kubernetes" else 1),
+        migrations = {uid for uid, name in runtime_containers.values() if name == "migrate"}
+        runtime.gate.require(len(serving) >= 4 and len(migrations) >= (2 if phase == "kubernetes" else 1),
                              "serving or migration pod coverage missing")
         runtime.gate.require(covered == runtime_containers.keys(), "missing exec for a bound runtime container")
     return {"status": "passed", "successful_execs": len(executions), "cgroups": len(groups),

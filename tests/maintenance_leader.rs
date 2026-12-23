@@ -35,6 +35,85 @@ fn legacy_owner(slug: &str) -> Result<()> {
 
 #[test]
 #[ignore = "requires a fresh exclusively owned PostgreSQL database"]
+fn old_v3_requires_source_refresh_even_when_repository_warming_is_installed() -> Result<()> {
+    Operation::new(30).enter(|| {
+        // The layout and discovery API were already current before receive
+        // proofs were installed. Neither one alone makes the source writable.
+        metadata::sql(&format!(
+            "BEGIN; {} {} {} {} {} COMMIT;",
+            include_str!("../migrations/001.sql"),
+            include_str!("../migrations/002_maintenance.sql"),
+            include_str!("../migrations/003_access.sql"),
+            include_str!("../migrations/current_functions.sql"),
+            include_str!("../migrations/warm_reads.sql")
+        ))?;
+        let slug = "migration/old-v3";
+        metadata::create(slug, "alice")?;
+        let before = metadata::snapshot(slug, "alice", true)?;
+        assert_eq!(
+            metadata::sql(
+                "SELECT version FROM schema_version
+                 WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;"
+            )?
+            .trim(),
+            "3"
+        );
+        assert!(!metadata::source_initialized()?);
+        assert!(metadata::initialize_repository_warmer(None, slug, "alice").is_err());
+        assert!(metadata::leased_snapshot(slug, "alice", true).is_err());
+        assert_eq!(
+            metadata::sql("SELECT count(*) FROM repository_leases;")?.trim(),
+            "0"
+        );
+
+        for _ in 0..2 {
+            metadata::migrate()?;
+            assert!(metadata::source_initialized()?);
+            metadata::require_repository_warmer()?;
+            let (after, _hold) = metadata::leased_snapshot(slug, "alice", true)?;
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.generation, before.generation);
+            assert_eq!(after.storage_epoch, before.storage_epoch);
+            assert_eq!(after.refs, before.refs);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a fresh exclusively owned PostgreSQL database"]
+fn partial_source_refresh_cannot_admit_direct_clients_or_workers() -> Result<()> {
+    Operation::new(30).enter(|| {
+        metadata::migrate()?;
+        let slug = "migration/partial";
+        metadata::create(slug, "alice")?;
+        for (kind, name) in [
+            ("TABLE", "receive_tips"),
+            ("VIEW", "receive_closed_catalog"),
+            ("VIEW", "full_object_catalog"),
+            ("VIEW", "self_contained_delta_catalog"),
+            ("FUNCTION", "receive_record_tips"),
+            ("FUNCTION", "maintenance_swap_group"),
+        ] {
+            metadata::sql(&format!("ALTER {kind} {name} RENAME TO unavailable;"))?;
+            assert!(!metadata::source_initialized()?, "{name}");
+            assert!(
+                metadata::leased_snapshot(slug, "alice", true).is_err(),
+                "{name}"
+            );
+            metadata::sql(&format!("ALTER {kind} unavailable RENAME TO {name};"))?;
+            assert!(metadata::source_initialized()?, "{name}");
+        }
+        metadata::sql("DROP FUNCTION warm_claim(uuid);")?;
+        assert!(metadata::source_initialized()?);
+        assert!(metadata::require_repository_warmer().is_err());
+        metadata::leased_snapshot(slug, "alice", true)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires a fresh exclusively owned PostgreSQL database"]
 fn concurrent_v2_upgrade_and_v3_refresh_preserve_source_state() -> Result<()> {
     Operation::new(30).enter(|| {
         initialize_v1()?;
@@ -275,7 +354,7 @@ struct LockedRepository {
 
 impl LockedRepository {
     fn acquire(repo: &str) -> Result<Self> {
-        let child = Command::new("/usr/bin/psql")
+        let child = Command::new("psql")
             .args(["-X", "-qAt", "-v", "ON_ERROR_STOP=1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

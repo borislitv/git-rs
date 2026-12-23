@@ -302,8 +302,8 @@ struct ValidatedPack {
 enum PackBytes {
     Normalized {
         hash: String,
-        pack: gix::odb::pack::memory::OwnedBuffer<u8>,
-        index: gix::odb::pack::memory::OwnedBuffer<u8>,
+        pack: gix_pack::memory::OwnedBuffer<u8>,
+        index: gix_pack::memory::OwnedBuffer<u8>,
     },
     Bootstrap {
         hash: String,
@@ -486,7 +486,7 @@ impl CommandProjection {
     }
 }
 
-fn oid(id: gix::ObjectId) -> Result<Oid> {
+fn oid(id: gix_hash::ObjectId) -> Result<Oid> {
     Ok(Oid(id
         .as_slice()
         .try_into()
@@ -494,8 +494,10 @@ fn oid(id: gix::ObjectId) -> Result<Oid> {
 }
 
 impl RefSnapshot for Snapshot {
-    fn ref_oid(&self, name: &[u8]) -> Option<gix::ObjectId> {
-        self.refs.get(name).map(|oid| gix::ObjectId::from(oid.0))
+    fn ref_oid(&self, name: &[u8]) -> Option<gix_hash::ObjectId> {
+        self.refs
+            .get(name)
+            .map(|oid| gix_hash::ObjectId::from(oid.0))
     }
 }
 
@@ -506,11 +508,11 @@ struct ReceiveHistory<'a> {
 }
 
 impl ReceiveHistory<'_> {
-    fn proven_target(&self, id: &gix::hash::oid) -> Result<bool> {
+    fn proven_target(&self, id: &gix_hash::oid) -> Result<bool> {
         Ok(!self.tips.is_empty() && self.tips.contains(&oid(id.to_owned())?))
     }
 
-    fn in_bootstrap(&self, id: &gix::hash::oid) -> Result<bool> {
+    fn in_bootstrap(&self, id: &gix_hash::oid) -> Result<bool> {
         if self.packs.is_empty() {
             return Ok(false);
         }
@@ -524,7 +526,7 @@ impl PriorClosure for ReceiveHistory<'_> {
         self.old.identity()
     }
 
-    fn contains(&self, id: &gix::hash::oid) -> Result<bool> {
+    fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
         if self.proven_target(id)? {
             // The combined provider might have served an incoming duplicate.
             // Require the boundary to exist in the held, authenticated source.
@@ -533,7 +535,7 @@ impl PriorClosure for ReceiveHistory<'_> {
         self.in_bootstrap(id)
     }
 
-    fn contains_blob(&self, id: &gix::hash::oid) -> Result<bool> {
+    fn contains_blob(&self, id: &gix_hash::oid) -> Result<bool> {
         // The walk has verified the blob bytes, type and filename context.
         // Exempt a proven leaf from the new-object count only if the held
         // index also contains it (the bytes may be an incoming duplicate).
@@ -570,15 +572,15 @@ fn validate(
         limits,
     )?;
     let budget = Arc::new(budget::Budget::new(capacity.clone())?);
-    let resolve = |id: &gix::hash::oid, out: &mut [u8]| {
+    let resolve = |id: &gix_hash::oid, out: &mut [u8]| {
         let Some(object) = old
             .verified_object(id)
-            .map_err(gix::error::Error::from_boxed)?
+            .map_err(gix_error::Error::from_boxed)?
         else {
             return Ok(None);
         };
         if object.as_slice().len() > out.len() {
-            return Err(gix::error::allocation_limit(
+            return Err(gix_error::allocation_limit(
                 "external receive base exceeds decoder capacity",
             )
             .into());
@@ -674,10 +676,10 @@ fn validate(
     })
 }
 
-fn vendor_check(control: &Control) -> gix::error::Result {
+fn vendor_check(control: &Control) -> gix_error::Result {
     control
         .check()
-        .map_err(|error| gix::error::Error::from_boxed(Box::new(error)))
+        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
 }
 
 /// A confirmed success and a rejected/unknown publication are disjoint. A later

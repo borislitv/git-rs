@@ -158,9 +158,7 @@ class SupervisorContracts(unittest.TestCase):
         runtime.save_cluster(self.local, self.daemon.token, self.daemon.cluster)
         fixture = self.local / "fixture"
         fixture.mkdir(mode=0o700)
-        maintenance = fixture / "maintenance-fixture"
-        maintenance.mkdir(mode=0o700)
-        self.journal = maintenance / "maintenance-fixture.json"
+        self.journal = fixture / "smoke-fixture.json"
         self.journal.write_text("synthetic exact-owned journal")
 
     def test_cleanup_reaps_servers_and_cluster_before_credentials_preserving_unrelated_state(self):
@@ -289,9 +287,18 @@ class SupervisorContracts(unittest.TestCase):
         self.assertTrue(report["work_completed"])
         self.assertFalse(report["completed"], "only the outer observer may attest completion")
 
+    @staticmethod
+    def kubernetes_phase(args, local):
+        args.phase = "kubernetes"
+        helm = local / "helm"
+        helm.write_bytes(b"\x7fELFsynthetic-prebuilt-helm")
+        helm.chmod(0o555)
+        args.helm = str(helm)
+        return helm
+
     def test_final_cri_result_after_work_cutoff_only_allows_cleanup(self):
         with self.phase() as (args, local, cleanup):
-            args.phase = "maintenance"
+            self.kubernetes_phase(args, local)
             now = args.deadline - 1
 
             def inventory(cluster, root, *, deadline):
@@ -302,6 +309,7 @@ class SupervisorContracts(unittest.TestCase):
 
             with patch.object(runtime.time, "monotonic", side_effect=lambda: now), \
                     patch.object(runtime, "start_cluster", return_value="owned-cluster"), \
+                    patch.object(runtime, "prepare_controller_client", return_value="c" * 64), \
                     patch.object(runtime, "cluster_cgroups", side_effect=inventory):
                 with self.assertRaisesRegex(ValueError, "work deadline expired"):
                     runtime.run(args)
@@ -352,11 +360,7 @@ class SupervisorContracts(unittest.TestCase):
     def test_kubernetes_controller_runs_in_the_pinned_oracle_with_the_prebuilt_helm(self):
         commands = []
         with self.phase() as (args, local, _):
-            args.phase = "kubernetes"
-            helm = local / "helm"
-            helm.write_bytes(b"\x7fELFsynthetic-prebuilt-helm")
-            helm.chmod(0o555)
-            args.helm = str(helm)
+            helm = self.kubernetes_phase(args, local)
             with patch.object(runtime, "start_cluster", return_value="owned-cluster"), \
                     patch.object(runtime, "prepare_controller_client", return_value="c" * 64), \
                     patch.object(runtime, "cluster_cgroups", return_value=["owned-pod"]), \
@@ -624,7 +628,7 @@ class ControllerProxyContracts(unittest.TestCase):
         import cache_matrix
         with patch.object(runtime.gate, "output", return_value="Docker version fixture"), \
                 patch.object(runtime.os, "execv") as work:
-            runtime.inside(SimpleNamespace(phase="cache-matrix", cluster_container="owned-cluster"))
+            runtime.inside(SimpleNamespace(phase="cache-matrix", cluster_container=None))
         arguments = work.call_args.args[1]
         self.assertEqual(arguments[:2], [runtime.sys.executable, "-B"])
         with patch("sys.argv", arguments[2:]), \

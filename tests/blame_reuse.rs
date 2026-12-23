@@ -169,7 +169,7 @@ impl Observer for SegmentProbe {
         Ok(())
     }
 
-    fn source_read(&self, id: &gix::hash::oid, _: bool, _: &Control) {
+    fn source_read(&self, id: &gix_hash::oid, _: bool, _: &Control) {
         if self.planning.load(Ordering::Acquire) {
             self.reads
                 .lock()

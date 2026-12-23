@@ -170,7 +170,7 @@ pub trait Observer: Send + Sync {
     /// distinguishes a header lookup from a verified-object lookup. This is
     /// not a count of pack ranges or underlying delta reads. Keep callbacks
     /// bounded and in-process; do not perform I/O or log object IDs.
-    fn source_read(&self, _id: &gix::hash::oid, _header_only: bool, _control: &Control) {}
+    fn source_read(&self, _id: &gix_hash::oid, _header_only: bool, _control: &Control) {}
     /// Closed per-provider counters, including cancelled attempts. No I/O.
     fn range_verification_closed(&self, _stats: git_rs_core::pack::ranges::VerificationStats) {}
 }

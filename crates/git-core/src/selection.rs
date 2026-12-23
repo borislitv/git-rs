@@ -236,8 +236,9 @@ impl<S: crate::pack::ranges::PackSource> SnapshotSession<crate::pack::ranges::Ra
         self.catalog_objects_except(&Default::default())
     }
 
-    /// Compact around full-object packs and self-contained full/OFS bootstraps. The new pack must be
-    /// disjoint, but all source packs remain available for reconstruction.
+    /// Retain only proven full-object packs, self-contained OFS bootstraps or
+    /// self-contained REF rewrites. The new pack must be disjoint, but all
+    /// source packs remain available for reconstruction.
     pub fn catalog_objects_except(
         &self,
         retained: &std::collections::BTreeSet<usize>,

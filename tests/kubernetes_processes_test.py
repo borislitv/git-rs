@@ -34,7 +34,7 @@ class PodIdentityContracts(unittest.TestCase):
                     "containerStatuses": [{"name": "backend", "containerID": "containerd://" + "2" * 64,
                     "imageID": image["cri_id"], "state": {"running": {}}, "restartCount": 0}]}}
 
-    def test_completed_init_and_deleted_hook_identities_survive_without_a_live_pid(self):
+    def test_completed_init_and_terminated_container_identities_survive_without_a_live_pid(self):
         pod = self.pod()
         self.inventory.record(pod)
         self.inventory.record(copy.deepcopy(pod))
@@ -46,7 +46,7 @@ class PodIdentityContracts(unittest.TestCase):
         self.assertTrue(all(row["role"] == "runtime" and row["image"] == self.images["runtime"] for row in rows))
         self.assertEqual(self.inventory.path.stat().st_mode & 0o777, 0o600)
 
-    def test_restart_snapshots_require_all_container_ids_and_successful_hook_jobs(self):
+    def test_restart_snapshots_require_all_container_ids_and_successful_migration_jobs(self):
         pods = []
         for index in range(4):
             pod = self.pod()
@@ -65,21 +65,21 @@ class PodIdentityContracts(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unexpected application"):
             self.inventory.record(wrong)
         self.inventory.record(pods[3])
-        hook = self.pod()
-        hook["metadata"] = {"uid": "hook-pod", "ownerReferences": [
-            {"kind": "Job", "name": "backend-migrate", "controller": True, "uid": "install"}]}
-        del hook["spec"]["initContainers"], hook["status"]["initContainerStatuses"]
-        hook["spec"]["containers"][0]["name"] = "migrate"
-        status = hook["status"]["containerStatuses"][0]
+        migration = self.pod()
+        migration["metadata"] = {"uid": "migration-pod", "ownerReferences": [
+            {"kind": "Job", "name": "backend-migrate-a12345b67890", "controller": True, "uid": "install"}]}
+        del migration["spec"]["initContainers"], migration["status"]["initContainerStatuses"]
+        migration["spec"]["containers"][0]["name"] = "migrate"
+        status = migration["status"]["containerStatuses"][0]
         status["name"] = "migrate"
-        self.inventory.record(hook)
-        with self.assertRaisesRegex(AssertionError, "migration hook"):
+        self.inventory.record(migration)
+        with self.assertRaisesRegex(AssertionError, "migration Job"):
             self.inventory.verify(1)
         status["state"] = {"terminated": {"exitCode": 0}}
-        self.inventory.record(hook)
-        self.inventory.record(hook)
+        self.inventory.record(migration)
+        self.inventory.record(migration)
         self.inventory.verify(1)
-        with self.assertRaisesRegex(AssertionError, "migration hook"):
+        with self.assertRaisesRegex(AssertionError, "migration Job"):
             self.inventory.verify(2)
 
     def test_image_mismatch_and_hidden_restart_do_not_produce_accepted_evidence(self):

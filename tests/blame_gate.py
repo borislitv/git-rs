@@ -45,7 +45,7 @@ HARNESS_FILES = ("tests/blame_gate.py", "tests/blame_artifacts.py", "tests/deriv
                    "tests/runtime_gate.py", "tests/runtime_exec.py", "tests/kubernetes.py",
                    "tests/istio.py", "tests/istio_artifacts.py",
                   "tests/kubernetes_processes.py", "tests/kubernetes_oracle.py",
-                   "tests/leader_dependency.py", "tests/failures.py", "tests/maintenance.py", "tests/receive_integration.py",
+                   "tests/failures.py", "tests/maintenance.py", "tests/receive_integration.py",
                    "tests/cache_matrix.py", "tests/fixtures/cache-matrix.json", "tests/cache_storage_cost.py",
                   "tools/check-runtime-boundaries.py",
                  "tests/support/cache_faults.py", "tests/support/blame_artifact_faults.py",

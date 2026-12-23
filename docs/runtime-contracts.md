@@ -106,8 +106,7 @@ inputs. The external BPF observer and its exact-owned cgroup cleanup use root;
 the actual work child drops its GID/UID to 10001 and replaces its supplementary
 groups with only the image and Docker groups. Its private bind-mounted paths keep
 that same owner. The external controller can access Docker; a backend can
-mount only its private server directory and, for an elected worker, a separate
-read-only scoped service-account directory. No client repository, oracle Git
+mount only its private server directory. No client repository, oracle Git
 installation, Docker socket or administrative kubeconfig enters the backend.
 
 The Docker proxy injects slice/owner/pull-never arguments into both `run` and
@@ -166,13 +165,12 @@ used as a substitute for the other.
 | `runtime` | Stopped production and fixture image exports: bounded path/link/package/executable inventories, no native Git/helpers/config/repositories; exact inventory-container cleanup |
 | `metadata` | Exact compiled ignored `metadata`, `maintenance` and `maintenance_leader` inventories, run serially with a fresh PostgreSQL database for each exact test, executable hashes and complete test counts |
 | `integration` | Production runtime plus external native SSH/HTTP clients: pushes, clones, restarts, complete blame, ordered history, backup/truncation and long publication within unchanged budgets |
-| `receive` | Explicit Git-free receive fixture plus production serving: strict physical/graph/native-client cases, socket/error paths, and bootstrap closure rollback, confirmation and baseline push after restart |
+| `receive` | Explicit Git-free receive fixture plus production serving: strict physical/graph/native-client cases, socket/error paths, and bootstrap closure rollback, confirmation and baseline push after restart; graph-limit push and million-object clone, truncate, compaction and restore |
 | `upload` | Native v0/v1/v2 clone, deepen/unshallow, merge/tag closure, denied physically present hidden wants and restricted SSH clone/fetch/strict fsck |
 | `history` | Full native ordered history and bounded prefix, all-ref bundle clone/closure, mode/no-overwrite, owner/other-ref policy and physical truncation/backup parity |
-| `failures` | Real S3/PostgreSQL faults, corrupt immutable ranges, cache recovery and queued cleanup by a real same-binary elected worker using scoped credentials |
-| `maintenance` | Unknown leadership-acquisition COMMIT, paused old worker and real takeover, rejected stale-attempt publication, native all-catalog compaction equality and owner enqueue while the elected worker remains holder |
+| `failures` | Real S3/PostgreSQL faults, corrupt immutable ranges, cache recovery and queued cleanup by a real same-binary PostgreSQL-elected worker |
+| `maintenance` | Unknown acquisition and renewal COMMITs, same-pod restart and shutdown, paused old worker and real takeover, rejected stale-attempt publication, native all-catalog compaction equality and owner enqueue while the elected worker remains holder |
 | `cache-matrix` | Fresh rotated source/cache databases, native-complete blame bytes, separate actual mapping/body reuse, two-process claim contention, restart/outage and mixed receive/fetch/elected compaction; source snapshot tails, physical placement, CPU/RSS, wire/WAL and actual streaming replay |
-| `leader` | Prebuilt candidate contracts against Kubernetes 1.37: cold named Lease, CAS/SSA, expiry/clock/overflow and eligible standbys |
 | `kubernetes` | Imported content-bound runtime/oracle digests, two serving replicas, external SSH/HTTP native clients, cold restart/history equality, schema-first maintenance enablement, standby/leader probes and successor job completion |
 | `istio` | Checksum-pinned official charts/CRDs, imported digest-bound mesh images, verified HTTPS native push/clone/restart, current Gateway/HTTPRoute conditions, disabled retries, STRICT mesh authentication and negative trust/identity/plaintext controls |
 
@@ -182,11 +180,7 @@ hashes. `--target-dir` points at that handoff directory with `contracts.json` an
 `debug/deps`; changed, linked or mismatched executables are rejected. The manual
 CI qualification selects the compiled artifact by producer ID and runs phases as serialized matrix
 jobs, retaining the same 900-second per-unit and aggregate bounds. Production
-images are not used as native client images. Candidate tests use the selected
-prebuilt ELF and least-privilege credentials, not a hidden backend implementation.
-`make leader-dependency-check` selects that supervised `leader` phase and its fresh
-owned cluster; `make leader-dependency-build` prepares the same sealed handoff as
-`make runtime-contracts-build`.
+images are not used as native client images.
 
 Kubernetes image import binds a local Docker config identity to a containerd
 manifest digest and verifies labels/actual pod image IDs. Both runtime init and
@@ -242,8 +236,8 @@ released admission and native-client interoperability.
 The supervisor writes/fsyncs a private non-secret cluster ownership journal before
 starting its API. Namespace fixtures likewise persist owner/name before ambiguous
 creation, then record the returned UID. Normal deletion checks owner label/UID
-and uses a UID precondition. The maintenance account has only GET/PATCH on one
-precreated Lease, plus a finite token and verified CA.
+and uses a UID precondition. Source workers do not receive a Kubernetes API
+token; only a confirmed PostgreSQL campaign can authorize maintenance.
 
 Independent cleanup has one 35-second absolute budget within the 40-second
 systemd stop bound. It reaps exact-owned controllers/backends/dependencies before

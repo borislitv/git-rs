@@ -28,12 +28,13 @@ from runtime_process import cluster_cgroups, inspect_image, work_timeout
 ROOT = gate.ROOT
 DIRECTORIES = ROOT / ".local/runtime-gates"
 K3S = "rancher/k3s:v1.37.2-k3s1@sha256:21ea6e0fac4e3930c2ce8aa40ddd41a8b18cb3e9a0222c030dc005e7e88c4332"
-PHASES = ("runtime", "metadata", "integration", "receive", "upload", "history", "failures", "maintenance", "cache-matrix", "leader", "kubernetes", "istio")
+CLUSTER_PHASES = ("kubernetes", "istio")
+PHASES = ("runtime", "metadata", "integration", "receive", "upload", "history", "failures", "maintenance", "cache-matrix", *CLUSTER_PHASES)
 CLEANUP_SECONDS = 35
 MAX_DIAGNOSTIC_BYTES = 16 * 1024 * 1024
 CGROUPS = Path("/sys/fs/cgroup")
 CLEANUP_COMMAND = "runtime_exec.py cleanup"
-CONTRACT_SUITES = ("metadata", "maintenance", "maintenance_leader", "leader_dependency")
+CONTRACT_SUITES = ("metadata", "maintenance", "maintenance_leader")
 
 
 def export_contracts(args):
@@ -248,12 +249,11 @@ def cleanup(*, containers_only=False, deadline=None):
         # Docker removal is not proof that CRI tasks placed in the sibling pod
         # subtree stopped. Only the root supervisor may attest that drain.
         confirm_drain(local, token)
-        for journal in (local / "fixture/maintenance-fixture/maintenance-fixture.json",
-                         local / "fixture/smoke-fixture.json", local / "candidate/candidate-fixture.json"):
-            if journal.exists():
-                remaining(1)
-                gate.require(removed is not None, "namespace journal has no exact cluster-removal evidence")
-                cleanup_namespace(journal, destroyed_cluster=removed)
+        journal = local / "fixture/smoke-fixture.json"
+        if journal.exists():
+            remaining(1)
+            gate.require(removed is not None, "namespace journal has no exact cluster-removal evidence")
+            cleanup_namespace(journal, destroyed_cluster=removed)
 
 
 def start_cluster(token, slice_name, cpus, pod_root, deadline, local):
@@ -328,7 +328,7 @@ def prepare_controller_client(cluster, local, deadline):
 
 def serial_sql(args, local, oracle, token, cpus, deadline):
     target = args.target_dir.resolve(strict=True) / "debug/deps"
-    suites = {name: contracts(args.target_dir.resolve() / "debug", name) for name in ("metadata", "maintenance", "maintenance_leader")}
+    suites = {name: contracts(target.parent, name) for name in CONTRACT_SUITES}
     identity = gate.output(["docker", "create", "--pull=never", "--label", gate.LABEL + token,
         "--cgroup-parent", args.slice, "--cpuset-cpus", cpus, "--cpus", ".5",
         "--memory", "1024m", "--memory-swap", "1024m", "--pids-limit", "64",
@@ -465,7 +465,7 @@ def run(args):
     fixture = inspect_image(args.fixture_image, args.revision, "runtime-fixture", deadline=deadline)
     oracle = inspect_image(args.oracle_image, args.revision, "external-client-oracle", deadline=deadline)
     gate.require(len({runtime, fixture, oracle}) == 3, "distinct prebuilt image roles required")
-    if args.phase in {"metadata", "leader"}:
+    if args.phase == "metadata":
         verify_contracts(args.target_dir.resolve(strict=True), args.revision)
     report = {"phase": args.phase, "completed": False, "revision": args.revision,
               "images": {"runtime": runtime, "fixture": fixture, "oracle": oracle},
@@ -480,7 +480,9 @@ def run(args):
         pod_root = group + "/pods"
         cluster = None
         controller_inputs = []
-        if args.phase in {"kubernetes", "istio"}:
+        if args.phase == "receive":
+            controller_inputs = ["--env", "GIT_RS_TEST_LARGE_RECEIVE=1"]
+        elif args.phase in CLUSTER_PHASES:
             from istio_artifacts import MAX_BYTES
             executable = shutil.which(args.helm)
             gate.require(executable is not None, "prepare the Helm executable before measurement")
@@ -498,15 +500,15 @@ def run(args):
             prepared = verify_artifacts(inputs)
             report["istio_inputs"] = {"artifacts_sha256": prepared, "helm_sha256": report["helm_sha256"]}
             controller_inputs += ["--mount", f"type=bind,src={inputs.resolve(strict=True)},dst=/opt/git-rs/istio-inputs,readonly"]
-        if args.phase in {"failures", "maintenance", "cache-matrix", "leader", "kubernetes", "istio"}:
+        if args.phase in CLUSTER_PHASES:
             cluster = start_cluster(token, args.slice, cpus, pod_root, deadline, local)
             report["cluster_id"] = cluster
-        if args.phase in {"kubernetes", "istio"}:
             report["kubectl_sha256"] = prepare_controller_client(cluster, local, deadline)
             controller_inputs += ["--mount", f"type=bind,src={local / 'kubectl'},dst=/usr/local/bin/kubectl,readonly",
                 "--env", "GIT_RS_TEST_KUBECTL=/usr/local/bin/kubectl",
                 "--env", "GIT_RS_TEST_KUBECONFIG=/opt/git-rs/.local/controller-kubeconfig.json",
-                "--env", "GIT_RS_TEST_CLUSTER_CONTAINER=" + cluster]
+                "--env", "GIT_RS_TEST_CLUSTER_CONTAINER=" + cluster,
+                "--env", "GIT_RS_TEST_POD_CGROUP_ROOT=" + pod_root]
         with (local / "controller.log").open("xb") as log:
             if args.phase == "runtime":
                 for image, role, output in ((runtime, "runtime", "inventory"),
@@ -516,11 +518,6 @@ def run(args):
                         timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
             elif args.phase == "metadata":
                 report["contracts"] = serial_sql(args, local, oracle, token, cpus, deadline)
-            elif args.phase == "leader":
-                binary = contracts(args.target_dir.resolve() / "debug", "leader_dependency")
-                gate.command([sys.executable, "-B", ROOT / "tests/leader_dependency.py", "--cluster-container", cluster,
-                    "--test-binary", binary, "--directory", local / "candidate"],
-                    timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
             else:
                 gate.command(["docker", "run", "--rm", "--pull=never", "--init", "--read-only", "--network", "host",
                     "--name", "git-rs-runtime-controller-" + token, "--label", gate.LABEL + token,
@@ -543,7 +540,6 @@ def run(args):
                     "--env", "GIT_RS_TEST_RUNTIME_FIXTURE_IMAGE=" + fixture,
                     "--env", "GIT_RS_TEST_ORACLE_IMAGE=" + oracle,
                     "--env", "GIT_RS_TEST_REVISION=" + args.revision,
-                    "--env", "GIT_RS_TEST_POD_CGROUP_ROOT=" + pod_root,
                     "--entrypoint", "/opt/test-python/bin/python3", oracle, "-B", "/opt/git-rs/tests/runtime_gate.py", "inside",
                     "--phase", args.phase, *(["--cluster-container", cluster] if cluster else [])],
                     timeout=work_timeout(deadline), stdout=log, stderr=subprocess.STDOUT)
@@ -598,13 +594,11 @@ def inside(args):
     elif args.phase in {"upload", "history"}:
         arguments += ["--" + args.phase + "-core-only"]
     elif args.phase == "cache-matrix":
-        gate.require(args.cluster_container, "maintenance cluster required")
         arguments = [sys.executable, "-B", "/opt/git-rs/tests/cache_matrix.py", "--provision",
-                     "--fixture-dir", "/opt/git-rs/.local/fixture", "--cluster-container", args.cluster_container]
+                     "--fixture-dir", "/opt/git-rs/.local/fixture"]
     else:
-        gate.require(args.phase in {"failures", "maintenance", "cache-matrix"} and args.cluster_container, "maintenance cluster required")
-        arguments[2] = "/opt/git-rs/tests/" + args.phase.replace("-", "_") + ".py"
-        arguments += ["--cluster-container", args.cluster_container]
+        gate.require(args.phase in {"failures", "maintenance"}, "unexpected controller phase")
+        arguments[2] = "/opt/git-rs/tests/" + args.phase + ".py"
     os.execv(arguments[0], arguments)
 
 
@@ -618,15 +612,14 @@ def collect(args):
         gate.require(re.fullmatch(r"[0-9a-f]{32}", local.name) and not local.is_symlink(), "unexpected gate directory")
         output = args.destination / local.name
         output.mkdir(mode=0o755)
-        # Explicit synthetic diagnostics only: never export kubeconfig, service
-        # account files, TLS/SSH keys, env-files or arbitrary fixture directories.
+        # Explicit synthetic diagnostics only: never export kubeconfig, TLS/SSH
+        # keys, env-files or arbitrary fixture directories.
         files = [local / "report.json", local / "controller.log", local / "fixture/report.json",
-                   local / "metadata.log", local / "maintenance.log", local / "maintenance_leader.log", local / "candidate/report.json",
+                  local / "metadata.log", local / "maintenance.log", local / "maintenance_leader.log",
                   local / "inventory/report.json", local / "fixture-inventory/report.json",
                   local / "exec-report.json", local / "work.log"]
-        gate.require(not (local / "fixture").is_symlink() and not (local / "candidate").is_symlink(), "linked fixture directory")
+        gate.require(not (local / "fixture").is_symlink(), "linked fixture directory")
         files += list((local / "fixture").glob("*.log"))
-        files += list((local / "candidate").glob("*.log"))
         for index, path in enumerate(files):
             if path.is_file():
                 gate.require(not path.is_symlink(), "linked diagnostic file")
@@ -664,7 +657,6 @@ def arguments(parser):
     parser.add_argument("--istio-artifacts", type=Path, default=ROOT / ".local/istio-artifacts")
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target")
     parser.add_argument("--phase", choices=PHASES, required=True)
-    parser.add_argument("--cluster-container")
 
 
 def main():
@@ -695,7 +687,9 @@ def main():
     elif args.action == "export-contracts":
         export_contracts(args)
     else:
-        dependencies = [PG_IMAGE, S3_IMAGE, K3S]
+        dependencies = [PG_IMAGE, S3_IMAGE]
+        if args.phase is None or args.phase in CLUSTER_PHASES:
+            dependencies.append(K3S)
         if args.phase == "istio":
             from istio_artifacts import IMAGES
             dependencies.extend(IMAGES)

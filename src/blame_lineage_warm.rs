@@ -49,7 +49,7 @@ fn plan(
         let start = cursor;
         let mut chain = Vec::with_capacity(steps);
         for _ in 0..steps {
-            match parents.get(&gix::ObjectId::from(cursor)) {
+            match parents.get(&gix_hash::ObjectId::from(cursor)) {
                 Some(Parent::One(id)) => cursor = id.as_slice().try_into()?,
                 Some(Parent::Root) => {
                     cursor = ROOT;
@@ -330,7 +330,7 @@ pub(super) fn build(
                     } else {
                         session(env, source, &budget, &compute)?
                     };
-                    let commit = gix::ObjectId::from(w.start);
+                    let commit = gix_hash::ObjectId::from(w.start);
                     Ok(lane.lineage_block(BlameRequest { commit: &commit, path }, w.steps)?)
                 })
             })?;

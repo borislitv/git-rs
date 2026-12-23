@@ -16,28 +16,6 @@ pub(super) enum Input<'a> {
     Staged(&'a dyn PackRanges),
 }
 
-/// Each admitted decoder or lane owns one reusable codec workspace.
-pub(super) enum Inflater {
-    Memory(gix_zlib::Inflate),
-    Ranges(gix_zlib::Decompress),
-}
-
-impl Inflater {
-    pub(super) fn new(input: Input<'_>) -> Self {
-        match input {
-            Input::Memory(_) => Self::Memory(Default::default()),
-            Input::Staged(_) => Self::Ranges(Default::default()),
-        }
-    }
-
-    pub(super) fn memory(&mut self) -> Result<&mut gix_zlib::Inflate> {
-        match self {
-            Self::Memory(codec) => Ok(codec),
-            Self::Ranges(_) => Err(invalid("contiguous decoder required")),
-        }
-    }
-}
-
 impl Input<'_> {
     pub(super) fn read_exact(self, offset: usize, out: &mut [u8], control: &Control) -> Result<()> {
         control.check()?;
@@ -108,8 +86,7 @@ impl Input<'_> {
                 let n = (out.len() - written).min(QUANTUM);
                 &mut out[written..written + n]
             };
-            let status =
-                codec.decompress(&chunk[cursor..have], dst, gix_zlib::FlushDecompress::None)?;
+            let status = codec.decompress(&chunk[cursor..have], dst)?;
             control.check()?;
             let next = usize::try_from(codec.total_in())?;
             let produced = usize::try_from(codec.total_out())?;

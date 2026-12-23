@@ -439,7 +439,7 @@ jobs:
             .local/blame-gate-*/focused/report.json
             .local/blame-gate-*/focused/*.log
   vendor:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     needs: preflight
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -449,22 +449,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: borislitv/gitoxide
-          ref: cbac24a0fcad041acb73973e58212dcc71be9a1f
+          ref: b384089c8a257fa4747dcfc474a4dd3d20db1416
           path: .local/gitoxide
           persist-credentials: false
       - name: Check out the pinned owned codec source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: borislitv/iconv-native-rs
-          ref: f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f
+          ref: a92c344df3582ff4f9e3c89bc7b5257fcf6e28d6
           path: .local/iconv-native
-          persist-credentials: false
-      - name: Check out the pinned owned named-Lease implementation
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: borislitv/kubert
-          ref: 5ebc70e236e14852c82ace1dc772e3c48c1839f7
-          path: .local/kubert
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
@@ -473,7 +466,7 @@ jobs:
       - name: Pinned dependency tests, strict Clippy and explicit doctests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config git coreutils
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config git coreutils openssh-client gnupg gpgsm openssl
           make vendor-check
       - name: Verify zstd sources, unified features and minimal safe streaming API
         run: |
@@ -543,7 +536,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        phase: [runtime, metadata, integration, receive, upload, history, failures, maintenance, cache-matrix, leader, kubernetes, istio]
+        phase: [runtime, metadata, integration, receive, upload, history, failures, maintenance, cache-matrix, kubernetes, istio]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1

@@ -3,7 +3,7 @@
 
 mod compaction;
 mod gc;
-pub mod leader;
+mod leader;
 pub mod queue;
 mod runtime;
 

@@ -375,9 +375,11 @@ BEGIN
         RETURNING c.pack_key
     ) SELECT ARRAY(SELECT pack_key FROM kept) INTO retained;
     IF p_replace IS NOT NULL THEN
-        -- Only a known full-object pack or the original closed bootstrap may
-        -- survive outside the selection. Never strand an unverified REF chain.
+        -- Recheck every retained physical proof under the barrier. A truncate
+        -- with in-pack REF bases is independent, not a receive bootstrap.
         retained:=retained || ARRAY(SELECT p.pack_key FROM full_object_catalog p
+            WHERE p.repo_id=r.id AND p.native_hash<>ALL(p_replace)
+            UNION ALL SELECT p.pack_key FROM self_contained_delta_catalog p
             WHERE p.repo_id=r.id AND p.native_hash<>ALL(p_replace));
         IF EXISTS(SELECT 1 FROM packs p WHERE p.repo_id=r.id
             AND p.pack_key<>ALL(retained) AND p.native_hash<>ALL(p_replace))

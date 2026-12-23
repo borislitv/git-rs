@@ -15,7 +15,7 @@ use std::{
 
 pub fn run(args: &[String]) -> Result<()> {
     let options = super::fixture_options(args)?;
-    let commit = gix::ObjectId::from_hex(super::option(args, "--commit")?.as_bytes())?;
+    let commit = gix_hash::ObjectId::from_hex(super::option(args, "--commit")?.as_bytes())?;
     let path = super::option(args, "--path")?;
     let indexes: Vec<PathBuf> = args
         .windows(2)
@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let identity = SnapshotIdentity {
         source: b"synthetic-prepared-2000".to_vec(),
         generation: commit.as_slice().to_vec(),
-        object_hash: gix::hash::Kind::Sha1,
+        object_hash: gix_hash::Kind::Sha1,
     };
     let packs = PackSet::open_with_options(
         indexes,

@@ -46,7 +46,7 @@ impl Observer for Trace {
         self.work.lock().unwrap().push(stats);
     }
 
-    fn source_read(&self, id: &gix::hash::oid, header_only: bool, _: &Control) {
+    fn source_read(&self, id: &gix_hash::oid, header_only: bool, _: &Control) {
         if self
             .pre_base
             .iter()

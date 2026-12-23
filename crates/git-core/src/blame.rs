@@ -218,9 +218,8 @@ impl Default for BlameOptions {
     }
 }
 
-/// Build identity, not merely a package version. Release builds must first pass
-/// the pinned dependency source audit. Refreshing provenance or the lockfile
-/// changes this identity and requires rebuilding before cache publication.
+/// Compatibility identity for verified blame artifacts. Release builds must
+/// pass the pinned dependency audit; server-only releases do not change it.
 pub struct ProducerVersion {
     cache_id: String,
 }
@@ -242,14 +241,14 @@ impl ProducerVersion {
             let mut digest = Sha256::new();
             for source in [
                 b"git-rs-core/native-root-v1/porcelain-v1;raw-togit;sha1;no-config;no-textconv;quote-path;utf8".as_slice(),
-                env!("CARGO_PKG_VERSION").as_bytes(),
+                // The data producer, not an unrelated server or client release,
+                // defines compatibility. Bind the actual Git implementation,
+                // core features, codec revision and native closure independently.
                 env!("CARGO_PKG_RUST_VERSION").as_bytes(),
                 std::env::consts::ARCH.as_bytes(), std::env::consts::OS.as_bytes(),
                 include_bytes!("../Cargo.toml").as_slice(),
-                include_bytes!("../../../Cargo.toml").as_slice(),
-                include_bytes!("../../../Dockerfile").as_slice(),
-                include_bytes!("../../../Cargo.lock").as_slice(),
                 include_bytes!("../../../docs/gitoxide-source.json").as_slice(),
+                include_bytes!("../../../docs/codec-source.json").as_slice(),
                 include_bytes!("lib.rs").as_slice(), include_bytes!("blame.rs").as_slice(),
                 include_bytes!("blame_replacement.rs").as_slice(),
                 include_bytes!("blame_completed.rs").as_slice(),

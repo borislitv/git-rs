@@ -216,7 +216,7 @@ pub(super) fn publish(
         return Ok(());
     };
     let profile = Profile::verified(&env.options, env.resources)?;
-    let commit = gix::ObjectId::from(request.commit.0);
+    let commit = gix_hash::ObjectId::from(request.commit.0);
     let key = key(
         env,
         source,

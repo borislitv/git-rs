@@ -94,21 +94,18 @@ class Runtime:
         self.fixture_image = (inspect_image(fixture_image, revision, "runtime-fixture")
                               if fixture_image else None)
 
-    def arguments(self, env, *, fixture=False, service_account=None):
+    def arguments(self, env, *, fixture=False):
         image = self.fixture_image if fixture else self.image
         assert image, "the prebuilt Git-free runtime-fixture image is required"
         host_root = os.environ.get("GIT_RS_TEST_HOST_ROOT")
         controller_root = os.environ.get("GIT_RS_TEST_CONTROLLER_ROOT")
         assert bool(host_root) == bool(controller_root), "both fixture root mappings are required"
 
-        def host_path(path):
-            if not host_root:
-                return path
+        host_directory = self.directory
+        if host_root:
             root = Path(host_root)
             assert root.is_absolute() and ".." not in root.parts, "invalid Docker-host fixture root"
-            return root / path.relative_to(Path(controller_root).resolve(strict=True))
-
-        host_directory = host_path(self.directory)
+            host_directory = root / self.directory.relative_to(Path(controller_root).resolve(strict=True))
         assert "," not in str(host_directory) and "," not in str(self.directory), "fixture paths cannot contain commas"
         args = ["--pull=never", "--network", "host", "--read-only", "--cap-drop=ALL",
                 "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
@@ -116,14 +113,6 @@ class Runtime:
                 "--memory", "1024m", "--memory-swap", "1024m", "--cpus", "1",
                 "--pids-limit", "64", "--label", f"{LABEL}={self.owner}",
                 "--mount", f"type=bind,src={host_directory},dst={self.directory}"]
-        if service_account is not None:
-            account = Path(service_account).resolve(strict=True)
-            assert account.is_dir() and account.is_relative_to(self.directory.parent)
-            assert not account.is_relative_to(self.directory), "serving must not see maintenance credentials"
-            assert account.stat().st_uid == os.getuid() and account.stat().st_mode & 0o777 == 0o700
-            source = host_path(account)
-            assert "," not in str(source)
-            args += ["--mount", f"type=bind,src={source},dst=/var/run/secrets/kubernetes.io/serviceaccount,readonly"]
         # --mount refuses a missing daemon-side source instead of creating an
         # unrelated root-owned directory. Nested controllers must bind this exact
         # fixture path from their Docker host before starting the controller.
@@ -140,8 +129,7 @@ class Runtime:
                     stream.write("HOME=/var/empty/git-rs\nLC_ALL=C\n")
                     for key, value in sorted(env.items()):
                         if not (key.startswith("PG") or key.startswith("GIT_RS_")
-                                or key in {"SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_ORIGINAL_COMMAND", "GIT_PROTOCOL",
-                                           "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"}):
+                                or key in {"SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_ORIGINAL_COMMAND", "GIT_PROTOCOL"}):
                             continue
                         assert re.fullmatch(r"[A-Z][A-Z0-9_]*", key)
                         assert not any(byte in str(value) for byte in ("\n", "\r", "\0")), "invalid environment value"
@@ -154,8 +142,8 @@ class Runtime:
             name = None
         return args, image, name
 
-    def start(self, arguments, env, log, *, program=None, service_account=None):
-        args, image, environment = self.arguments(env, fixture=program is not None, service_account=service_account)
+    def start(self, arguments, env, log, *, program=None):
+        args, image, environment = self.arguments(env, fixture=program is not None)
         name = "git-rs-runtime-" + uuid.uuid4().hex
         if program is not None:
             args += ["--entrypoint", "/usr/bin/tini"]
@@ -171,8 +159,8 @@ class Runtime:
             if environment:
                 Path(environment).unlink()
 
-    def execute(self, arguments, env, *, data=None, ok=True, timeout=180, service_account=None):
-        args, image, environment = self.arguments(env, service_account=service_account)
+    def execute(self, arguments, env, *, data=None, ok=True, timeout=180):
+        args, image, environment = self.arguments(env)
         try:
             return run(["docker", "run", "--rm", "--interactive", *args, image, *arguments],
                        timeout=timeout, ok=ok, input=data)

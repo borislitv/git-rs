@@ -1,49 +1,37 @@
 {{- if .Values.migration.enabled }}
+{{- /* Apply alongside CNPG: pre-hooks cannot wait for its Secrets, post-hooks cannot unblock readiness. */}}
+{{- $pod := include "git-rs.migrationPod" . }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "git-rs.fullname" . }}-migrate
-  annotations:
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  name: {{ include "git-rs.fullname" . | trunc 42 | trimSuffix "-" }}-migrate-{{ sha256sum $pod | trunc 12 }}
 spec:
   activeDeadlineSeconds: {{ .Values.migration.activeDeadlineSeconds }}
   backoffLimit: 12
-  template:
-    {{- with .Values.migration.podAnnotations }}
-    metadata:
-      annotations:
-        {{- toYaml . | nindent 8 }}
-    {{- end }}
-    spec:
-      serviceAccountName: {{ include "git-rs.serviceAccount" . | quote }}
-      automountServiceAccountToken: false
-      restartPolicy: OnFailure
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-        - name: migrate
-          image: {{ include "git-rs.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [migrate]
-          securityContext:
-            runAsUser: 10001
-            runAsGroup: 10001
-            runAsNonRoot: true
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: [ALL]
-          env:
-            {{- include "git-rs.pgEnv" . | nindent 12 }}
-          volumeMounts:
-            - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
-      volumes:
-        - name: pg-ca
-          secret:
-            secretName: {{ include "git-rs.pgCASecret" . | quote }}
-            items:
-              - {key: {{ .Values.postgresql.serverCAKey | quote }}, path: ca.crt}
+  template: {{- $pod | nindent 4 }}
 {{- end }}
+
+{{- define "git-rs.migrationPod" -}}
+{{- with .Values.migration.podAnnotations }}
+metadata:
+  annotations: {{- toYaml . | nindent 4 }}
+{{- end }}
+spec:
+  serviceAccountName: {{ include "git-rs.serviceAccount" . | quote }}
+  automountServiceAccountToken: false
+  restartPolicy: OnFailure
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets: {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: migrate
+      image: {{ include "git-rs.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      args: [migrate]
+      securityContext: {{- include "ha.restricted" . | nindent 8 }}
+      env: {{- include "git-rs.pgEnv" . | nindent 8 }}
+      volumeMounts:
+        - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
+  volumes:
+    {{- include "ha.sourceCA" . | nindent 4 }}
+{{- end -}}

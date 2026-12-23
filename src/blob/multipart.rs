@@ -266,18 +266,9 @@ impl UploadPlan {
         Ok(plan)
     }
 
-    pub fn write<P: VerifiedObjectProvider>(
-        &self,
-        source: &SnapshotSession<P>,
-        selection: &ObjectSelection,
-        control: &Control,
-        budget: &CapacityBudget,
-    ) -> Result<Pack> {
-        self.write_with_layout(source, selection, control, budget)
-            .map(|(pack, _)| pack)
-    }
-
-    pub(crate) fn write_with_layout<P: VerifiedObjectProvider>(
+    /// The indexed writer emits only full entries or REF deltas whose bases
+    /// are in this same selection. This says nothing about receive validation.
+    pub(crate) fn write<P: VerifiedObjectProvider>(
         &self,
         source: &SnapshotSession<P>,
         selection: &ObjectSelection,
@@ -627,7 +618,7 @@ mod diagnostics_tests {
     // without keeping the provider alive on behalf of the job.
     struct BlobSource {
         identity: SnapshotIdentity,
-        id: gix::ObjectId,
+        id: gix_hash::ObjectId,
         _hold: Arc<()>,
     }
     impl VerifiedObjectProvider for BlobSource {
@@ -637,19 +628,19 @@ mod diagnostics_tests {
 
         fn header(
             &self,
-            id: &gix::hash::oid,
+            id: &gix_hash::oid,
             control: &Control,
-        ) -> Result<Option<gix::objs::Header>> {
+        ) -> Result<Option<gix_object::Header>> {
             control.check()?;
-            Ok((id == self.id.as_ref()).then_some(gix::objs::Header {
-                kind: gix::objs::Kind::Blob,
+            Ok((id == self.id.as_ref()).then_some(gix_object::Header {
+                kind: gix_object::Kind::Blob,
                 size: CONTENTS.len() as u64,
             }))
         }
 
         fn object(
             &self,
-            id: &gix::hash::oid,
+            id: &gix_hash::oid,
             control: &Control,
             budget: &CapacityBudget,
             limits: ReadLimits,
@@ -663,7 +654,7 @@ mod diagnostics_tests {
             let mut data = budget.buffer(CONTENTS.len())?;
             data.extend_controlled(CONTENTS, CONTENTS.len(), control)?;
             Ok(Some(Object {
-                kind: gix::objs::Kind::Blob,
+                kind: gix_object::Kind::Blob,
                 data,
             }))
         }
@@ -740,9 +731,9 @@ mod diagnostics_tests {
             identity: SnapshotIdentity {
                 source: b"synthetic-multipart-source".to_vec(),
                 generation: b"one".to_vec(),
-                object_hash: gix::hash::Kind::Sha1,
+                object_hash: gix_hash::Kind::Sha1,
             },
-            id: gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, CONTENTS)
+            id: gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, CONTENTS)
                 .unwrap(),
             _hold: hold,
         };

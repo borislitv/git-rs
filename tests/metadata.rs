@@ -64,11 +64,11 @@ fn snapshot_stage_metrics_distinguish_committed_lease_catalog_and_failed_authori
 #[test]
 #[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
 fn readiness_requires_writable_transactions_on_the_primary() {
-    use git_rs::health::WRITABLE_PRIMARY_SQL;
-    let query = format!("BEGIN READ ONLY; {WRITABLE_PRIMARY_SQL} COMMIT;");
-    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+    metadata::migrate().unwrap();
+    let query = format!("BEGIN READ ONLY; {}; COMMIT;", metadata::SOURCE_READY_SQL);
+    assert!(metadata::source_initialized().unwrap());
     assert_eq!(metadata::sql(&query).unwrap().trim(), "f");
-    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+    assert!(metadata::source_initialized().unwrap());
 }
 
 #[test]
@@ -588,9 +588,15 @@ fn physical_pack_order_survives_numeric_collation() {
         ))
         .unwrap();
         drop(lease);
-        let (snapshot, _hold) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
-        assert_eq!(snapshot.packs[0].pack_key, "full.pack");
-        assert_eq!(snapshot.packs[1].pack_key, "delta.pack");
+        let (serving, hold) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
+        drop(hold);
+        let hold = Barrier::acquire(&initial.id, false).unwrap();
+        let maintenance = metadata::held_snapshot(&initial.id, &hold).unwrap();
+        for snapshot in [&serving, &maintenance] {
+            assert_eq!(snapshot.packs.len(), 2);
+            assert_eq!(snapshot.packs[0].pack_key, "full.pack");
+            assert_eq!(snapshot.packs[1].pack_key, "delta.pack");
+        }
     });
 }
 
@@ -1501,7 +1507,7 @@ fn failed_late_catalog_query_never_returns_a_partial_snapshot() {
         }
     }
     let mut locker = Locker(
-        Command::new("/usr/bin/psql")
+        Command::new("psql")
             .args(["-X", "-qAt", "-v", "ON_ERROR_STOP=1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

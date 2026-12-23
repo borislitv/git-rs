@@ -24,9 +24,16 @@ fn packet(bytes: &[u8], output: &mut Vec<u8>) {
     output.extend_from_slice(bytes);
 }
 
-fn fixture(version: Version) -> Result<(Session, gix::ObjectId, gix::ObjectId, CapacityBudget)> {
+fn fixture(
+    version: Version,
+) -> Result<(
+    Session,
+    gix_hash::ObjectId,
+    gix_hash::ObjectId,
+    CapacityBudget,
+)> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let hidden = graph.commit(tree, &[], 2)?;
@@ -51,7 +58,7 @@ fn fixture(version: Version) -> Result<(Session, gix::ObjectId, gix::ObjectId, C
     Ok((session, tip, hidden, budget))
 }
 
-fn v0(want: gix::ObjectId) -> Vec<u8> {
+fn v0(want: gix_hash::ObjectId) -> Vec<u8> {
     let mut bytes = Vec::new();
     packet(format!("want {want}\n").as_bytes(), &mut bytes);
     bytes.extend_from_slice(b"0000");
@@ -62,7 +69,7 @@ fn v0(want: gix::ObjectId) -> Vec<u8> {
 #[test]
 fn upload_advertises_all_ten_thousand_supported_catalog_refs() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let refs: Vec<_> = (0..10_000)
@@ -107,7 +114,7 @@ fn upload_advertises_all_ten_thousand_supported_catalog_refs() -> Result<()> {
 #[test]
 fn upload_borrows_full_length_catalog_names_under_its_own_working_set_budget() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let refs: Vec<_> = (0..10_000)
@@ -155,7 +162,7 @@ fn full_catalog_fetch_accepts_the_native_head_want_but_retains_a_wire_bound() ->
     for version in [Version::V0, Version::V1, Version::V2] {
         for count in [10_001, 10_002] {
             let mut graph = Graph::default();
-            let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+            let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
             let tree = graph.tree(b"file", blob)?;
             let tip = graph.commit(tree, &[], 1)?;
             let refs: Vec<_> = (0..10_000)

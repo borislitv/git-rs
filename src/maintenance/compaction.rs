@@ -113,10 +113,8 @@ struct Built {
 
 // Cold packs stop participating until enough peers accumulate. Never omit an
 // unknown layout: an old REF delta may depend on any other catalog entry.
-fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) -> Vec<usize> {
-    let candidates: Vec<_> = (0..packs.len())
-        .filter(|i| !bootstrap.contains(i))
-        .collect();
+fn select(packs: &[Pack], pinned: &BTreeSet<usize>, full: &BTreeSet<&str>) -> Vec<usize> {
+    let candidates: Vec<_> = (0..packs.len()).filter(|i| !pinned.contains(i)).collect();
     if candidates.len() < 2 {
         return Vec::new();
     }
@@ -216,9 +214,7 @@ impl CpuJob for Build {
             SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)?;
         // Keep only verified independent physical representations in place.
         let objects = snapshot.catalog_objects_except(&self.retained)?;
-        let (pack, full) = self
-            .plan
-            .write_with_layout(&snapshot, &objects, control, budget)?;
+        let (pack, full) = self.plan.write(&snapshot, &objects, control, budget)?;
         let replaced = self
             .source
             .snapshot
@@ -273,12 +269,30 @@ pub(super) fn run(
         return Ok(Outcome::Complete);
     }
     let input = Input::snapshot(&source.snapshot)?;
-    let bootstrap = metadata::receive_closed_packs(&source.snapshot)?;
+    let mut pinned = metadata::receive_closed_packs(&source.snapshot)?;
+    let repo = text(&source.snapshot.id);
     let rows = metadata::sql(&format!(
-        "SELECT native_hash FROM full_object_catalog WHERE repo_id={}::uuid;",
-        text(&source.snapshot.id)
+        "SELECT 'full',native_hash FROM full_object_catalog WHERE repo_id={repo}::uuid \
+         UNION ALL SELECT 'delta',pack_key FROM self_contained_delta_catalog WHERE repo_id={repo}::uuid;"
     ))?;
-    let selected = select(&source.snapshot.packs, &bootstrap, &rows.lines().collect());
+    let mut full = BTreeSet::new();
+    let packs = &source.snapshot.packs;
+    for row in rows.lines() {
+        match row.split_once('\t') {
+            Some(("full", hash)) => {
+                full.insert(hash);
+            }
+            // Only truncate can publish this layout, replacing the whole
+            // catalog. Keep its one REF pack intact like an OFS bootstrap.
+            Some(("delta", key)) => {
+                if let Some(i) = packs.iter().position(|p| p.pack_key == key) {
+                    pinned.insert(i);
+                }
+            }
+            _ => return Err(invalid("invalid compaction layout framing")),
+        }
+    }
+    let selected = select(packs, &pinned, &full);
     if selected.is_empty() {
         return Ok(Outcome::Complete);
     }
@@ -403,6 +417,20 @@ mod tests {
             [1, 2, 3, 4, 5, 6]
         );
         assert!(select(&packs, &BTreeSet::from([6]), &full).is_empty());
+    }
+
+    #[test]
+    fn a_large_rewrite_requires_evidence_to_leave_it_out_of_a_small_group() {
+        let mut packs = vec![pack(0, 20 << 20, 28_001_100)];
+        packs.extend((1..=8).map(|i| pack(i, 512, 1156)));
+        let small = packs[1..].iter().map(|p| p.hash.as_str()).collect();
+        let hot = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(plan(&packs), hot);
+        assert_eq!(select(&packs, &BTreeSet::from([0]), &small), hot);
+        assert_eq!(
+            select(&packs, &BTreeSet::new(), &small),
+            [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
     }
 
     #[test]

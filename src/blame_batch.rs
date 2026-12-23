@@ -5,7 +5,8 @@ use crate::{
     invalid,
 };
 use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation, Control};
-use gix::{ObjectId, objs::Kind};
+use gix_hash::ObjectId;
+use gix_object::Kind;
 use openssl::{
     hash::MessageDigest,
     pkey::{PKey, Private},
@@ -694,8 +695,8 @@ pub(crate) fn verify_object(
     bytes: &[u8],
     control: &Control,
 ) -> Result<()> {
-    let mut hash = gix::hash::hasher(oid.kind());
-    hash.update(&gix::objs::encode::loose_header(kind, bytes.len() as u64));
+    let mut hash = gix_hash::hasher(oid.kind());
+    hash.update(&gix_object::encode::loose_header(kind, bytes.len() as u64));
     for part in bytes.chunks(32 * 1024) {
         control.check()?;
         hash.update(part);

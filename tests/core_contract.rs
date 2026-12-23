@@ -17,16 +17,16 @@ use std::{
 
 struct Fixture {
     packs: Vec<Pack>,
-    objects: Vec<(gix::ObjectId, Vec<u8>)>,
-    blob: gix::ObjectId,
+    objects: Vec<(gix_hash::ObjectId, Vec<u8>)>,
+    blob: gix_hash::ObjectId,
 }
 
 impl Fixture {
     fn packed() -> Result<Self> {
-        let base = oid(gix::objs::Kind::Blob, b"hello")?;
-        let middle = oid(gix::objs::Kind::Blob, b"hello!")?;
-        let blob = oid(gix::objs::Kind::Blob, b"hello!!")?;
-        let base_entry = full(gix::objs::Kind::Blob, b"hello");
+        let base = oid(gix_object::Kind::Blob, b"hello")?;
+        let middle = oid(gix_object::Kind::Blob, b"hello!")?;
+        let blob = oid(gix_object::Kind::Blob, b"hello!!")?;
+        let base_entry = full(gix_object::Kind::Blob, b"hello");
         let mut ofs = vec![0x66, u8::try_from(base_entry.len())?];
         ofs.extend_from_slice(&compressed(&[5, 6, 0x90, 5, 1, b'!']));
         let mut reference = vec![0x76];
@@ -42,7 +42,7 @@ impl Fixture {
         })
     }
 
-    fn object(&mut self, kind: gix::objs::Kind, bytes: &[u8]) -> Result<gix::ObjectId> {
+    fn object(&mut self, kind: gix_object::Kind, bytes: &[u8]) -> Result<gix_hash::ObjectId> {
         let id = oid(kind, bytes)?;
         self.objects.push((id, full(kind, bytes)));
         Ok(id)
@@ -50,17 +50,17 @@ impl Fixture {
 
     fn commit(
         &mut self,
-        tree: gix::ObjectId,
-        parents: &[gix::ObjectId],
+        tree: gix_hash::ObjectId,
+        parents: &[gix_hash::ObjectId],
         time: u64,
         message: &str,
-    ) -> Result<gix::ObjectId> {
+    ) -> Result<gix_hash::ObjectId> {
         let mut data = format!("tree {tree}\n");
         for parent in parents {
             data.push_str(&format!("parent {parent}\n"));
         }
         data.push_str(&format!("author A <a@example.invalid> {time} +0000\ncommitter A <a@example.invalid> {time} +0000\n\n{message}\n"));
-        self.object(gix::objs::Kind::Commit, data.as_bytes())
+        self.object(gix_object::Kind::Commit, data.as_bytes())
     }
 
     fn source(mut self) -> Result<Source> {
@@ -91,7 +91,7 @@ fn root_snapshot_resolves_cross_pack_ranges_and_all_merge_parents() -> Result<()
     let blob = fixture.blob;
     let mut tree_data = b"100644 byte-\xff\0".to_vec();
     tree_data.extend_from_slice(blob.as_slice());
-    let tree = fixture.object(gix::objs::Kind::Tree, &tree_data)?;
+    let tree = fixture.object(gix_object::Kind::Tree, &tree_data)?;
     let root = fixture.commit(tree, &[], 900, "root")?;
     let first = fixture.commit(tree, &[root], 1, "first")?;
     let second = fixture.commit(tree, &[root], 1000, "second")?;
@@ -124,12 +124,12 @@ fn root_snapshot_resolves_cross_pack_ranges_and_all_merge_parents() -> Result<()
             .collect::<Vec<_>>(),
         vec![merge, second, root, first]
     );
-    let absent = gix::ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?;
+    let absent = gix_hash::ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?;
     assert!(
         odb.object(&absent)?.is_none(),
         "an absent empty tree is not virtual source membership"
     );
-    assert!(gix::objs::FindHeader::try_header(&odb, &absent)?.is_none());
+    assert!(gix_object::FindHeader::try_header(&odb, &absent)?.is_none());
     assert!(odb.find_in(&absent, &mut destination)?.is_none());
     assert!(destination.as_slice().is_empty());
     drop(destination);
@@ -152,10 +152,10 @@ fn root_snapshot_resolves_cross_pack_ranges_and_all_merge_parents() -> Result<()
 
 #[test]
 fn root_ranges_reject_corrupt_physical_identity_and_unadmitted_find_growth() -> Result<()> {
-    let good = oid(gix::objs::Kind::Blob, b"good")?;
+    let good = oid(gix_object::Kind::Blob, b"good")?;
     let source = Source::new(vec![Pack::new(&[(
         good,
-        full(gix::objs::Kind::Blob, b"evil"),
+        full(gix_object::Kind::Blob, b"evil"),
     )])?]);
     let budget = CapacityBudget::new(8 * 1024 * 1024);
     let odb = source.open(control(), budget.clone(), limits())?;
@@ -171,7 +171,7 @@ fn root_ranges_reject_corrupt_physical_identity_and_unadmitted_find_growth() -> 
         .source()?
         .open(control(), budget.clone(), limits())?;
     let mut raw = Vec::new();
-    assert!(gix::objs::Find::try_find(&odb, &blob, &mut raw).is_err());
+    assert!(gix_object::Find::try_find(&odb, &blob, &mut raw).is_err());
     assert_eq!(
         raw.capacity(),
         0,
@@ -186,13 +186,13 @@ fn root_ranges_reject_corrupt_physical_identity_and_unadmitted_find_growth() -> 
 #[test]
 fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<()> {
     use git_rs_core::blame::{BlameError, BlameOptions, BlameRequest, MAX_BLOB_BYTES};
-    use gix::odb::pack::data::entry::Header;
+    use gix_pack::data::entry::Header;
 
     // Each default copy reads the same 64 KiB from offset zero. Only the
     // result crosses the limit when the base is a single such block.
     const COPY: usize = 64 * 1024;
     fn reference(
-        base_id: gix::ObjectId,
+        base_id: gix_hash::ObjectId,
         base_size: usize,
         copies: usize,
         expected_bytes: usize,
@@ -229,8 +229,8 @@ fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<
     encoder.write_all(&[0])?;
     blob_hash.update(&[0]);
     delta_hash.update(&[0, b'x']);
-    let blob = gix::ObjectId::from(blob_hash.finish());
-    let delta = gix::ObjectId::from(delta_hash.finish());
+    let blob = gix_hash::ObjectId::from(blob_hash.finish());
+    let delta = gix_hash::ObjectId::from(delta_hash.finish());
     // Git pack entry: full blob, declared size 128 MiB + 1.
     let mut blob_entry = vec![0xb1, 0x80, 0x80, 0x80, 0x04];
     blob_entry.extend_from_slice(&encoder.finish()?);
@@ -241,19 +241,19 @@ fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<
     for selected in [blob, delta] {
         let mut tree = b"100644 file\0".to_vec();
         tree.extend_from_slice(selected.as_slice());
-        let tree_id = oid(gix::objs::Kind::Tree, &tree)?;
+        let tree_id = oid(gix_object::Kind::Tree, &tree)?;
         let commit = format!(
             "tree {tree_id}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\nsynthetic\n"
         );
-        let commit_id = oid(gix::objs::Kind::Commit, commit.as_bytes())?;
-        entries.push((tree_id, full(gix::objs::Kind::Tree, &tree)));
-        entries.push((commit_id, full(gix::objs::Kind::Commit, commit.as_bytes())));
+        let commit_id = oid(gix_object::Kind::Commit, commit.as_bytes())?;
+        entries.push((tree_id, full(gix_object::Kind::Tree, &tree)));
+        entries.push((commit_id, full(gix_object::Kind::Commit, commit.as_bytes())));
         commits.push(commit_id);
     }
     let original = Source::new(vec![Pack::new(&entries)?]);
     // Keep the original oversized-base case. Reuse its exact result OID and
     // commit in a second pack without hashing or expanding another 128 MiB.
-    let base = oid(gix::objs::Kind::Blob, &block[..COPY])?;
+    let base = oid(gix_object::Kind::Blob, &block[..COPY])?;
     let mut entry = Vec::new();
     Header::Blob.write_to(COPY as u64, &mut entry)?;
     let mut encoder = flate2::write::ZlibEncoder::new(entry, flate2::Compression::fast());
@@ -262,7 +262,7 @@ fn range_blame_rejects_oversized_full_and_delta_blobs_before_decode() -> Result<
     entries[1] = (delta, reference(base, COPY, copies, 2058)?);
     let mut small = block[..COPY].to_vec();
     small.extend_from_slice(&[0, b'x']);
-    let control_id = oid(gix::objs::Kind::Blob, &small)?;
+    let control_id = oid(gix_object::Kind::Blob, &small)?;
     entries.push((control_id, reference(base, COPY, 1, 10)?));
     let bounded = Source::new(vec![Pack::new(&entries)?]);
     let options = BlameOptions::default();

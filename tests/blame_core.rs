@@ -643,19 +643,19 @@ impl Drop for Hold {
 }
 struct MemorySource {
     identity: SnapshotIdentity,
-    objects: BTreeMap<[u8; 20], (gix::objs::Kind, Vec<u8>)>,
+    objects: BTreeMap<[u8; 20], (gix_object::Kind, Vec<u8>)>,
     hold: Arc<Hold>,
 }
 impl MemorySource {
-    fn insert(&mut self, kind: gix::objs::Kind, bytes: &[u8]) -> gix::ObjectId {
+    fn insert(&mut self, kind: gix_object::Kind, bytes: &[u8]) -> gix_hash::ObjectId {
         // Independent Git loose-object hash, not the provider/core hash helper.
         let mut physical = format!("{kind} {}\0", bytes.len()).into_bytes();
         physical.extend_from_slice(bytes);
         let id = openssl::sha::sha1(&physical);
         self.objects.insert(id, (kind, bytes.to_vec()));
-        gix::ObjectId::from(id)
+        gix_hash::ObjectId::from(id)
     }
-    fn get(&self, id: &gix::hash::oid) -> Option<&(gix::objs::Kind, Vec<u8>)> {
+    fn get(&self, id: &gix_hash::oid) -> Option<&(gix_object::Kind, Vec<u8>)> {
         let key: &[u8; 20] = id.as_bytes().try_into().ok()?;
         self.objects.get(key)
     }
@@ -664,16 +664,16 @@ impl VerifiedObjectProvider for MemorySource {
     fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }
-    fn header(&self, id: &gix::hash::oid, control: &Control) -> Result<Option<gix::objs::Header>> {
+    fn header(&self, id: &gix_hash::oid, control: &Control) -> Result<Option<gix_object::Header>> {
         control.check()?;
-        Ok(self.get(id).map(|(kind, data)| gix::objs::Header {
+        Ok(self.get(id).map(|(kind, data)| gix_object::Header {
             kind: *kind,
             size: data.len() as u64,
         }))
     }
     fn object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,
@@ -707,18 +707,18 @@ fn real_core_porcelain_survives_job_scope_and_holds_capacity_and_source_until_co
     let identity = SnapshotIdentity {
         source: b"synthetic".to_vec(),
         generation: vec![1],
-        object_hash: gix::hash::Kind::Sha1,
+        object_hash: gix_hash::Kind::Sha1,
     };
     let mut source = MemorySource {
         identity: identity.clone(),
         objects: BTreeMap::new(),
         hold,
     };
-    let blob = source.insert(gix::objs::Kind::Blob, b"hello\n");
+    let blob = source.insert(gix_object::Kind::Blob, b"hello\n");
     let mut tree = b"100644 file\0".to_vec();
     tree.extend_from_slice(blob.as_bytes());
-    let tree = source.insert(gix::objs::Kind::Tree, &tree);
-    let commit = source.insert(gix::objs::Kind::Commit, format!(
+    let tree = source.insert(gix_object::Kind::Tree, &tree);
+    let commit = source.insert(gix_object::Kind::Commit, format!(
         "tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter B <b@example.invalid> 2 +0000\n\nroot\n").as_bytes());
     let expected = format!(
         "{commit} 1 1 1\nauthor A\nauthor-mail <a@example.invalid>\nauthor-time 1\nauthor-tz +0000\ncommitter B\ncommitter-mail <b@example.invalid>\ncommitter-time 2\ncommitter-tz +0000\nsummary root\nfilename file\n\thello\n"
