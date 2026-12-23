@@ -70,8 +70,9 @@ pub trait PriorClosure {
     fn identity(&self) -> &crate::SnapshotIdentity;
     fn contains(&self, id: &oid) -> Result<bool>;
 
-    /// A type-checked blob has no descendants. Implementations can avoid
-    /// expensive history lookups here while preserving packed boundaries.
+    /// Called after verifying the blob and any filename-dependent context.
+    /// A positive answer exempts this proven leaf from the visited set;
+    /// it never prunes descendants or proves anything about other objects.
     fn contains_blob(&self, id: &oid) -> Result<bool> {
         self.contains(id)
     }

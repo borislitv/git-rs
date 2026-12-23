@@ -506,6 +506,10 @@ struct ReceiveHistory<'a> {
 }
 
 impl ReceiveHistory<'_> {
+    fn proven_target(&self, id: &gix::hash::oid) -> Result<bool> {
+        Ok(!self.tips.is_empty() && self.tips.contains(&oid(id.to_owned())?))
+    }
+
     fn in_bootstrap(&self, id: &gix::hash::oid) -> Result<bool> {
         if self.packs.is_empty() {
             return Ok(false);
@@ -521,7 +525,7 @@ impl PriorClosure for ReceiveHistory<'_> {
     }
 
     fn contains(&self, id: &gix::hash::oid) -> Result<bool> {
-        if !self.tips.is_empty() && self.tips.contains(&oid(id.to_owned())?) {
+        if self.proven_target(id)? {
             // The combined provider might have served an incoming duplicate.
             // Require the boundary to exist in the held, authenticated source.
             return self.old.in_authenticated_pack(id, |_| true);
@@ -530,9 +534,12 @@ impl PriorClosure for ReceiveHistory<'_> {
     }
 
     fn contains_blob(&self, id: &gix::hash::oid) -> Result<bool> {
-        // Keep the existing bootstrap accounting. An ordinary tip proof
-        // would scan the whole pack without saving any descendant visits.
-        self.in_bootstrap(id)
+        // The walk has verified the blob bytes, type and filename context.
+        // Exempt a proven leaf from the new-object count only if the held
+        // index also contains it (the bytes may be an incoming duplicate).
+        // There are no descendants to skip, so no whole-pack scan is needed.
+        Ok(self.in_bootstrap(id)?
+            || (self.proven_target(id)? && self.old.pack_location(id)?.is_some()))
     }
 }
 

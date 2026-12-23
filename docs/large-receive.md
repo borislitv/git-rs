@@ -157,8 +157,10 @@ publication. Proofs bind to journal entries, validator version, storage epoch
 and the exact ordered catalog manifest. A later push checks the held manifest
 and authenticates the pack containing the boundary object before pruning its
 descendants. An ordinary blob target has no descendants: the receiver checks
-the object and its context directly. A delete-only push neither loads these
-proofs nor rewrites the catalog manifest. Reuse relies on continued availability
+the object and its context directly. A proven leaf present in the held index
+is exempt from the graph count, while reads and decoded bytes remain charged.
+A delete-only push neither loads these proofs nor rewrites the catalog
+manifest. Reuse relies on continued availability
 of immutable objects in the rest of the catalog;
 it does not re-read every ancestor pack or serve as a storage integrity scan.
 Continue independent pack and index verification. The original fast-forward

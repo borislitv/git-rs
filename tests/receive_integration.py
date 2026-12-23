@@ -1102,6 +1102,37 @@ def incremental_history(f):
     f.results["ordinary_receive_over_baseline"] = True
 
 
+def proven_blob_boundary(f):
+    """A verified tag target should not consume another graph slot on a fast-forward."""
+    slug = "team/proven-blob"
+    f.cli("create", slug, "alice")
+    source = f.base / "blob-boundary"
+    f.git(f.base, "init", "-b", "main", source)
+    header = (b"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+              b"data 6\nleaves\n")
+    # 99,499 blobs + 498 subtrees + root and commit. Two new files
+    # raise the next walk to 100,001 objects, excluding the proven parent.
+    stream = bytearray(header)
+    for i in range(99_499):
+        stream.extend(f"M 100644 inline d{i // 200:03d}/f{i:05d}\ndata 5\n{i:05d}\n".encode())
+    stream.extend(b"\n" + header + b"M 100644 inline a\ndata 1\na\nM 100644 inline b\ndata 1\nb\n\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    assert f.git(source, "rev-list", "--objects", "HEAD^").stdout.count(b"\n") == 99_999
+    _, port = f.start("blob-boundary")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    f.git(source, "-c", "pack.window=0", "push", url, "HEAD^:refs/heads/main")
+    before = f.git(source, "ls-remote", "--refs", url).stdout
+    assert f.git(source, "push", url, "main", ok=False).returncode
+    assert f.git(source, "ls-remote", "--refs", url).stdout == before
+    f.git(source, "tag", "held", "HEAD^:d000/f00000")
+    f.git(source, "push", url, "refs/tags/held")
+    f.git(source, "push", url, "main")
+    tip = f.git(source, "rev-parse", "main").stdout.strip()
+    assert f.git(source, "ls-remote", "--heads", url, "main").stdout == tip + b"\trefs/heads/main\n"
+    f.stop("blob-boundary")
+    f.results["proven_blob_at_graph_limit"] = True
+
+
 def large_incremental_export(f):
     """Full fetch and backup must still work beyond a million distinct objects."""
     slug = "team/incremental-export"
@@ -1273,6 +1304,7 @@ def run(args):
             incremental_history(f)
             if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
                 large_bootstrap(f, helper)
+                proven_blob_boundary(f)
                 f.env["GIT_RS_CACHE_BYTES"] = str(256 << 20)
                 large_incremental_export(f)
             f.results["status"] = "passed"
