@@ -44,8 +44,11 @@ zstd-safe = { version = "=8.4.0", default-features = false, features = ["std", "
 memfd = "0.6.6"
 tokio = { version = "1", features = ["test-util"] }
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
+
+[lints]
+workspace = true
 
 [profile.release]
 lto = "thin"

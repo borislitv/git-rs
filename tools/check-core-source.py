@@ -274,6 +274,13 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
     codec_source = f"git+{CODEC_REPOSITORY}?rev={CODEC_REV}#{CODEC_REV}"
     manifests = [tomllib.loads((root / path).read_text()) for path in
                   ("Cargo.toml", "crates/git-core/Cargo.toml")]
+    workspace = manifests[0]["workspace"]
+    if workspace.get("lints", {}).get("rust", {}).get("unsafe_code") != "forbid":
+        raise ValueError("the workspace must forbid unsafe Rust")
+    for directory in [".", *workspace["members"]]:
+        path = root / directory / "Cargo.toml"
+        if tomllib.loads(path.read_text()).get("lints", {}).get("workspace") is not True:
+            raise ValueError(f"{directory}: all targets must inherit the workspace lints")
     for name, profile in RECEIVE_DEPENDENCIES.items():
         required = {"git": REPOSITORY, "rev": rev, "default-features": False, **profile}
         if manifests[1].get("dependencies", {}).get(name) != required:

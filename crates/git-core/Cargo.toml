@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.99"
 description = "Bounded cooperative Git computation core"
 
+[lints]
+workspace = true
+
 [dependencies]
 crc32fast = "=1.5.4"
 gix-actor = { git = "https://github.com/borislitv/gitoxide", rev = "cbac24a0fcad041acb73973e58212dcc71be9a1f", version = "=0.44.1", default-features = false }

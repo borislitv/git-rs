@@ -39,6 +39,8 @@ class SourcePolicyTests(unittest.TestCase):
             (self.root / "docs" / path.name).write_bytes(path.read_bytes())
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text(
+            '[workspace]\nmembers = ["crates/git-core"]\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
+            '[lints]\nworkspace = true\n'
             f'[dependencies]\ngix = {{ git = "{REPO}", rev = "{REV}" }}\n'
             'zstd-safe = { version = "=8.4.0", default-features = false, features = ["std", "vendored"] }\n'
             f'gix-packetline = {{ git = "{REPO}", rev = "{REV}", version = "=0.24.1", default-features = false, features = ["blocking-io"] }}\n'
@@ -51,6 +53,7 @@ class SourcePolicyTests(unittest.TestCase):
                     ("gix-config", "0.62.1", ""), ("gix-url", "0.40.1", ""),
                     ("gix-traverse", "0.64.0", ""), ("gix-validate", "0.13.1", ""))
         self.core_manifest.write_text(
+            '[lints]\nworkspace = true\n'
             f'[dependencies]\ngix-object = {{ git = "{REPO}", rev = "{REV}" }}\n'
             f'iconv-native = {{ git = "{CODEC_REPO}", rev = "{CODEC_REV}", version = "=0.1.0", default-features = false, features = ["libc-iconv"] }}\n'
             + "".join(f'{name} = {{ git = "{REPO}", rev = "{REV}", version = "={version}", default-features = false{features} }}\n'
@@ -92,6 +95,12 @@ class SourcePolicyTests(unittest.TestCase):
         (self.root / "Cargo.lock").write_text(self.lock.replace(SOURCE, SOURCE[:-40] + "b" * 40, 1))
         self.assert_rejected("mixed revision")
 
+    def test_workspace_lints_apply_to_every_package(self):
+        self.core_manifest.write_text(self.core_manifest.read_text().replace("workspace = true", ""))
+        self.assert_rejected("inherit the workspace lints")
+        self.manifest.write_text(self.manifest.read_text().replace('"forbid"', '"deny"'))
+        self.assert_rejected("must forbid unsafe Rust")
+
     def test_coherent_unqualified_revision_is_rejected(self):
         for name in ("docs/gitoxide-source.json", "Cargo.toml", "crates/git-core/Cargo.toml", "Cargo.lock"):
             path = self.root / name
@@ -109,7 +118,7 @@ class SourcePolicyTests(unittest.TestCase):
                 self.assert_rejected("retained hashbrown 0.16.1 lock edge")
 
     def test_missing_manifest_pin_is_rejected(self):
-        (self.root / "Cargo.toml").write_text(f'[dependencies]\ngix = {{ git = "{REPO}" }}\n')
+        self.manifest.write_text(self.manifest.read_text().replace(f', rev = "{REV}"', "", 1))
         self.assert_rejected("missing or mixed")
 
     def test_duplicate_gitoxide_types_are_rejected(self):

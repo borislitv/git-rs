@@ -6,6 +6,9 @@ rust-version = "1.99"
 description = "Optional Git external command for server-assisted blame"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }
 openssl = "0.10"
