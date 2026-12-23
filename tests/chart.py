@@ -192,10 +192,12 @@ def repository_ha_contracts(helm, reject):
     scalars = render(helm, profile | {
         "fullnameOverride": "null", "maintenance": {"enabled": True, "leaseName": "false",
                                                   "serviceAccount": {"name": "yes"}},
+        "monitoring": {"podMonitor": {"enabled": True}},
         "http": {"credentialsSecret": "no", "credentialsKey": "123"},
         "postgresql": {"passwordSecret": "off", "passwordKey": "456"},
     }, file=values, release="true")
     instance = "app.kubernetes.io/instance"
+    assert resource(scalars, "PodMonitor")["metadata"]["name"] == "null"
     assert resource(scalars, "Service", "null")["spec"]["selector"][instance] == "true"
     assert resource(scalars, "HTTPRoute", "null")["spec"]["rules"][0]["backendRefs"][0]["name"] == "null"
     for name in ("null", "null-maintenance", "null-warmer"):
