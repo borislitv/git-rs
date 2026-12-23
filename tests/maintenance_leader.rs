@@ -104,6 +104,24 @@ fn partial_source_refresh_cannot_admit_direct_clients_or_workers() -> Result<()>
             metadata::sql(&format!("ALTER {kind} unavailable RENAME TO {name};"))?;
             assert!(metadata::source_initialized()?, "{name}");
         }
+        // The early v3 journal accepted a single all-or-nothing decision.
+        // Its old signature must neither admit a new writer nor survive refresh.
+        metadata::sql(
+            "DROP FUNCTION receive_record_tips(uuid,uuid,bigint,integer,boolean[]);
+             CREATE FUNCTION receive_record_tips(uuid,uuid,bigint,integer) RETURNS void
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'obsolete receive API'; END $$;",
+        )?;
+        assert!(!metadata::source_initialized()?);
+        assert!(metadata::leased_snapshot(slug, "alice", true).is_err());
+        metadata::migrate()?;
+        assert!(metadata::source_initialized()?);
+        assert_eq!(
+            metadata::sql(
+                "SELECT to_regprocedure('git_rs.receive_record_tips(uuid,uuid,bigint,integer)') IS NULL;"
+            )?
+            .trim(),
+            "t"
+        );
         metadata::sql("DROP FUNCTION warm_claim(uuid);")?;
         assert!(metadata::source_initialized()?);
         assert!(metadata::require_repository_warmer().is_err());

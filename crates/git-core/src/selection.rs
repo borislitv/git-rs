@@ -244,11 +244,12 @@ impl<S: crate::pack::ranges::PackSource> SnapshotSession<crate::pack::ranges::Ra
         retained: &std::collections::BTreeSet<usize>,
     ) -> Result<ObjectSelection> {
         let mut selection = ObjectSelection::empty(self)?;
+        let mut checked = Set::new(self.capacity.clone(), retained.len())?;
         self.provider.for_each_object_in(
             &self.control,
             |pack| !retained.contains(&pack),
             |id| {
-                if !self.retained_copy(&id, retained)? {
+                if !self.retained_copy(&id, retained, &mut checked)? {
                     selection.insert(self, id)?;
                 }
                 Ok(())

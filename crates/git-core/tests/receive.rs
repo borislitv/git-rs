@@ -1050,6 +1050,48 @@ fn opaque_messages_folded_extensions_and_optional_tagger_do_not_scan_as_headers(
         .unwrap();
     assert_eq!(result.warnings().len(), 1);
     assert_eq!(result.warnings()[0].kind, WarningKind::MissingTagger);
+    assert_eq!(result.into_target_proofs().unwrap().warning_free(), [false]);
+}
+
+#[test]
+fn target_warnings_follow_shared_descendants_and_filename_context() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"[submodule \"x\"\npath = sub\n".to_vec());
+    let ordinary = gitmodules_tree(blob.id, b"file");
+    let config = gitmodules_tree(blob.id, b".gitmodules");
+    let other_config = gitmodules_tree(blob.id, b".GITMODULES");
+    let clean = commit(ordinary.id, &[], 1);
+    let warned = commit(config.id, &[clean.id], 2);
+    let descendant = commit(ordinary.id, &[warned.id], 3);
+    let batch = f.batch(&command_bytes(
+        &[
+            (zero(), warned.id, b"refs/heads/old"),
+            (zero(), clean.id, b"refs/heads/main"),
+            (zero(), descendant.id, b"refs/heads/child"),
+            (zero(), other_config.id, b"refs/tags/also-config"),
+            (zero(), blob.id, b"refs/tags/raw"),
+        ],
+        b"atomic",
+    ));
+    let objects = [
+        blob,
+        config,
+        ordinary,
+        clean,
+        warned,
+        other_config,
+        descendant,
+    ];
+    let result = f
+        .session(&objects, ReceiveLimits::default())
+        .run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&objects))
+        .unwrap();
+    assert_eq!(result.warnings().len(), 1);
+    assert_eq!(result.warnings()[0].kind, WarningKind::GitmodulesParse);
+    assert_eq!(
+        result.into_target_proofs().unwrap().warning_free(),
+        [false, true, false, false, true]
+    );
 }
 
 #[test]

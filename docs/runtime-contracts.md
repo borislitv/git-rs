@@ -138,7 +138,7 @@ separately; they cannot supply backend program coverage. An ordinary requested
 `runc` path is not accepted as this observed container-runtime bootstrap.
 
 Exact-owner Docker create events bind container IDs to the revision-matched image
-roles. A resource-version Kubernetes pod watch starts before Helm hooks and records
+roles. A resource-version Kubernetes pod watch starts before Helm install and records
 actual image/container identities, including terminated init/migration containers.
 Finite watch responses resume from the last version; an expired version or failed
 stream is not repaired by an unobserved relist. Native Git/helpers may execute only
@@ -198,9 +198,9 @@ endpoint. The controller and node keep their existing task limits; client thread
 no longer consume the node's container-runtime allowance. The kubeconfig is removed
 after its controller stops, including independent failure cleanup.
 
-The Istio bootstrap executes the actual migration hook with one serving replica,
-verifies schema v3 and waits for the hook pod to disappear, then enables both mesh
-replicas without a redundant migration. Cold-restart checks explicitly stop both
+The Istio bootstrap installs one serving replica and waits for the migration Job
+with `--wait --wait-for-jobs`. It verifies schema v3, then enables both mesh
+replicas with migration disabled. Cold-restart checks explicitly stop both
 old replicas before starting two fresh ones; they do not claim rolling-upgrade
 availability. Authentication, image identity, mesh and lifecycle checks still
 exercise both serving replicas within the unchanged aggregate bounds.
@@ -220,7 +220,7 @@ it extracts only bounded official charts and performs no artifact download or bu
 Istio pilot/proxy images are imported from local Docker, bound to their actual CRI
 config/manifest identities and selected by digest with pull policy `Never`. Native
 clients execute in the revision-bound external oracle, not on the host supervisor.
-The application pod watch precedes its migration hooks and init containers. Cluster
+The application pod watch precedes the migration Job and init containers. Cluster
 shutdown, actual pod-task drain and credential cleanup remain outer-owned.
 
 ## Crash cleanup and diagnostics
@@ -284,7 +284,7 @@ source-publisher container, sharing that immutable image, environment and resour
 limits. The development listener is idle until source/cache migrations and all
 repository creation finish; no native traffic or measured work precedes them.
 This avoids a separate container for each CLI command. Listener startup is not a
-readiness/schema-availability assertion or a change to Kubernetes migration hooks.
+readiness/schema-availability assertion or a change to the Kubernetes migration Job.
 
 Each matrix response still records the daemon's kernel RSS high-water mark. The
 test-only HTTP fixture reads bounded `/proc/self/status` and exports `VmHWM` in

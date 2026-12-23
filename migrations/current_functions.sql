@@ -410,6 +410,9 @@ BEGIN
     RETURN QUERY SELECT r.generation,r.storage_epoch;
 END $$;
 
+REVOKE EXECUTE ON FUNCTION maintenance_swap_group(text,uuid,bigint,uuid,uuid,bigint,
+    uuid,bigint,bigint,bytea,bytea,text,text,text,text,text,bigint,bigint,text[],boolean) FROM PUBLIC;
+
 -- Existing jobs and administrative callers retain the original all-catalog interface.
 CREATE OR REPLACE FUNCTION maintenance_swap(p_owner text,p_campaign uuid,p_fence bigint,p_job uuid,p_token uuid,p_attempt bigint,
     p_barrier uuid,p_generation bigint,p_epoch bigint,p_input bytea,p_output bytea,

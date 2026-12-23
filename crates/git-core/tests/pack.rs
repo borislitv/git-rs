@@ -709,33 +709,59 @@ fn compaction_cannot_rebind_a_delta_to_a_retained_duplicate() -> CoreResult<()> 
 
 #[test]
 fn retaining_a_ref_pack_cannot_make_its_own_descendant_unreadable() -> CoreResult<()> {
-    let dir = Directory::new();
-    let [a, b, c] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
-    let mut last = vec![0x76];
-    last.extend_from_slice(b.as_slice());
-    last.extend_from_slice(&compressed(&[6, 7, 0x90, 6, 1, b'!']));
-    let retained = dir.write(
-        "retained",
-        &[(a, full_hello()), (b, ref_delta(a)), (c, last)],
-    );
-    let winner = dir.write("winner", &[(b, full_blob(b"hello!"))]);
-    // Removing the winning full B would leave C at depth two although
-    // both the replacement B and the old C independently fit depth one.
-    let limits = ReadLimits {
-        max_delta_depth: 1,
-        ..ReadLimits::default()
-    };
-    let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(8 << 20);
-    let source = TestCatalog::from_files(&[winner, retained])?.open(
-        &control,
-        &budget,
-        limits,
-        limits,
-        DecoderOptions::default(),
-    )?;
-    assert_eq!(source.verified_object(&c)?.unwrap().as_slice(), b"hello!!");
-    assert!(source.catalog_objects_except(&[1].into()).is_err());
+    for depth in [2, 64] {
+        let dir = Directory::new();
+        let mut bytes = b"hello".to_vec();
+        let mut chain = vec![(blob(&bytes), full_hello())];
+        for _ in 0..depth {
+            let n = u8::try_from(bytes.len())?;
+            let mut delta = vec![0x76];
+            delta.extend_from_slice(chain.last().unwrap().0.as_slice());
+            delta.extend(compressed(&[n, n + 1, 0x90, n, 1, b'!']));
+            bytes.push(b'!');
+            chain.push((blob(&bytes), delta));
+        }
+        let retained = dir.write("retained", &chain);
+        let parent = chain[depth - 1].0;
+        let child = chain[depth].0;
+        let prefix = &bytes[..bytes.len() - 1];
+        let winner = dir.write("winner", &[(parent, full_blob(prefix))]);
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let budget = CapacityBudget::new(8 << 20);
+        let open = |catalog: TestCatalog, max_delta_depth| {
+            let limits = ReadLimits {
+                max_delta_depth,
+                ..ReadLimits::default()
+            };
+            catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+        };
+        let inputs = [winner, retained.clone()];
+        // Both the parent's retained chain and the child's old chain fit,
+        // but the child needs one more step after the full parent is removed.
+        let tight = open(TestCatalog::from_files(&inputs)?, depth - 1)?;
+        assert_eq!(tight.verified_object(&child)?.unwrap().as_slice(), bytes);
+        assert!(tight.catalog_objects_except(&[1].into()).is_err());
+        drop(tight);
+
+        let source = open(TestCatalog::from_files(&inputs)?, depth)?;
+        let selected = source.catalog_objects_except(&[1].into())?;
+        assert!(selected.is_empty());
+        let mut pack = Vec::new();
+        let mut index = Vec::new();
+        source
+            .write_pack(&selected, &mut pack, Default::default())?
+            .write_index(&mut index)?;
+        for pos in [0, 1] {
+            let mut catalog = TestCatalog::from_files(std::slice::from_ref(&retained))?;
+            catalog.0.insert(pos, (pack.clone(), index.clone()));
+            let restored = open(catalog, depth)?;
+            assert_eq!(
+                restored.verified_object(&parent)?.unwrap().as_slice(),
+                prefix
+            );
+            assert_eq!(restored.verified_object(&child)?.unwrap().as_slice(), bytes);
+        }
+    }
     Ok(())
 }
 

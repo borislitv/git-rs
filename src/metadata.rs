@@ -277,7 +277,7 @@ pub const SOURCE_READY_SQL: &str = "
                'ref_write_levels(uuid,text,bytea[])',
                'publish(uuid,uuid,text,bytea,bigint,uuid,bytea[],bytea[],bytea[],boolean[])',
                'receive_prepare_tips(uuid,bigint)',
-               'receive_record_tips(uuid,uuid,bigint,integer)',
+               'receive_record_tips(uuid,uuid,bigint,integer,boolean[])',
                'receive_carry_tips(uuid,bigint,bytea,bytea)',
                'record_full_pack(uuid,uuid,text)',
                'maintenance_manifest_entry(text,text,text,text,text,bigint,bigint)',
@@ -346,22 +346,44 @@ pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
     auth::principal(principal)?;
     read_snapshot(
         &[(
-            &snapshot_query(slug, principal, write, None),
+            &snapshot_query(slug, principal, write, None, false),
             Some(Stage::CatalogRead),
         )],
         None,
         &mut None,
+        None,
     )?
     .ok_or_else(|| invalid("repository unavailable"))
 }
 
-fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>) -> String {
+fn snapshot_query(
+    slug: &str,
+    principal: &str,
+    write: bool,
+    lease: Option<&str>,
+    receive: bool,
+) -> String {
     let guard = lease.map(|id| format!(" AND EXISTS(SELECT 1 FROM repository_leases WHERE id={}::uuid AND repo_id=r.id AND NOT exclusive AND expires_at > clock_timestamp())", text(id))).unwrap_or_default();
     let authorized = authorized_repository(slug, principal, write);
     let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
+    let mut contents = snapshot_contents(&repo);
+    if receive {
+        // A concurrent append can legitimately advance both generation and
+        // manifest while the client is still sending its pack. Capture the
+        // proof rows with their exact source, before releasing the snapshot.
+        contents.push_str(&format!(
+            "SELECT 'tip',encode(c.manifest,'hex'),encode(t.oid,'hex') FROM receive_tips t \
+             JOIN repositories r ON r.id=t.repo_id AND t.generation<=r.generation \
+             JOIN receive_tip_catalog c ON c.repo_id=t.repo_id AND c.storage_epoch=r.storage_epoch \
+             JOIN operations o ON o.id=t.operation_id AND o.repo_id=t.repo_id AND o.generation=t.generation \
+             JOIN ref_updates u ON u.operation_id=o.id AND u.ordinal=t.ordinal AND u.new_oid=t.oid \
+             WHERE t.repo_id={repo} AND t.validator={RECEIVE_CLOSURE_VALIDATOR} \
+             ORDER BY t.generation DESC,t.oid LIMIT {};",
+            git_rs_core::MAX_REFS + 4096
+        ));
+    }
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; {} COMMIT;",
-        snapshot_contents(&repo)
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; {contents} COMMIT;"
     )
 }
 
@@ -386,6 +408,7 @@ fn read_snapshot(
     queries: &[(&str, Option<Stage>)],
     lease_id: Option<&str>,
     lease: &mut Option<Barrier>,
+    mut tips: Option<&mut BTreeSet<Oid>>,
 ) -> Result<Option<Snapshot>> {
     // Charge encoded row bytes plus conservative per-entry allocation overhead
     // (owned strings, Vec growth, BTree nodes). Reserve fixed header/root space.
@@ -403,6 +426,7 @@ fn read_snapshot(
     }
     let mut allocated = 4096usize;
     let mut snapshot = None;
+    let mut manifest = None;
     snapshot_rows(queries, |line| {
         if let Some(repo) = line.strip_prefix("lease\t") {
             let id = lease_id.ok_or_else(|| invalid("unexpected repository lease"))?;
@@ -441,6 +465,23 @@ fn read_snapshot(
             return Err(invalid("repository unavailable"));
         };
         match fields.as_slice() {
+            ["tip", digest, oid] => {
+                let tips = tips
+                    .as_deref_mut()
+                    .ok_or_else(|| invalid("unexpected receive tip"))?;
+                // Optional evidence comes last. An unusually small metadata
+                // allowance can force a bounded walk, never an unchecked hit.
+                let next = allocated.saturating_add(line.len() + 128);
+                if next <= limit && !snapshot.packs.is_empty() {
+                    if manifest.is_none() {
+                        manifest = Some(catalog_manifest(&snapshot.packs)?);
+                    }
+                    if manifest.as_deref() == Some(*digest) {
+                        allocated = next;
+                        tips.insert(Oid::parse(oid.as_bytes())?);
+                    }
+                }
+            }
             ["ref", name, oid] => {
                 snapshot
                     .refs
@@ -476,7 +517,17 @@ fn read_snapshot(
 /// large snapshot. A streamed hold is cleaned up if the later read/COMMIT fails.
 pub fn leased_snapshot(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
     auth::principal(principal)?;
-    acquire_lease(slug, principal, write)
+    acquire_lease(slug, principal, write, None)
+}
+
+pub(crate) fn receive_snapshot(
+    slug: &str,
+    principal: &str,
+) -> Result<(Snapshot, Barrier, BTreeSet<Oid>)> {
+    auth::principal(principal)?;
+    let mut tips = BTreeSet::new();
+    let (snapshot, lease) = acquire_lease(slug, principal, true, Some(&mut tips))?;
+    Ok((snapshot, lease, tips))
 }
 
 pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
@@ -488,10 +539,15 @@ pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
 }
 
 pub(crate) fn anonymous_snapshot(slug: &str) -> Result<(Snapshot, Barrier)> {
-    acquire_lease(slug, crate::access::ANONYMOUS, false)
+    acquire_lease(slug, crate::access::ANONYMOUS, false, None)
 }
 
-fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
+fn acquire_lease(
+    slug: &str,
+    principal: &str,
+    write: bool,
+    mut tips: Option<&mut BTreeSet<Oid>>,
+) -> Result<(Snapshot, Barrier)> {
     auth::repository(slug)?;
     let remaining = process::remaining()?;
     let lifetime = lease_seconds(remaining)?;
@@ -508,7 +564,7 @@ fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, 
     );
     // A separate protocol message confirms/flushes the lease before a later
     // catalog read can block. Both messages use the same checked-out connection.
-    let catalog = snapshot_query(slug, principal, write, Some(&id));
+    let catalog = snapshot_query(slug, principal, write, Some(&id), tips.is_some());
     loop {
         let mut lease = None;
         let snapshot = read_snapshot(
@@ -518,6 +574,7 @@ fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, 
             ],
             Some(&id),
             &mut lease,
+            tips.as_deref_mut(),
         )?;
         if let Some(lease) = lease {
             let snapshot = snapshot.ok_or_else(|| invalid("repository unavailable"))?;
@@ -547,7 +604,7 @@ pub fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> {
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; {} COMMIT;",
         snapshot_contents(&repo)
     );
-    read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None)?
+    read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None, None)?
         .ok_or_else(|| invalid("held maintenance source unavailable"))
 }
 
@@ -569,17 +626,20 @@ pub fn publish(
         commands,
         fast_forward,
         packs,
-        ReceiveEvidence::None,
+        &ReceiveEvidence::None,
     )
 }
 
 /// Only the receive validator supplies evidence. An ordinary pack contains
 /// full entries, but its typed closure can span multiple immutable packs.
-#[derive(Clone, Copy)]
 pub(crate) enum ReceiveEvidence {
     None,
-    Normalized { warning_free: bool },
-    Bootstrap { entries: usize },
+    Normalized {
+        targets: Box<git_rs_core::receive::TargetProofs>,
+    },
+    Bootstrap {
+        entries: usize,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,7 +651,7 @@ pub(crate) fn publish_receive(
     commands: &[Update],
     fast_forward: &[bool],
     packs: &[Pack],
-    evidence: ReceiveEvidence,
+    evidence: &ReceiveEvidence,
 ) -> Result<u64> {
     if matches!(evidence, ReceiveEvidence::Bootstrap { .. }) && packs.len() != 1 {
         return Err(invalid(
@@ -634,14 +694,9 @@ pub(crate) fn publish_receive(
         &mut transaction,
         commands.iter().map(|c| c.new.0.as_slice()),
     )?;
-    transaction.push_str(",ARRAY[");
-    for (index, value) in fast_forward.iter().enumerate() {
-        if index != 0 {
-            transaction.push(',');
-        }
-        transaction.push_str(if *value { "true" } else { "false" });
-    }
-    transaction.push_str("]::boolean[]);");
+    transaction.push(',');
+    append_bool_array(&mut transaction, fast_forward);
+    transaction.push_str(");");
     let call_end = transaction.len();
     if matches!(evidence, ReceiveEvidence::Normalized { .. }) {
         write!(
@@ -690,19 +745,19 @@ pub(crate) fn publish_receive(
             )?;
         }
     }
-    if let ReceiveEvidence::Normalized { warning_free } = evidence {
-        let validator = if warning_free && commands.iter().any(|command| command.new != Oid::ZERO) {
-            RECEIVE_CLOSURE_VALIDATOR.to_string()
-        } else {
-            "NULL".to_owned()
-        };
+    if let ReceiveEvidence::Normalized { targets } = evidence {
+        if targets.warning_free().len() != commands.len() {
+            return Err(invalid("receive target evidence length mismatch"));
+        }
         write!(
             transaction,
-            "SELECT receive_record_tips({}::uuid,{}::uuid,{},{validator});",
+            "SELECT receive_record_tips({}::uuid,{}::uuid,{},{RECEIVE_CLOSURE_VALIDATOR},",
             text(&snapshot.id),
             text(operation),
             snapshot.storage_epoch
         )?;
+        append_bool_array(&mut transaction, targets.warning_free());
+        transaction.push_str(");");
     }
     transaction.push_str(&format!(
         "DELETE FROM staged_objects s USING packs p WHERE s.repo_id=p.repo_id AND s.repo_id={}::uuid AND (s.object_key=p.pack_key OR s.object_key=p.idx_key); \
@@ -760,31 +815,6 @@ pub(crate) fn catalog_manifest<'a>(packs: impl IntoIterator<Item = &'a Pack>) ->
     Ok(hex(&hash.finish()))
 }
 
-pub(crate) fn receive_tips(snapshot: &Snapshot) -> Result<BTreeSet<Oid>> {
-    if snapshot.packs.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let rows = sql(&format!(
-        "SELECT encode(t.oid,'hex') FROM receive_tips t \
-         JOIN receive_tip_catalog c ON c.repo_id=t.repo_id \
-         JOIN operations o ON o.id=t.operation_id AND o.repo_id=t.repo_id AND o.generation=t.generation \
-         JOIN ref_updates u ON u.operation_id=o.id AND u.ordinal=t.ordinal AND u.new_oid=t.oid \
-         WHERE t.repo_id={}::uuid AND t.generation<={} AND c.storage_epoch={} AND c.manifest=decode({},'hex') \
-         AND t.validator={RECEIVE_CLOSURE_VALIDATOR} LIMIT {};",
-        text(&snapshot.id),
-        snapshot.generation,
-        snapshot.storage_epoch,
-        text(&catalog_manifest(&snapshot.packs)?),
-        git_rs_core::MAX_REFS + 4096
-    ))?;
-    rows.lines()
-        .map(|line| {
-            process::check_operation()?;
-            Oid::parse(line.as_bytes())
-        })
-        .collect()
-}
-
 /// The marker and exact current pack/operation tuple must match; identity is
 /// checked again against the caller's held snapshot before returning ordinals.
 pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize>> {
@@ -824,6 +854,17 @@ pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize
         }
     }
     Ok(complete)
+}
+
+fn append_bool_array(output: &mut String, values: &[bool]) {
+    output.push_str("ARRAY[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        output.push_str(if *value { "true" } else { "false" });
+    }
+    output.push_str("]::boolean[]");
 }
 
 fn append_bytes(output: &mut String, value: &[u8]) -> std::fmt::Result {

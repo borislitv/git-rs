@@ -315,7 +315,8 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   limit and a 256 MiB complete-output limit. Optional complete-body/checkpoint reuse
   still requires source holds and fresh fences. Jobs have finite independent lifetimes;
   waiters retain their individual deadlines. Warming is disabled by default.
-- The serving RAM range cache defaults to 64 MiB with at most 256 lookup slots. The entry
+- The serving RAM range cache defaults to 64 MiB with up to 16,384 lookup slots
+  and up to 256 concurrent shared fills. The entry
   limit is 8 MiB for `baseline-v1`; `large-v1` uses half the configured capacity clamped
   to 8–128 MiB. Fills, metadata and evicted-but-live pins retain their byte charges.
   This is backing-capacity accounting, not a process/pod RSS or allocator-overhead guarantee.

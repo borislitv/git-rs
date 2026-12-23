@@ -4,6 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     ops::Deref,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -19,6 +20,7 @@ use crate::{
     CapacityBudget, CapacityBuffer, CapacityReservation, Control, Object, ReadLimits,
     SnapshotIdentity, VerifiedObjectProvider,
     objects::{Result, VerifiedObject, invalid},
+    storage::Set,
 };
 
 /// One source pack must fit a cold reader's index, even when the complete
@@ -311,8 +313,9 @@ impl VerificationJournal {
 }
 
 #[derive(Clone, Copy)]
-enum PlanUse {
+enum PlanUse<'a> {
     Decode,
+    Retained(&'a BTreeSet<usize>),
     TransferHeader,
     AuthenticatedCopy,
 }
@@ -1135,7 +1138,7 @@ impl<S: PackSource> RangePackSet<S> {
         limits: ReadLimits,
         active: &mut [Option<PackLocation>; 65],
         depth: usize,
-        usage: PlanUse,
+        usage: PlanUse<'_>,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
         let result = self.prepare_source(location, control, limits, active, depth, usage, prepared);
@@ -1150,7 +1153,7 @@ impl<S: PackSource> RangePackSet<S> {
         limits: ReadLimits,
         active: &mut [Option<PackLocation>; 65],
         depth: usize,
-        usage: PlanUse,
+        usage: PlanUse<'_>,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
         control.check()?;
@@ -1158,7 +1161,7 @@ impl<S: PackSource> RangePackSet<S> {
             return Err(invalid("range-backed delta depth or cycle limit exceeded"));
         }
         active[depth] = Some(location);
-        if matches!(usage, PlanUse::AuthenticatedCopy) {
+        if matches!(usage, PlanUse::AuthenticatedCopy | PlanUse::Retained(_)) {
             self.authenticate_pack(location.pack, control)?;
         }
         let frame = self.frame(location, control)?;
@@ -1194,7 +1197,7 @@ impl<S: PackSource> RangePackSet<S> {
                     limit: limits.max_object_bytes,
                 }));
             }
-            let base = self.base(location, &entry, control)?;
+            let base = self.base(location, &entry, control, usage)?;
             let base = self.prepare(base, control, limits, active, depth + 1, usage, prepared)?;
             if base.header.size != base_size {
                 return Err(invalid("range-backed delta base size mismatch"));
@@ -1225,7 +1228,7 @@ impl<S: PackSource> RangePackSet<S> {
         };
         active[depth] = None;
         match usage {
-            PlanUse::Decode => plan.validate(limits)?,
+            PlanUse::Decode | PlanUse::Retained(_) => plan.validate(limits)?,
             PlanUse::TransferHeader | PlanUse::AuthenticatedCopy => {
                 plan.validate_transfer(limits)?
             }
@@ -1242,6 +1245,7 @@ impl<S: PackSource> RangePackSet<S> {
         location: PackLocation,
         entry: &gix_pack::data::Entry,
         control: &Control,
+        usage: PlanUse<'_>,
     ) -> Result<PackLocation> {
         match entry.header {
             gix_pack::data::entry::Header::OfsDelta { base_distance } => {
@@ -1256,9 +1260,13 @@ impl<S: PackSource> RangePackSet<S> {
                 self.frame(base, control)?;
                 Ok(base)
             }
-            gix_pack::data::entry::Header::RefDelta { base_id } => self
-                .locate(&base_id, control)?
-                .ok_or_else(|| invalid("range-backed REF base is missing")),
+            gix_pack::data::entry::Header::RefDelta { base_id } => match usage {
+                PlanUse::Retained(packs) => {
+                    self.locate_in(&base_id, control, packs.iter().copied())?
+                }
+                _ => self.locate(&base_id, control)?,
+            }
+            .ok_or_else(|| invalid("range-backed REF base is missing")),
             _ => Err(invalid("base requested for a non-delta object")),
         }
     }
@@ -1678,7 +1686,8 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
     pub(crate) fn retained_copy(
         &self,
         id: &oid,
-        retained: &std::collections::BTreeSet<usize>,
+        retained: &BTreeSet<usize>,
+        checked: &mut Set<usize>,
     ) -> Result<bool> {
         if retained.is_empty() {
             return Ok(false);
@@ -1735,12 +1744,53 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
                     PlanUse::AuthenticatedCopy,
                     &mut [],
                 )?;
+                if next.header != old.header {
+                    return Err(invalid("retained duplicate has an incompatible header"));
+                }
                 if !next.can_replace(old) {
-                    return Err(invalid("retained duplicate would increase delta cost"));
+                    // Losing a cheap full copy is safe if all physical chains
+                    // that can depend on it still fit after the swap. Each
+                    // independent pack with such a child contains the base.
+                    for &pack in retained.range(location.pack..) {
+                        if checked.contains(&pack)
+                            || (pack != location.pack
+                                && self
+                                    .provider
+                                    .locate_in(id, &self.control, [pack])?
+                                    .is_none())
+                        {
+                            continue;
+                        }
+                        self.check_retained_chains(pack, retained)?;
+                        checked.insert(pack, &self.control)?;
+                    }
                 }
             }
         }
         Ok(true)
+    }
+
+    // Visit offsets in physical order and reuse verified blocks. Check plans,
+    // not object bodies. The output will be disjoint from every retained OID,
+    // so only surviving packs can supply REF bases, in their original order.
+    fn check_retained_chains(&self, pack: usize, retained: &BTreeSet<usize>) -> Result<()> {
+        let index = self.provider.indexes.borrow()[pack]
+            .as_ref()
+            .expect("retained copy was located")
+            .clone();
+        let mut active = [None; 65];
+        for &(offset, _) in &index.offsets {
+            self.provider.prepare(
+                PackLocation { pack, offset },
+                &self.control,
+                self.limits,
+                &mut active,
+                0,
+                PlanUse::Retained(retained),
+                &mut [],
+            )?;
+        }
+        Ok(())
     }
 
     /// Search only the supplied held ordinals. A duplicate in an unrelated
