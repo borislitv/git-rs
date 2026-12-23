@@ -287,6 +287,53 @@ def partial_swap(f):
     f.results["partial_swap_cold_pack_and_unreachable_object"] = True
 
 
+def duplicate_groups(f):
+    """Two tiers covered by the same cold pack both produce the empty pack."""
+    slug = "maintenance/duplicates"
+    f.cli("create", slug, "alice")
+    repo = f.sql(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+    source = f.base / "duplicates"
+    f.git(f.base, "init", "-b", "main", source)
+    for i in range(16):
+        (source / f"file-{i}").write_bytes(random.Random(i).randbytes(64 if i < 8 else 600 << 10))
+    f.git(source, "add", ".")
+    f.git(source, "commit", "-qm", "Cold base")
+    _, port = f.start("duplicates-publisher")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    f.git(source, "push", url, "main")
+    cold = f"SELECT pack_key FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size>4194304"
+    original = f.sql(cold)
+    assert original
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    for i in range(16):
+        blob = f.git(source, "rev-parse", f"HEAD:file-{i}").stdout
+        pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env, data=blob).stdout
+        name = f"refs/heads/copy-{i}".encode()
+        assert b"ok " + name in raw_push(port, tip, [name], pack=pack, slug=slug)
+    before = f.git(source, "ls-remote", url).stdout
+    f.stop("duplicates-publisher")
+    count = f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'"
+    assert f.sql(count) == "17"
+    f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE repo_id='{repo}' AND kind='compact' "
+          f"AND payload=convert_to((SELECT generation::text FROM git_rs.repositories WHERE id='{repo}'),'UTF8')")
+    process, _ = worker(f, "duplicates-worker")
+    try:
+        until(lambda: int(f.sql(count)) <= 3, "two compactions of duplicate groups")
+    finally:
+        stop(process)
+    assert f.sql(cold) == original
+    assert f.sql(count + " AND pack_size=32") == "1"
+    assert f.sql(f"SELECT count(*) FROM git_rs.staged_objects WHERE repo_id='{repo}'") == "0"
+    _, port = f.start("duplicates-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    assert f.git(source, "ls-remote", url).stdout == before
+    mirror = f.base / "duplicates-mirror.git"
+    f.git(source, "clone", "--mirror", url, mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    f.stop("duplicates-reader")
+    f.results["duplicate_compaction_groups"] = True
+
+
 def exercise(f):
     f.cli("migrate")
     slug = "maintenance/source"
@@ -428,6 +475,7 @@ def exercise(f):
     f.results["requester_wait_does_not_cancel_durable_job"] = True
     multipart_faults(f)
     partial_swap(f)
+    duplicate_groups(f)
 
 
 def main():

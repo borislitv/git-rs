@@ -130,6 +130,7 @@ fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) ->
     let mut total = 0u64;
     let mut index_total = 0u64;
     let mut largest = 0;
+    let mut empty = None;
     let mut tiers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for &i in &candidates {
         let pack = &packs[i];
@@ -141,6 +142,14 @@ fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) ->
         }
         total = total.saturating_add(pack.pack_size);
         index_total = index_total.saturating_add(pack.idx_size);
+        // The header and SHA-1 trailer alone occupy 32 bytes. Two disjoint
+        // groups can both be entirely covered by the same retained pack. In
+        // that case the writer emits the same empty pack twice. Include the
+        // old one in the next swap so its native hash can be reused.
+        if pack.pack_size == 32 {
+            empty = Some(i);
+            continue;
+        }
         // Keep sub-4 KiB pushes together, then increase by the fan-in.
         // A wide first tier would rewrite its growing output on every batch.
         largest = largest.max(pack.pack_size);
@@ -152,20 +161,31 @@ fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) ->
         return candidates;
     }
     for mut tier in tiers.into_values() {
-        if tier.len() < 8 {
+        if tier.len() + usize::from(empty.is_some()) < 8 {
             continue;
         }
         tier.sort_unstable_by_key(|&i| (packs[i].pack_size, packs[i].idx_size, i));
-        let mut bytes = 0u64;
-        let mut indexes = 0u64;
-        let mut group = Vec::new();
+        let mut bytes = empty.map_or(0, |i| packs[i].pack_size);
+        let mut indexes = empty.map_or(0, |i| packs[i].idx_size);
+        let mut group: Vec<_> = empty.into_iter().collect();
+        let first = group.len();
         for i in tier {
-            // Each index entry costs at least 28 bytes. Stay below the
+            // Each normalized v2 index entry costs at least 28 bytes. Stay below the
             // million-object builder limit even when there are no duplicates.
             if bytes.saturating_add(packs[i].pack_size) > 8 << 30 {
                 break;
             }
             if indexes.saturating_add(packs[i].idx_size) > 24 << 20 {
+                // A tiny compressed pack can have a very large index. Until
+                // a pair fits, keep the cheapest index among the inputs seen.
+                // Pack sizes are nondecreasing, so a pair that exceeds the
+                // byte budget cannot fit with a later, larger second input.
+                if group.len() == first + 1 && packs[i].idx_size < packs[group[first]].idx_size {
+                    let old = &packs[group[first]];
+                    bytes = bytes - old.pack_size + packs[i].pack_size;
+                    indexes = indexes - old.idx_size + packs[i].idx_size;
+                    group[first] = i;
+                }
                 continue;
             }
             bytes += packs[i].pack_size;
@@ -175,7 +195,7 @@ fn select(packs: &[Pack], bootstrap: &BTreeSet<usize>, full: &BTreeSet<&str>) ->
                 break;
             }
         }
-        if group.len() >= 2 {
+        if group.len() >= first + 2 {
             return group;
         }
     }
@@ -379,6 +399,31 @@ mod tests {
             [1, 2, 3, 4, 5, 6]
         );
         assert!(select(&packs, &BTreeSet::from([6]), &full).is_empty());
+    }
+
+    #[test]
+    fn a_dense_index_cannot_starve_smaller_peers_in_the_same_tier() {
+        let mut packs = vec![pack(0, 20 << 20, 23 << 20)];
+        packs.extend((1..8).map(|i| pack(i, 21 << 20, 2 << 20)));
+        assert_eq!(plan(&packs), [1, 2, 3, 4, 5, 6, 7]);
+        packs.push(pack(8, 32, 1072));
+        assert_eq!(plan(&packs), [8, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn duplicate_only_groups_replace_the_previous_empty_pack() {
+        let mut packs = vec![pack(0, 5 << 20, 2000), pack(1, 32, 1072)];
+        packs.extend((2..10).map(|i| pack(i, 600 << 10, 1100)));
+        let selected = plan(&packs);
+        assert_eq!(selected.len(), 8);
+        assert!(selected.contains(&1));
+        assert!(!selected.contains(&0));
+        // Only one real input fits the budget: do not rewrite it just
+        // because there is an empty pack.
+        for p in &mut packs[2..] {
+            p.idx_size = 14 << 20;
+        }
+        assert!(plan(&packs).is_empty());
     }
 
     #[test]
