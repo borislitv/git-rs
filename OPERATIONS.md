@@ -95,7 +95,7 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP=1` | Opt into source S3 HTTP only at `<service>.<namespace>.svc.cluster.local`; off by default |
 | `GIT_RS_S3_ACCESS_KEY`, `GIT_RS_S3_SECRET_KEY` | service S3 credentials |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | custom S3 TLS trust roots for the in-process transport |
-| `GIT_RS_CACHE_BYTES` | reusable RAM cache capacity for `serve` and `backup`, default 67108864 bytes; `0` disables. Each `backup` starts cold and releases its cache on exit. |
+| `GIT_RS_CACHE_BYTES` | RAM cache for immutable source ranges in `serve`, `backup` and `truncate`. Default 67108864 bytes; `0` disables it. Each CLI invocation starts cold and releases its cache on exit. |
 | `GIT_RS_METADATA_BYTES` | per-snapshot allocation-accounting budget, default/max 134217728 bytes; minimum 4096 |
 | `GIT_RS_OPERATION_SECONDS` | operation deadline, integer `1..3600`, default 120 |
 | `GIT_RS_BLAME_CONCURRENCY`, `GIT_RS_BLAME_WAITERS` | shared receive/upload/blame/history CPU runtime: 1 / 0; concurrency 1–4, waiters 0–3, total at most 4 |
@@ -693,6 +693,10 @@ Truncation rewrites branch histories and permanently deletes former live pack/id
 the live S3 bucket. A verified backup is mandatory. Retained commits receive new OIDs where parents
 change; signatures/mergetag are removed. For merge histories, N is the topo-ordered count per branch,
 not first-parent depth. Boundary commits become roots; each branch tip tree is preserved.
+
+Allow memory for `GIT_RS_CACHE_BYTES` in addition to the job budget. The backup and rewrite
+share one source cache. Disabling it can cause a separate storage request for each object
+header during selection. The new pack and index are always read back independently.
 
 Ordered maintenance procedure:
 

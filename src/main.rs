@@ -776,7 +776,7 @@ fn run() -> Result<()> {
             let engine = Engine {
                 blame: git_rs::blame::Blame::new(1, 0)?,
                 store: Store::from_env()?,
-                cache: Arc::new(if action == "backup" {
+                cache: Arc::new(if matches!(action, "backup" | "truncate") {
                     Cache::source(source_cache_bytes()?, false)
                 } else {
                     Cache::new(0, 0)
