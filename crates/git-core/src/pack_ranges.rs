@@ -106,13 +106,19 @@ impl Deref for SharedRange {
     }
 }
 
-const PROOF_BLOCK: u64 = 4 * 1024 * 1024;
+// Scan in store-sized ranges, but don't rehash an entire range on every
+// random access. Power-of-two leaves divide a scan exactly; even the largest
+// pack needs no more digests or resident block bytes than the original scan.
+const SCAN_BYTES: u64 = 4 * 1024 * 1024;
+const MIN_PROOF_BYTES: u64 = 64 * 1024;
 const VERIFIED_BLOCK_SLOTS: usize = 4;
 const MAX_SOURCE_PACK: u64 = 12 * 1024 * 1024 * 1024;
+const MAX_PROOF_BLOCKS: u64 = MAX_SOURCE_PACK / SCAN_BYTES;
 
 struct PackProof {
     size: u64,
     digest: [u8; 32],
+    block_bytes: u64,
     blocks: Vec<[u8; 32]>,
     _capacity: CapacityReservation,
 }
@@ -728,7 +734,11 @@ impl<S: PackSource> RangePackSet<S> {
         if size > MAX_SOURCE_PACK {
             return Err(invalid("source pack exceeds authenticated range profile"));
         }
-        let count = usize::try_from(size.div_ceil(PROOF_BLOCK))?;
+        let block_bytes = size
+            .div_ceil(MAX_PROOF_BLOCKS)
+            .next_power_of_two()
+            .max(MIN_PROOF_BYTES);
+        let count = usize::try_from(size.div_ceil(block_bytes))?;
         let mut capacity = self
             .budget
             .reservation(count * std::mem::size_of::<[u8; 32]>())?;
@@ -739,22 +749,22 @@ impl<S: PackSource> RangePackSet<S> {
         let mut full = Sha256::new();
         // Controlled resize changes length only. Admit one reusable block,
         // charging only the actual pack size when it is smaller than a block.
-        let mut bytes = self
-            .budget
-            .buffer(usize::try_from(size.min(PROOF_BLOCK))?)?;
-        for offset in (0..size).step_by(PROOF_BLOCK as usize) {
+        let mut bytes = self.budget.buffer(usize::try_from(size.min(SCAN_BYTES))?)?;
+        for offset in (0..size).step_by(SCAN_BYTES as usize) {
             control.check()?;
-            let length = usize::try_from((size - offset).min(PROOF_BLOCK))?;
+            let length = usize::try_from((size - offset).min(SCAN_BYTES))?;
             bytes.resize_controlled(length, 0, control)?;
             self.source
                 .read_exact(pack, offset, bytes.as_mut_slice(), control, &self.budget)?;
-            let mut block = Sha256::new();
-            for chunk in bytes.as_slice().chunks(32 * 1024) {
-                control.check()?;
-                full.update(chunk);
-                block.update(chunk);
+            for leaf in bytes.as_slice().chunks(block_bytes as usize) {
+                let mut block = Sha256::new();
+                for chunk in leaf.chunks(32 * 1024) {
+                    control.check()?;
+                    full.update(chunk);
+                    block.update(chunk);
+                }
+                blocks.push(block.finalize().into());
             }
-            blocks.push(block.finalize().into());
         }
         let actual: [u8; 32] = full.finalize().into();
         if actual != digest
@@ -767,6 +777,7 @@ impl<S: PackSource> RangePackSet<S> {
         self.proofs.borrow_mut()[pack] = Some(PackProof {
             size,
             digest,
+            block_bytes,
             blocks,
             _capacity: capacity,
         });
@@ -787,10 +798,13 @@ impl<S: PackSource> RangePackSet<S> {
 
     fn read_authenticated_bytes(&self, frame: Frame, control: &Control) -> Result<CapacityBuffer> {
         self.authenticate_pack(frame.location.pack, control)?;
-        let size = self.proofs.borrow()[frame.location.pack]
-            .as_ref()
-            .expect("authenticated pack")
-            .size;
+        let (size, block_bytes) = {
+            let proofs = self.proofs.borrow();
+            let proof = proofs[frame.location.pack]
+                .as_ref()
+                .expect("authenticated pack");
+            (proof.size, proof.block_bytes)
+        };
         let length = frame
             .end
             .checked_sub(frame.location.offset)
@@ -812,12 +826,14 @@ impl<S: PackSource> RangePackSet<S> {
         let mut written = 0;
         while offset < frame.end {
             control.check()?;
-            let start = offset / PROOF_BLOCK * PROOF_BLOCK;
+            let start = offset / block_bytes * block_bytes;
             let existing = {
                 let mut slots = self.verified_blocks.borrow_mut();
                 let hit = slots.iter().position(|slot| {
                     slot.as_ref().is_some_and(|block| {
-                        block.pack == frame.location.pack && block.offset == start
+                        block.pack == frame.location.pack
+                            && (block.offset..block.offset + block.bytes.as_slice().len() as u64)
+                                .contains(&offset)
                     })
                 });
                 hit.and_then(|index| {
@@ -829,7 +845,15 @@ impl<S: PackSource> RangePackSet<S> {
                 block
             } else {
                 let started = self.verification.as_ref().map(|_| Instant::now());
-                let length = usize::try_from((size - start).min(PROOF_BLOCK))?;
+                // Keep contiguous bodies coalesced even when the adapter has
+                // no cache. Never straddle an underlying store range.
+                let scan_end = start / SCAN_BYTES * SCAN_BYTES + SCAN_BYTES;
+                let end = frame
+                    .end
+                    .next_multiple_of(block_bytes)
+                    .min(scan_end)
+                    .min(size);
+                let length = usize::try_from(end - start)?;
                 // Drop the LRU before admitting another block. The bytes we
                 // hash are provider-owned and have no external mutable owner.
                 self.verified_blocks.borrow_mut()[VERIFIED_BLOCK_SLOTS - 1] = None;
@@ -842,20 +866,23 @@ impl<S: PackSource> RangePackSet<S> {
                     control,
                     &self.budget,
                 )?;
-                let expected = self.proofs.borrow()[frame.location.pack]
-                    .as_ref()
-                    .expect("complete pack digest was verified")
-                    .blocks[usize::try_from(start / PROOF_BLOCK)?];
-                let mut hash = Sha256::new();
-                for chunk in bytes.as_slice().chunks(32 * 1024) {
-                    control.check()?;
-                    hash.update(chunk);
-                }
-                let actual: [u8; 32] = hash.finalize().into();
-                if actual != expected {
-                    return Err(invalid(
-                        "immutable source range changed after authentication",
-                    ));
+                let first = usize::try_from(start / block_bytes)?;
+                for (i, leaf) in bytes.as_slice().chunks(block_bytes as usize).enumerate() {
+                    let mut hash = Sha256::new();
+                    for chunk in leaf.chunks(32 * 1024) {
+                        control.check()?;
+                        hash.update(chunk);
+                    }
+                    let actual: [u8; 32] = hash.finalize().into();
+                    let expected = self.proofs.borrow()[frame.location.pack]
+                        .as_ref()
+                        .expect("complete pack digest was verified")
+                        .blocks[first + i];
+                    if actual != expected {
+                        return Err(invalid(
+                            "immutable source range changed after authentication",
+                        ));
+                    }
                 }
                 let block = VerifiedBlock {
                     pack: frame.location.pack,
@@ -875,7 +902,7 @@ impl<S: PackSource> RangePackSet<S> {
                 }
                 block
             };
-            let within = usize::try_from(offset - start)?;
+            let within = usize::try_from(offset - block.offset)?;
             let bytes = block.bytes.as_slice();
             let count = usize::try_from(frame.end - offset)?.min(bytes.len() - within);
             for (source, destination) in bytes[within..within + count]

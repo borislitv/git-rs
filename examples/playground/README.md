@@ -288,7 +288,7 @@ python3 examples/playground/metrics_freshness.py \
   --metrics-url http://127.0.0.1:18081/metrics \
   --job git-rs-playground \
   --instance 127.0.0.1:18081 \
-  --expected-version 0.1.11 \
+  --expected-version 0.1.12 \
   --max-wait 60 --scrape-interval 5 --http-timeout 5 --clock-skew 1 \
   --output-receipt examples/playground/.state/metrics-receipts/first.json
 ```
