@@ -1,11 +1,9 @@
 use super::{
     Outcome, compaction, gc,
-    leader::{ElectionView, LeaderConfig, LeaderSession},
+    leader::Leadership,
     queue::{self, Job},
 };
-use crate::{
-    Result, blob::Store, cache::Cache, cpu_jobs::CpuJobs, invalid, metadata, metrics, process,
-};
+use crate::{Result, blob::Store, cache::Cache, cpu_jobs::CpuJobs, invalid, metrics, process};
 use std::{
     fs,
     io::{BufReader, Write},
@@ -13,7 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -28,7 +26,6 @@ pub struct Options {
 }
 
 struct Config {
-    leader: LeaderConfig,
     job_lease: u64,
     job_seconds: u64,
     scan_batch: usize,
@@ -39,7 +36,7 @@ struct Config {
     shutdown_seconds: u64,
 }
 
-fn setting(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
+pub(super) fn setting(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
     let value = match std::env::var(name) {
         Ok(value) => value
             .parse()
@@ -54,9 +51,8 @@ fn setting(name: &str, default: u64, min: u64, max: u64) -> Result<u64> {
 }
 
 impl Config {
-    fn from_env() -> Result<Self> {
+    fn from_env(heartbeat_seconds: u64) -> Result<Self> {
         let config = Self {
-            leader: LeaderConfig::from_env()?,
             job_lease: setting("GIT_RS_MAINTENANCE_JOB_LEASE_SECONDS", 20, 10, 120)?,
             job_seconds: setting(
                 "GIT_RS_MAINTENANCE_JOB_SECONDS",
@@ -77,7 +73,7 @@ impl Config {
             shutdown_seconds: setting("GIT_RS_MAINTENANCE_SHUTDOWN_SECONDS", 90, 60, 120)?,
         };
         setting("GIT_RS_MAINTENANCE_CONCURRENCY", 1, 1, 1)?;
-        if config.leader.heartbeat_seconds * 2 + 5 + 2 >= config.job_lease {
+        if heartbeat_seconds * 2 + 5 + 2 >= config.job_lease {
             return Err(invalid(
                 "maintenance job lease is too short for its heartbeat margin",
             ));
@@ -87,29 +83,10 @@ impl Config {
 }
 
 struct Status {
-    election: ElectionView,
-    primary_until: Mutex<Option<Instant>>,
+    leadership: Leadership,
     running: AtomicBool,
     completed: AtomicU64,
     failed: AtomicU64,
-}
-
-impl Status {
-    fn primary(&self, available: bool, seconds: u64) {
-        *self
-            .primary_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            available.then(|| Instant::now() + Duration::from_secs(seconds));
-    }
-    fn ready(&self) -> bool {
-        self.election.eligible()
-            && self
-                .primary_until
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some_and(|until| Instant::now() < until)
-    }
 }
 
 struct Health {
@@ -121,6 +98,7 @@ impl Health {
     fn start(address: SocketAddr, status: Arc<Status>, cache: Arc<Cache>) -> Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
+        eprintln!("health {}", listener.local_addr()?);
         let stop = Arc::new(AtomicBool::new(false));
         let ending = stop.clone();
         let thread = std::thread::Builder::new()
@@ -184,9 +162,9 @@ fn probe(mut stream: TcpStream, status: &Status, cache: &Cache) -> Result<()> {
         let path = crate::health::path(&mut BufReader::new(&mut stream))?;
         let (code, body) = match path.as_str() {
             "/livez" => ("200 OK", "live\n".into()),
-            "/readyz" if status.ready() => ("200 OK", "eligible maintenance standby\n".into()),
+            "/readyz" if status.leadership.ready() => ("200 OK", "eligible maintenance standby\n".into()),
             "/readyz" => ("503 Service Unavailable", "maintenance unavailable\n".into()),
-            "/leaderz" if status.election.fence().is_some() => ("200 OK", "authoritative maintenance leader\n".into()),
+            "/leaderz" if status.leadership.is_leader() => ("200 OK", "authoritative maintenance leader\n".into()),
             "/leaderz" => ("503 Service Unavailable", "no maintenance authority\n".into()),
             "/metrics" => {
                 let mut body = metrics::global().render(0, cache.allocated());
@@ -194,7 +172,7 @@ fn probe(mut stream: TcpStream, status: &Status, cache: &Cache) -> Result<()> {
                 writeln!(body, "# HELP git_rs_maintenance_active_jobs Currently running maintenance jobs.\n# TYPE git_rs_maintenance_active_jobs gauge")?;
                 writeln!(body, "git_rs_maintenance_active_jobs {}", usize::from(status.running.load(Ordering::Acquire)))?;
                 writeln!(body, "# HELP git_rs_maintenance_leader Whether this process currently holds maintenance leadership.\n# TYPE git_rs_maintenance_leader gauge")?;
-                writeln!(body, "git_rs_maintenance_leader {}", usize::from(status.election.fence().is_some()))?;
+                writeln!(body, "git_rs_maintenance_leader {}", usize::from(status.leadership.is_leader()))?;
                 writeln!(body, "# HELP git_rs_maintenance_jobs_completed_total Successfully completed maintenance jobs.\n# TYPE git_rs_maintenance_jobs_completed_total counter")?;
                 writeln!(body, "git_rs_maintenance_jobs_completed_total {}", status.completed.load(Ordering::Acquire))?;
                 writeln!(body, "# HELP git_rs_maintenance_jobs_failed_total Failed maintenance jobs.\n# TYPE git_rs_maintenance_jobs_failed_total counter")?;
@@ -213,42 +191,53 @@ fn probe(mut stream: TcpStream, status: &Status, cache: &Cache) -> Result<()> {
 /// cannot make process shutdown indefinitely retain authority or admission. A
 /// forced exit intentionally leaves durable intents/leases for safe recovery.
 struct Shutdown {
-    done: Arc<(Mutex<bool>, Condvar)>,
+    done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Shutdown {
-    fn new(election: ElectionView, seconds: u64) -> Result<Self> {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
+    fn new(status: Arc<Status>, seconds: u64) -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (mut terminate, mut interrupt) = {
+            let _entered = runtime.enter();
+            (
+                signal(SignalKind::terminate())?,
+                signal(SignalKind::interrupt())?,
+            )
+        };
+        let done = Arc::new(AtomicBool::new(false));
         let completion = done.clone();
         let thread = std::thread::Builder::new()
-            .name("git-rs-maintenance-shutdown".into())
+            .name("git-rs-maintenance-watchdog".into())
             .spawn(move || {
-                let mut deadline = None;
-                let (finished, changed) = &*completion;
-                loop {
-                    let lock = finished
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if *lock {
-                        return;
-                    }
-                    if election.stopping() {
-                        let until = *deadline
-                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(seconds));
-                        if Instant::now() >= until {
-                            drop(lock);
-                            // No further destructors execute. PostgreSQL expiry,
-                            // permanent tombstones and journals own crash recovery.
-                            std::process::exit(1);
+                runtime.block_on(async move {
+                    let leader = &status.leadership;
+                    let mut deadline = None;
+                    while !completion.load(Ordering::Acquire) {
+                        if leader.stopping() {
+                            let until = *deadline.get_or_insert_with(|| {
+                                Instant::now() + Duration::from_secs(seconds)
+                            });
+                            if Instant::now() >= until {
+                                // Expiry, tombstones and journals own crash recovery.
+                                std::process::exit(1);
+                            }
+                        } else {
+                            // Expire both leases and cancel work even while the
+                            // controller is blocked waiting for a SQL reply.
+                            let _active = leader.is_leader();
+                        }
+                        tokio::select! {
+                            _ = terminate.recv() => leader.stop(),
+                            _ = interrupt.recv() => leader.stop(),
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                         }
                     }
-                    drop(
-                        changed
-                            .wait_timeout(lock, Duration::from_millis(50))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
-                }
+                });
             })?;
         Ok(Self {
             done,
@@ -258,11 +247,7 @@ impl Shutdown {
 }
 impl Drop for Shutdown {
     fn drop(&mut self) {
-        let (finished, changed) = &*self.done;
-        *finished
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        changed.notify_one();
+        self.done.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
         }
@@ -295,13 +280,12 @@ impl Drop for Worker {
 struct Runtime {
     worker: Option<Worker>,
     _health: Health,
-    session: LeaderSession,
     cpu: Arc<CpuJobs>,
     store: Store,
     cache: Arc<Cache>,
     config: Config,
     status: Arc<Status>,
-    // Declared last: all work, source holds, listeners, election and CPU runtime
+    // Declared last: all work, source holds, listeners and the CPU runtime
     // must finish destruction before the watchdog is acknowledged.
     _shutdown: Shutdown,
 }
@@ -422,9 +406,8 @@ impl Runtime {
         let mut next_scan = Instant::now();
         let mut next_acquire = Instant::now();
         let mut next_claim = Instant::now();
-        let mut primary = false;
         loop {
-            if self.session.election().stopping() {
+            if self.status.leadership.stopping() {
                 return Ok(());
             }
             let finished = self.finish_worker()?;
@@ -436,36 +419,20 @@ impl Runtime {
                     "maintenance --once timed out awaiting leadership/work",
                 ));
             }
+            let leader = &self.status.leadership;
             if Instant::now() >= next_heartbeat {
-                next_heartbeat =
-                    Instant::now() + Duration::from_secs(self.config.leader.heartbeat_seconds);
-                primary = process::Operation::new(5)
-                    .enter(|| {
-                        metadata::sql("SELECT version,NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean FROM schema_version;")
-                    })
-                    .is_ok_and(|row| row.trim() == "3\tt");
-                self.status
-                    .primary(primary, self.config.leader.pg_lease_seconds);
-                if !primary {
-                    if let Some(authority) = self.session.authority() {
-                        authority.lose();
-                    }
-                } else if self.session.authority().is_some() {
-                    let renewed = self.session.renew_fence();
-                    if renewed.is_ok()
-                        && let Some(worker) = &self.worker
-                    {
-                        let _heartbeat = process::Operation::new(5)
-                            .enter(|| worker.job.heartbeat(self.config.job_lease));
-                    }
-                }
+                next_heartbeat = Instant::now() + Duration::from_secs(leader.heartbeat_seconds);
+                leader.heartbeat(
+                    self.worker.as_ref().map(|worker| worker.job.as_ref()),
+                    self.config.job_lease,
+                );
             }
-            if self.worker.is_none() && primary && self.session.election().eligible() {
-                if self.session.authority().is_none() && Instant::now() >= next_acquire {
+            if self.worker.is_none() && leader.ready() {
+                if Instant::now() >= next_acquire && !leader.is_leader() {
                     next_acquire = Instant::now() + Duration::from_secs(1);
-                    let _acquired = self.session.acquire_fence();
+                    leader.acquire();
                 }
-                if let Some(authority) = self.session.authority() {
+                if let Some(authority) = leader.authority() {
                     if Instant::now() >= next_scan {
                         next_scan = Instant::now() + Duration::from_secs(self.config.scan_seconds);
                         if process::Operation::new(5)
@@ -506,19 +473,18 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.status.election.stop();
-        self.status.primary(false, 0);
+        self.status.leadership.stop();
         if let Some(mut worker) = self.worker.take() {
             worker.operation.cancel();
             let _stopped = worker.join();
         }
         self.status.running.store(false, Ordering::Release);
-        let _released = self.session.release_fence();
+        let _released = self.status.leadership.release();
     }
 }
 
-/// Same-binary program entry point. It does not migrate metadata, create a Lease,
-/// infer user kubeconfig or fall back to unfenced one-shot deletion.
+/// Same-binary program entry point. It neither migrates metadata nor falls back
+/// to unfenced one-shot deletion.
 pub fn run(options: Options) -> Result<()> {
     if !(1..=3600).contains(&options.wait_seconds) {
         return Err(invalid("maintenance wait must be in 1..=3600 seconds"));
@@ -533,24 +499,21 @@ pub fn run(options: Options) -> Result<()> {
     if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
         return Err(invalid("maintenance scratch must be a private directory"));
     }
-    let config = Config::from_env()?;
+    let leadership = Leadership::from_env()?;
+    let config = Config::from_env(leadership.heartbeat_seconds)?;
     let _logs = metrics::init_service_logs()?;
-    let session = LeaderSession::new(config.leader.clone())?;
-    let view = session.election().view();
-    let shutdown = Shutdown::new(view.clone(), config.shutdown_seconds)?;
     let cache = Arc::new(Cache::new(config.cache_bytes, 8 * 1024 * 1024));
     let status = Arc::new(Status {
-        election: view,
-        primary_until: Mutex::new(None),
+        leadership,
         running: AtomicBool::new(false),
         completed: AtomicU64::new(0),
         failed: AtomicU64::new(0),
     });
+    let shutdown = Shutdown::new(status.clone(), config.shutdown_seconds)?;
     let health = Health::start(options.health, status.clone(), cache.clone())?;
     let mut runtime = Runtime {
         worker: None,
         _health: health,
-        session,
         cpu: Arc::new(CpuJobs::new(1, 0)?),
         store: Store::from_env()?,
         cache,

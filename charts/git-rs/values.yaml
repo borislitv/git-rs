@@ -60,14 +60,7 @@ terminationGracePeriodSeconds: 150
 maintenance:
   enabled: false
   replicaCount: 2
-  leaseName: "" # Defaults to <fullname>-source; pre-created with empty spec.
-  serviceAccount:
-    create: true
-    name: ""
-  tokenAudience: "" # Empty uses the API server's default service-account audience.
-  useApiServiceDns: false # Use kubernetes.default.svc on dual-stack clusters.
-  leaseSeconds: 30
-  renewGraceSeconds: 15
+  # The source PostgreSQL primary owns the leadership fence and job leases.
   expirySafetySeconds: 2
   pgFenceLeaseSeconds: 20
   heartbeatSeconds: 5
@@ -217,8 +210,8 @@ objectBucket:
 
 migration:
   enabled: true
-  # Initializes/verifies the schema and refreshes its publication function. A hook runs
-  # once per install/upgrade; serving replicas never race to run migrations.
+  # A normal Job runs on install and when its pod template changes (including image).
+  # Disable only for an externally migrated source or the repository bootstrap Job.
   activeDeadlineSeconds: 600
   # Finite migration Jobs can opt out of injected, long-running mesh sidecars.
   podAnnotations: {}

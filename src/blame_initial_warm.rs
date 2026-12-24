@@ -149,7 +149,7 @@ impl Target {
 enum Slice {
     Skip,
     Ordinary,
-    More(Option<gix::ObjectId>), // None means terminal summary; finalize in a new quantum
+    More(Option<gix_hash::ObjectId>), // None means terminal summary; finalize in a new quantum
 }
 
 pub(super) fn run(
@@ -198,7 +198,7 @@ pub(super) fn run(
             if index == 0 && is_ready(env, &held, scope, &control)? {
                 return Ok(Slice::Skip);
             }
-            let tip = gix::ObjectId::from(scope.query.commit.0);
+            let tip = gix_hash::ObjectId::from(scope.query.commit.0);
             // If the same foreground lookup can reuse a signed unchanged-parent
             // body, this tip is already warm. Never re-sign or alias that body.
             if index == 0 && matches!(slot, crate::metadata::warm::Target::Head(..)) {
@@ -551,7 +551,7 @@ fn finalize(
         else {
             return Err(invalid("initial warm final body already claimed"));
         };
-        let tip = gix::ObjectId::from(target.query.commit.0);
+        let tip = gix_hash::ObjectId::from(target.query.commit.0);
         let request = BlameRequest {
             commit: &tip,
             path: &target.query.path,

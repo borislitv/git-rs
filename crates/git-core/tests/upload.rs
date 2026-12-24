@@ -276,11 +276,7 @@ fn unshallow_sends_the_missing_parent_even_when_the_wanted_merge_is_shallow() ->
             assert_eq!(entry.header, gix_pack::data::entry::Header::Commit);
             let mut decoder = gix_zlib::Decompress::default();
             let mut bytes = [0; 1024];
-            decoder.decompress(
-                &pack[entry.data_offset as usize..],
-                &mut bytes,
-                gix_zlib::FlushDecompress::None,
-            )?;
+            decoder.decompress(&pack[entry.data_offset as usize..], &mut bytes)?;
             assert_eq!(decoder.total_out(), entry.decompressed_size);
             commits.push(gix_object::compute_hash(
                 gix_hash::Kind::Sha1,

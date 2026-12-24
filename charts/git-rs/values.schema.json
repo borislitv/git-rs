@@ -149,14 +149,6 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "replicaCount": {"type": "integer", "minimum": 1, "maximum": 8},
-        "leaseName": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"},
-        "serviceAccount": {"type": "object", "additionalProperties": false, "properties": {
-          "create": {"type": "boolean"}, "name": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"}
-        }},
-        "tokenAudience": {"type": "string", "maxLength": 256},
-        "useApiServiceDns": {"type":"boolean"},
-        "leaseSeconds": {"type": "integer", "minimum": 20, "maximum": 300},
-        "renewGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 299},
         "expirySafetySeconds": {"type": "integer", "minimum": 1, "maximum": 10},
         "pgFenceLeaseSeconds": {"type": "integer", "minimum": 10, "maximum": 120},
         "heartbeatSeconds": {"type": "integer", "minimum": 1, "maximum": 30},

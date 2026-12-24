@@ -112,7 +112,7 @@ impl CpuJob for Backup {
                 .snapshot
                 .refs
                 .iter()
-                .map(|(name, id)| (name.as_slice(), gix::ObjectId::from(id.0))),
+                .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
             &self.source.snapshot.default_ref,
             &mut self.file.file,
         )?;
@@ -158,7 +158,7 @@ struct ListHistory {
     source: Arc<Source>,
     store: Store,
     cache: Arc<Cache>,
-    tip: gix::ObjectId,
+    tip: gix_hash::ObjectId,
     max: usize,
     path: Option<Vec<u8>>,
 }
@@ -230,7 +230,7 @@ pub struct CommitHistory {
 }
 
 impl CommitHistory {
-    pub fn iter(&self) -> impl Iterator<Item = gix::ObjectId> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = gix_hash::ObjectId> + '_ {
         self.completed.history.iter()
     }
 
@@ -290,7 +290,7 @@ pub fn list_filtered(
         .refs
         .get(branch)
         .ok_or_else(|| invalid("history branch is unavailable"))?;
-    let tip = gix::ObjectId::from(tip.0);
+    let tip = gix_hash::ObjectId::from(tip.0);
     source.check()?;
     let completed = admitted
         .run(ListHistory {
@@ -339,7 +339,7 @@ struct Truncate {
 }
 struct TruncateReady {
     pack: Pack,
-    full: bool,
+    all_entries_full: bool,
     refs: BTreeMap<Vec<u8>, Oid>,
     _ref_capacity: CapacityReservation,
     plan: UploadPlan,
@@ -361,7 +361,7 @@ impl CpuJob for Truncate {
                 .snapshot
                 .refs
                 .iter()
-                .map(|(name, id)| (name.as_slice(), gix::ObjectId::from(id.0))),
+                .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
             &self.source.snapshot.default_ref,
             &mut self.file.file,
         )?;
@@ -378,7 +378,7 @@ impl CpuJob for Truncate {
                 .refs
                 .iter()
                 .filter(|(name, _)| name.starts_with(b"refs/heads/"))
-                .map(|(name, id)| (name.as_slice(), gix::ObjectId::from(id.0))),
+                .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
             self.keep,
             self.plan.operation.as_bytes(),
         )?;
@@ -386,9 +386,9 @@ impl CpuJob for Truncate {
             rewritten
                 .snapshot()
                 .select_objects(rewritten.refs().map(|(_, id)| id), None, &[])?;
-        let (pack, full) = self
-            .plan
-            .write(rewritten.snapshot(), &selection, control, budget)?;
+        let (pack, all_entries_full) =
+            self.plan
+                .write(rewritten.snapshot(), &selection, control, budget)?;
         // This is a second owned projection, not reuse of the core ref buffers.
         // Reserve every supported name plus conservative Vec/BTree bookkeeping
         // before allocating it; the source snapshot retains its own reservation.
@@ -407,7 +407,7 @@ impl CpuJob for Truncate {
         }
         Ok(TruncateReady {
             pack,
-            full,
+            all_entries_full,
             refs,
             _ref_capacity,
             plan: self.plan,
@@ -477,7 +477,7 @@ pub fn truncate(
     prepared.source.check()?;
     prepared.plan.uploaded()?;
     prepared.source.check()?;
-    publish_truncation(&prepared, principal)?;
+    publish_truncation(principal, &prepared)?;
     drop(prepared);
     // Retirement already enqueued retire_gc in the confirmed transaction.
     // An additional orphan scan is best effort, never a truncation failure.
@@ -485,7 +485,7 @@ pub fn truncate(
     Ok(())
 }
 
-fn publish_truncation(prepared: &TruncateReady, principal: &str) -> Result<()> {
+fn publish_truncation(principal: &str, prepared: &TruncateReady) -> Result<()> {
     let snapshot = &prepared.source.snapshot;
     let lease = prepared.source.lease();
     let operation = &prepared.plan.operation;
@@ -522,19 +522,31 @@ fn publish_truncation(prepared: &TruncateReady, principal: &str) -> Result<()> {
     query.push_str(&format!("INSERT INTO packs(repo_id,operation_id,native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size,generation) VALUES({id}::uuid,{}::uuid,{},{},{},{},{},{},{},{}); INSERT INTO operations(id,repo_id,principal,commands,generation) VALUES({}::uuid,{id}::uuid,{},{},{});",
         text(operation), text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size, snapshot.generation + 1,
         text(operation), text(principal), bytes(&manifest), snapshot.generation + 1));
-    // The writer knows the physical representation of the replacement.
-    // Rewritten tips never inherit the old receive validator's conclusions.
-    if prepared.full {
+    // Only this writer's read-back output is known to be self-contained. Never
+    // infer the layout from a previous pack, or certify a rewritten receive tip.
+    let layout = if prepared.all_entries_full {
         query.push_str(&format!(
             "SELECT record_full_pack({id}::uuid,{}::uuid,{});",
             text(operation),
             text(&pack.pack_key)
         ));
-    }
-    query.push_str(&format!("DELETE FROM staged_objects WHERE repo_id={id}::uuid AND operation_id={}::uuid; DO $lease$ BEGIN IF NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={id}::uuid AND id={}::uuid AND exclusive AND expires_at>clock_timestamp()) THEN RAISE EXCEPTION 'truncate lease expired'; END IF; END $lease$; COMMIT;", text(operation), text(&lease.id)));
+        "full_object_catalog"
+    } else {
+        query.push_str(&format!(
+            "INSERT INTO self_contained_delta_packs(pack_key,operation_id,entry_digest) \
+             SELECT p.pack_key,p.operation_id,sha256(maintenance_manifest_entry(p.native_hash,p.pack_key,\
+                 p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size)) \
+             FROM packs p WHERE p.repo_id={id}::uuid AND p.operation_id={}::uuid AND p.pack_key={};",
+            text(operation),
+            text(&pack.pack_key)
+        ));
+        "self_contained_delta_catalog"
+    };
+    query.push_str(&format!("DELETE FROM staged_objects WHERE repo_id={id}::uuid AND operation_id={}::uuid; DO $lease$ BEGIN IF NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id={id}::uuid AND id={}::uuid AND exclusive AND expires_at>clock_timestamp()) THEN RAISE EXCEPTION 'truncate lease expired'; END IF; END $lease$; COMMIT;",
+        text(operation), text(&lease.id)));
     if metadata::sql(&query).is_err() {
         let confirmed = process::Operation::new(5).enter(|| metadata::sql(&format!(
-            "BEGIN; SET LOCAL synchronous_commit=on; UPDATE operations o SET confirmations=confirmations+1 WHERE o.id={}::uuid AND o.repo_id={id}::uuid AND o.principal={} AND o.commands={} AND o.generation={} AND EXISTS(SELECT 1 FROM packs p WHERE p.repo_id=o.repo_id AND p.operation_id=o.id AND p.native_hash={} AND p.pack_key={} AND p.idx_key={} AND p.pack_digest={} AND p.idx_digest={} AND p.pack_size={} AND p.idx_size={}) RETURNING o.generation; COMMIT;",
+            "BEGIN; SET LOCAL synchronous_commit=on; UPDATE operations o SET confirmations=confirmations+1 WHERE o.id={}::uuid AND o.repo_id={id}::uuid AND o.principal={} AND o.commands={} AND o.generation={} AND EXISTS(SELECT 1 FROM packs p JOIN {layout} l ON l.pack_key=p.pack_key WHERE p.repo_id=o.repo_id AND p.operation_id=o.id AND p.native_hash={} AND p.pack_key={} AND p.idx_key={} AND p.pack_digest={} AND p.idx_digest={} AND p.pack_size={} AND p.idx_size={}) RETURNING o.generation; COMMIT;",
             text(operation), text(principal), bytes(&manifest), snapshot.generation + 1,
             text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size)))?;
         if confirmed.trim().parse::<u64>().ok() != Some(snapshot.generation + 1) {

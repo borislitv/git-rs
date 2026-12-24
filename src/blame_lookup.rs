@@ -16,14 +16,14 @@ use std::time::Instant;
 pub(super) fn reachable(
     session: &SnapshotSession<LazySnapshot>,
     source: &Source,
-    commit: gix::ObjectId,
+    commit: gix_hash::ObjectId,
     observer: &Option<Arc<dyn Observer>>,
     control: &Control,
 ) -> Result<bool> {
     let refs = &source.snapshot.refs;
     for (name, oid) in refs {
         control.check()?;
-        if name.starts_with(b"refs/heads/") && gix::ObjectId::from(oid.0) == commit {
+        if name.starts_with(b"refs/heads/") && gix_hash::ObjectId::from(oid.0) == commit {
             if session.verify_published_blame_commit(&commit)? {
                 observe(observer, Phase::PreflightTip, control)?;
                 return Ok(true);
@@ -34,7 +34,7 @@ pub(super) fn reachable(
     observe(observer, Phase::PreflightWalk, control)?;
     let reachable = session.reachable_from_refs(
         refs.iter()
-            .map(|(name, oid)| (name.as_slice(), gix::ObjectId::from(oid.0))),
+            .map(|(name, oid)| (name.as_slice(), gix_hash::ObjectId::from(oid.0))),
     )?;
     Ok(reachable.iter().any(|id| id == commit))
 }

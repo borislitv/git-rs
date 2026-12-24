@@ -169,7 +169,7 @@ pub(super) fn derive_source(
         .with_workset(work)?;
         SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)
     };
-    let commit = gix::ObjectId::from(query.commit.0);
+    let commit = gix_hash::ObjectId::from(query.commit.0);
     let request = BlameRequest {
         commit: &commit,
         path: &query.path,

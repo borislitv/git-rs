@@ -74,8 +74,7 @@ releases it even if the target or ACL was revoked. A later pass also repairs an 
    [loopback runtime contract](docs/warm-reconcile-runtime.md). Run the SQL contract against a
    disposable migrated database (`psql -X -v ON_ERROR_STOP=1 -f tests/warm_reconcile.sql`); add
    `-v warm_cache_fixture=1` if that database also has the independently migrated cache schema.
-   Kubernetes rollout requires a qualified named Lease and a separate PG mutation fence for
-   takeover safety. The worker is not wired into the Helm chart.
+   This worker is separate from the elected source maintenance process.
 
 The reconciler never schedules from receive. The older `GIT_RS_BLAME_WARM_PATH` hint remains
 available for compatibility; leave it unset when deploying the separate worker. A confirmed
@@ -582,8 +581,10 @@ Count unreachable objects as well as reachable ones. Leave room for new
 packs and indexes while the worker runs. An over-limit legacy rewrite
 cannot be fixed by retrying the same job.
 
-Retire older source migrators before upgrading. Run `git-rs migrate` with the
-updated binary even on schema v3: it
+Retire older source migrators before upgrading. If an earlier v3 preview
+installed `receive_record_tips(uuid,uuid,bigint,integer)`, drain those writers
+before migration. The old call cannot express per-target validation and is
+removed. Run `git-rs migrate` with the updated binary even on schema v3. It
 refreshes the trigger function transactionally and is repeatable. Verify that the
 enabled `maintenance_catalog_enqueue` trigger on `git_rs.packs` calls the installed
 `git_rs.maintenance_compact_enqueue()` function, and that its definition matches
@@ -714,10 +715,9 @@ journal. If the retained graph exceeds the ordinary walk budget, even a small
 push can fail after a successful clone. To remove an obsolete branch, delete
 its ref. Normal compaction preserves validated tips.
 
-Truncation records the replacement layout only when the writer emitted full
-objects throughout. This lets maintenance combine later packs without
-rewriting a large independent replacement. A replacement with deltas still
-requires the legacy complete rewrite and can exceed its one-million-object limit.
+Truncation records the verified replacement layout, not a receive proof.
+A full-object pack remains eligible for grouping. A self-contained delta pack
+stays pinned, so maintenance can combine later packs without rewriting it.
 
 Allow memory for `GIT_RS_CACHE_BYTES` in addition to the job budget. The backup and rewrite
 share one source cache. Disabling it can cause a separate storage request for each object
@@ -762,29 +762,25 @@ client clones, WAL and retained metadata backups can still contain old data.
 
 Serving and ordinary enqueue commands need no Kubernetes credentials. Deploy
 `git-rs maintenance --scratch /scratch/private --health 0.0.0.0:8081` separately,
-with two replicas and a distinct maintenance-only ServiceAccount. Scratch is an
+with two replicas. It needs no Kubernetes API access. Scratch is an
 explicit private ephemeral workspace, not a repository/cache source of truth.
 `--once --wait SECONDS` is an elected fixture/operator mode, never an unfenced
 one-shot deletion fallback.
 
-The chart precreates one kept named Lease with `spec: {}`. The worker role grants
-only GET/PATCH of that exact name; it cannot list/watch/create/delete Leases or
-access Secrets/pods. The projected token, verified CA and namespace are mounted
-read-only. Production uses in-cluster credentials, not inferred kubeconfig or
-external credential plugins. Identity combines Pod UID/process nonce with a fresh
-PostgreSQL campaign UUID.
-
-Kubernetes candidacy is advisory. Only a confirmed, monotonic PostgreSQL fence
+The source PostgreSQL primary elects one worker with an atomic campaign UUID
+and increasing fence. The chart disables service-account token mounting. A Pod UID
+labels its process for operators; outside Kubernetes the process generates its own
+identity. Each new campaign has a fresh UUID. Only a confirmed PostgreSQL fence
 with a live DB-clock lease authorizes work. Logged job/result/publication journals
 bind leader fence, fresh job token and claim generation. Expired campaigns cannot
 revive. Loss/uncertainty stops claims, cancels actual CPU/I/O and forbids publication;
-normal shutdown drains work before PostgreSQL release and Kubernetes vacate.
-The two systems are not atomic and this is not an instantaneous zero-overlap claim.
+normal shutdown drains work before releasing the fence. A timed-out confirmation
+never extends local authority, even when the database committed the renewal.
 
 | Maintenance setting | Default / contract |
 | --- | --- |
-| `GIT_RS_LEADER_LEASE_NAME`, `GIT_RS_LEADER_LEASE_NAMESPACE`, `GIT_RS_POD_UID` | Required exact named Lease and Pod UID |
-| `GIT_RS_LEADER_LEASE_SECONDS`, `GIT_RS_LEADER_RENEW_GRACE_SECONDS`, `GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS` | 30 / 15 / 2; validated API/deadline margins |
+| `GIT_RS_POD_UID` | Optional owner prefix; the chart supplies the Pod UID |
+| `GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS` | 2; safety margin subtracted from local lease validity |
 | `GIT_RS_LEADER_PG_FENCE_LEASE_SECONDS`, `GIT_RS_LEADER_PG_FENCE_HEARTBEAT_SECONDS` | 20 / 5; live DB-clock renewal and independent local expiry |
 | `GIT_RS_MAINTENANCE_JOB_LEASE_SECONDS`, `GIT_RS_MAINTENANCE_JOB_SECONDS` | 20 / 120; separate job lease and hard operation lifetime |
 | `GIT_RS_MAINTENANCE_CONCURRENCY` | Exactly 1 source job |
@@ -802,16 +798,17 @@ and multipart cursors survive restart and successful physical deletion.
 
 Upgrade in two operations:
 
-1. Keep `maintenance.enabled=false`, deploy the new source binary/chart, run the
-   serialized migration and verify committed source schema v3. Stop incompatible
-   old maintenance processes; a schema-version check alone is not quiescence.
-2. Enable `maintenance.enabled=true` using the same image digest, separate account
-   and named Lease. Both eligible standbys must become ready; exactly one locally
-   confirmed authority should answer `/leaderz` with 200. Validate a queued job and
-   exact immutable result before accepting maintenance.
+1. Drain incompatible processes, including old maintenance workers. Run `git-rs migrate`
+   even for layout 3 before restarting an existing installation. Keep `maintenance.enabled=false`
+   until `git-rs schema-ready` succeeds and serving passes a native smoke test.
+2. Enable `maintenance.enabled=true` with the same image digest. Both replicas should
+   become ready, but only one should answer `/leaderz` with 200. Validate a queued
+   job and its immutable result before accepting maintenance.
 
-The post-upgrade migration hook runs after ordinary resources are applied; enabling
-workers before the first schema upgrade can make rollout wait on an absent schema.
+For a new installation with automated migration, the chart creates a regular
+migration Job alongside the workloads. Use `helm ... --wait --wait-for-jobs`.
+The Job does not wait for serving readiness. Remove legacy Lease settings from
+values; a retained Lease from a prior release no longer grants any authority.
 There is no source downgrade/reset procedure. Preserve leadership fences and
 journals; rollback requires a schema-v3-compatible binary and drained ownership.
 
@@ -853,11 +850,10 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   index entries). If the selection exceeds that count, the verified backup
   remains available and the source catalog stays unchanged. History listing
   traverses at most one million commits.
-- `/livez` checks process responsiveness; `/readyz` checks a reachable writable PostgreSQL primary.
-  Serving readiness does not certify the schema, S3 or replication health. Maintenance readiness
-  additionally requires an eligible Lease observation and recent schema-v3 writable-primary check;
-  `/leaderz` separately requires live local authority. Gate initial
-  client exposure on successful migration and a native Git smoke test.
+- `/livez` checks process responsiveness. Serving and maintenance `/readyz` require
+  a writable primary with the current source tables and functions, not just layout 3.
+  They do not certify S3 or replication health. `/leaderz` additionally requires live
+  local authority. Gate initial exposure on migration and a native Git smoke test.
 - `/metrics` on the health listener exposes request/phase/stage/dependency/subprocess histograms,
   failures, cache outcomes, S3 object bytes and admission rejections, alongside the active/cache
   gauges. See [metrics and PromQL](docs/metrics.md). Monitor pod/child RSS, CPU throttling,

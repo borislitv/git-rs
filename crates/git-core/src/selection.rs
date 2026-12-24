@@ -211,15 +211,8 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     }
                 }
                 Kind::Tag => {
-                    let tag = self.required(&id, Kind::Tag)?;
-                    let end = metadata_header_end(
-                        tag.data.as_slice(),
-                        self.limits.max_metadata_bytes,
-                        &self.control,
-                    )?;
-                    let tag =
-                        gix_object::TagRef::from_bytes(&tag.data.as_slice()[..end], id.kind())?;
-                    child(tag.target(), tag.target_kind)?;
+                    let (target, kind) = self.tag_target(&id)?;
+                    child(target, kind)?;
                 }
             }
         }
@@ -236,18 +229,20 @@ impl<S: crate::pack::ranges::PackSource> SnapshotSession<crate::pack::ranges::Ra
         self.catalog_objects_except(&Default::default())
     }
 
-    /// Compact around full-object packs and self-contained full/OFS bootstraps. The new pack must be
-    /// disjoint, but all source packs remain available for reconstruction.
+    /// Retain only proven full-object packs, self-contained OFS bootstraps or
+    /// self-contained REF rewrites. The new pack must be disjoint, but all
+    /// source packs remain available for reconstruction.
     pub fn catalog_objects_except(
         &self,
         retained: &std::collections::BTreeSet<usize>,
     ) -> Result<ObjectSelection> {
         let mut selection = ObjectSelection::empty(self)?;
+        let mut checked = Set::new(self.capacity.clone(), retained.len())?;
         self.provider.for_each_object_in(
             &self.control,
             |pack| !retained.contains(&pack),
             |id| {
-                if !self.retained_copy(&id, retained)? {
+                if !self.retained_copy(&id, retained, &mut checked)? {
                     selection.insert(self, id)?;
                 }
                 Ok(())

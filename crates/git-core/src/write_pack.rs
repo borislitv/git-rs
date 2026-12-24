@@ -156,13 +156,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             gix_pack::data::Version::V2,
             count,
         ))?;
-        // Admit the selected native workspace before constructing its compressor.
-        // It is an audited backend profile, not an arbitrary-allocator RSS cap.
-        let _workspace = self
-            .capacity
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.deflate)?;
-        let mut compressor =
-            gix_zlib::stream::deflate::Compress::new(gix_zlib::Compression::default());
+        let mut encoder = None;
         let mut has_deltas = false;
         for id in objects.iter() {
             self.control.check()?;
@@ -195,6 +189,20 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     output.write_all(chunk)?;
                 }
             } else {
+                // A fully reusable pack needs no deflater. Admit it on the first
+                // reconstruction and drop it before releasing its reservation.
+                let (compressor, _) = match &mut encoder {
+                    Some(pair) => pair,
+                    None => {
+                        let workspace = self
+                            .capacity
+                            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.deflate)?;
+                        let compressor = gix_zlib::stream::deflate::Compress::new(
+                            gix_zlib::Compression::default(),
+                        );
+                        encoder.insert((compressor, workspace))
+                    }
+                };
                 let object = self
                     .verified_object(&id)?
                     .ok_or_else(|| invalid("missing object during pack generation"))?;

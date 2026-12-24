@@ -29,7 +29,7 @@ fn limits() -> ReadLimits {
 #[test]
 fn topology_keeps_all_merge_parents_despite_reversed_commit_clocks() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"byte-\xff", blob)?;
     let root = graph.commit(tree, &[], 900)?;
     let left = graph.commit(tree, &[root], 1)?;
@@ -66,13 +66,13 @@ fn topology_keeps_all_merge_parents_despite_reversed_commit_clocks() -> Result<(
 fn literal_history_filters_before_limiting_without_loading_leaf_blobs() -> Result<()> {
     let mut graph = Graph::default();
     // Deliberately omit leaf payloads: this query compares physical tree entries.
-    let blob = ranges::oid(gix::objs::Kind::Blob, b"synthetic")?;
+    let blob = ranges::oid(gix_object::Kind::Blob, b"synthetic")?;
     let leaf = graph.tree(b"*-\xff", blob)?;
     let tree = graph.object(
-        gix::objs::Kind::Tree,
+        gix_object::Kind::Tree,
         &[b"40000 dir\0".as_slice(), leaf.as_slice()].concat(),
     )?;
-    let empty = graph.object(gix::objs::Kind::Tree, b"")?;
+    let empty = graph.object(gix_object::Kind::Tree, b"")?;
     let root = graph.commit(empty, &[], 10)?;
     let left = graph.commit(empty, &[root], 12)?;
     let side = graph.commit(tree, &[root], 11)?;
@@ -112,7 +112,7 @@ fn negative_hints_save_tree_reads_but_still_verify_every_commit() -> Result<()> 
     let mut graph = Graph::default();
     let mut tip = None;
     for n in 1..=16 {
-        let tree = graph.tree(b"other", ranges::oid(gix::objs::Kind::Blob, &[n])?)?;
+        let tree = graph.tree(b"other", ranges::oid(gix_object::Kind::Blob, &[n])?)?;
         tip = Some(graph.commit(tree, tip.as_slice(), n.into())?);
     }
     let tip = tip.unwrap();
@@ -148,13 +148,13 @@ fn negative_hints_save_tree_reads_but_still_verify_every_commit() -> Result<()> 
 #[test]
 fn literal_history_counts_mode_changes_and_never_follows_links() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = ranges::oid(gix::objs::Kind::Blob, b"target")?;
+    let blob = ranges::oid(gix_object::Kind::Blob, b"target")?;
     let mut commits = Vec::new();
     for mode in ["100644", "100755", "120000", "160000"] {
         let target = if mode == "160000" { commits[0] } else { blob };
         let mut bytes = format!("{mode} name\0").into_bytes();
         bytes.extend_from_slice(target.as_slice());
-        let tree = graph.object(gix::objs::Kind::Tree, &bytes)?;
+        let tree = graph.object(gix_object::Kind::Tree, &bytes)?;
         commits.push(graph.commit(
             tree,
             commits.last().copied().as_slice(),
@@ -174,14 +174,14 @@ fn literal_history_counts_mode_changes_and_never_follows_links() -> Result<()> {
 #[test]
 fn rewrite_drops_cut_parents_and_signatures_but_preserves_other_raw_bytes() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let root = graph.commit(tree, &[], 1)?;
     let preserved = b"author A <a@example.invalid> 2 +0000\ncommitter A <a@example.invalid> 2 +0000\nencoding ISO-8859-1\nx-extra kept\n continuation\n";
     let mut original = format!("tree {tree}\nparent {root}\n").into_bytes();
     original.extend_from_slice(preserved);
     original.extend_from_slice(b"gpgsig discarded\n signature continuation\ngpgsig-sha256 discarded\n signature continuation\nmergetag discarded\n tag continuation\n\nmessage-\xff\n");
-    let tip = graph.object(gix::objs::Kind::Commit, &original)?;
+    let tip = graph.object(gix_object::Kind::Commit, &original)?;
     let budget = CapacityBudget::new(16 * 1024 * 1024);
     let snapshot = graph.source()?.open(control(), budget.clone(), limits())?;
     let name = b"refs/heads/byte-\xff".as_slice();
@@ -192,7 +192,7 @@ fn rewrite_drops_cut_parents_and_signatures_but_preserves_other_raw_bytes() -> R
     let mut expected = format!("tree {tree}\n").into_bytes();
     expected.extend_from_slice(preserved);
     expected.extend_from_slice(b"\nmessage-\xff\n");
-    assert_eq!(refs[0].1, ranges::oid(gix::objs::Kind::Commit, &expected)?);
+    assert_eq!(refs[0].1, ranges::oid(gix_object::Kind::Commit, &expected)?);
     let object = rewritten
         .snapshot()
         .object(&refs[0].1)?
@@ -212,10 +212,10 @@ fn rewrite_drops_cut_parents_and_signatures_but_preserves_other_raw_bytes() -> R
 #[test]
 fn standalone_bundle_has_exact_refs_complete_closure_and_corruption_checks() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
-    graph.object(gix::objs::Kind::Blob, b"unpublished object\n")?;
+    graph.object(gix_object::Kind::Blob, b"unpublished object\n")?;
     let budget = CapacityBudget::new(16 * 1024 * 1024);
     let snapshot = graph.source()?.open(control(), budget.clone(), limits())?;
     let mut bytes = Vec::new();
@@ -259,7 +259,7 @@ fn standalone_bundle_has_exact_refs_complete_closure_and_corruption_checks() -> 
 fn bundle_preserves_supported_large_ref_envelopes_and_rejects_overflow() -> Result<()> {
     for (count, long_names) in [(10_000, false), (10_000, true), (10_001, false)] {
         let mut graph = Graph::default();
-        let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+        let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
         let tree = graph.tree(b"file", blob)?;
         let tip = graph.commit(tree, &[], 1)?;
         let refs: Vec<_> = (0..count)
@@ -320,7 +320,7 @@ fn bundle_preserves_supported_large_ref_envelopes_and_rejects_overflow() -> Resu
 #[test]
 fn rewrite_keeps_every_supported_branch_past_the_former_shared_bound() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let refs: Vec<_> = (0..4_097)
@@ -361,7 +361,7 @@ fn cancelled_bundle_output_stops_before_pack_generation_and_releases_capacity() 
         }
     }
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let budget = CapacityBudget::new(16 * 1024 * 1024);

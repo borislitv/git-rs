@@ -68,7 +68,7 @@ pub(super) fn inspect(
         Kind::Blob => {}
         Kind::Commit => {
             let header = headers(bytes, metadata_limit, control)?;
-            validate_headers(header, false)?;
+            validate_commit_headers(header)?;
             let _parser_capacity = parser_capacity(header.len(), budget)?;
             // Bounded header only: opaque 128 MiB messages and signatures are
             // never scanned by the maintained whole-object parser.
@@ -97,9 +97,8 @@ pub(super) fn inspect(
         }
         Kind::Tag => {
             let header = headers(bytes, metadata_limit, control)?;
-            validate_headers(header, true)?;
             let _parser_capacity = parser_capacity(header.len(), budget)?;
-            let tag = gix_object::TagRef::from_bytes(header, id.kind())?;
+            let tag = crate::objects::tag_header(header, id.kind())?;
             if let Some(tagger) = tag.tagger {
                 signature(tagger)?;
             } else {
@@ -160,7 +159,7 @@ fn headers<'a>(bytes: &'a [u8], limit: usize, control: &Control) -> Result<&'a [
 
 /// Enforce reserved header ordering/cardinality before the tolerant maintained
 /// parser treats a repeated reserved field as an arbitrary extension header.
-fn validate_headers(header: &[u8], tag: bool) -> Result<()> {
+fn validate_commit_headers(header: &[u8]) -> Result<()> {
     let mut state = 0u8;
     let mut extra = false;
     let mut encoding = false;
@@ -169,7 +168,7 @@ fn validate_headers(header: &[u8], tag: bool) -> Result<()> {
             continue;
         }
         if line[0] == b' ' {
-            if !extra || tag {
+            if !extra {
                 return Err(invalid("continuation of reserved metadata header"));
             }
             continue;
@@ -179,31 +178,17 @@ fn validate_headers(header: &[u8], tag: bool) -> Result<()> {
             .position(|byte| *byte == b' ')
             .ok_or_else(|| invalid("invalid metadata header field"))?;
         let key = &line[..space];
-        if tag {
-            let expected: &[u8] = match state {
-                0 => b"object",
-                1 => b"type",
-                2 => b"tag",
-                3 => b"tagger",
-                _ => return Err(invalid("extra or repeated tag header")),
-            };
-            if key != expected {
-                return Err(invalid("invalid tag header order"));
+        match key {
+            b"tree" if state == 0 => state = 1,
+            b"parent" if state == 1 => {}
+            b"author" if state == 1 => state = 2,
+            b"committer" if state == 2 => state = 3,
+            b"encoding" if state == 3 && !encoding && !extra => encoding = true,
+            b"tree" | b"parent" | b"author" | b"committer" | b"encoding" => {
+                return Err(invalid("repeated or misplaced reserved commit header"));
             }
-            state += 1;
-        } else {
-            match key {
-                b"tree" if state == 0 => state = 1,
-                b"parent" if state == 1 => {}
-                b"author" if state == 1 => state = 2,
-                b"committer" if state == 2 => state = 3,
-                b"encoding" if state == 3 && !encoding && !extra => encoding = true,
-                b"tree" | b"parent" | b"author" | b"committer" | b"encoding" => {
-                    return Err(invalid("repeated or misplaced reserved commit header"));
-                }
-                _ if state == 3 => extra = true,
-                _ => return Err(invalid("missing required commit header")),
-            }
+            _ if state == 3 => extra = true,
+            _ => return Err(invalid("missing required commit header")),
         }
     }
     if state < 3 {

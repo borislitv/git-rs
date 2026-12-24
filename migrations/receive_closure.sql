@@ -64,6 +64,8 @@ BEGIN
         ON CONFLICT (repo_id) DO NOTHING;
 END $$;
 
+-- Remove the all-or-none signature from earlier v3 preview installations.
+DROP FUNCTION IF EXISTS git_rs.receive_record_tips(uuid,uuid,bigint,integer);
 CREATE OR REPLACE FUNCTION receive_record_tips(p_repo uuid,p_operation uuid,p_epoch bigint,p_validator integer,p_clean boolean[])
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, git_rs, pg_temp AS $$
 BEGIN
@@ -121,6 +123,23 @@ RETURNS void LANGUAGE sql SET search_path = pg_catalog, git_rs, pg_temp AS $$
             p.idx_key,p.pack_digest,p.idx_digest,p.pack_size,p.idx_size))
         FROM packs p WHERE p.repo_id=p_repo AND p.operation_id=p_operation AND p.pack_key=p_key
 $$;
+
+-- A truncate replaces the entire catalog with one indexed writer output.
+-- Its REF deltas have in-pack bases, but are neither full entries nor a
+-- warning-free receive. No existing or externally supplied pack inherits this.
+CREATE TABLE IF NOT EXISTS self_contained_delta_packs (
+    pack_key text PRIMARY KEY REFERENCES packs(pack_key) ON DELETE CASCADE,
+    operation_id uuid NOT NULL REFERENCES operations(id),
+    entry_digest bytea NOT NULL CHECK (octet_length(entry_digest)=32)
+);
+REVOKE ALL ON self_contained_delta_packs FROM PUBLIC;
+CREATE OR REPLACE VIEW self_contained_delta_catalog AS
+    SELECT p.repo_id,p.native_hash,p.pack_key FROM packs p JOIN self_contained_delta_packs d
+        ON p.pack_key=d.pack_key AND p.operation_id=d.operation_id
+    JOIN operations o ON o.id=p.operation_id AND o.repo_id=p.repo_id AND o.generation=p.generation
+    WHERE d.entry_digest=sha256(maintenance_manifest_entry(p.native_hash,p.pack_key,p.idx_key,
+        p.pack_digest,p.idx_digest,p.pack_size,p.idx_size));
+REVOKE ALL ON self_contained_delta_catalog FROM PUBLIC;
 
 REVOKE EXECUTE ON FUNCTION receive_prepare_tips(uuid,bigint),
     receive_record_tips(uuid,uuid,bigint,integer,boolean[]), receive_carry_tips(uuid,bigint,bytea,bytea),

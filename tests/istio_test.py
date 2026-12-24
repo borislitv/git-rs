@@ -79,10 +79,8 @@ class BootstrapContracts(unittest.TestCase):
             return SimpleNamespace(stdout=b"")
 
         def kubectl(*arguments):
-            if arguments[0] == "exec":
-                return SimpleNamespace(stdout=version)
-            self.assertEqual(arguments, ("wait", "--for=delete", "pod", "-l", "job-name=backend-migrate", "--timeout=60s"))
-            return SimpleNamespace(stdout=b"")
+            self.assertEqual(arguments[0], "exec")
+            return SimpleNamespace(stdout=version)
 
         with patch.object(istio, "command", side_effect=helm):
             try:
@@ -95,7 +93,7 @@ class BootstrapContracts(unittest.TestCase):
 
     def test_real_migration_bootstraps_before_two_mesh_replicas_are_enabled(self):
         with tempfile.TemporaryDirectory() as directory:
-            observed = self.install(directory, b"3\n")
+            observed = self.install(directory, b"3|t\n")
         self.assertEqual([kind for kind, _ in observed], ["install", "upgrade"])
         self.assertEqual(observed[0][1]["replicaCount"], 1)
         self.assertTrue(observed[0][1]["migration"].get("enabled", True))
@@ -104,7 +102,7 @@ class BootstrapContracts(unittest.TestCase):
         self.assertEqual(observed[1][1]["migration"]["podAnnotations"], {"sidecar.istio.io/inject": "false"})
 
     def test_wrong_schema_does_not_start_the_second_mesh_replica(self):
-        for version in (b"1\n", b"2\n"):
+        for version in (b"1|t\n", b"2|t\n", b"3|f\n"):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaisesRegex(AssertionError, "bootstrap schema"):
                     self.install(directory, version)

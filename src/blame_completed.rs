@@ -21,7 +21,7 @@ const MAX_WIRE: usize = if MAX_BODY_BYTES < MAX_COMPLETED_MAP_BYTES {
 const MAX_PARTS: usize = MAX_WIRE.div_ceil(MAX_CHUNK_BYTES);
 
 pub(super) struct Imported {
-    pub base_commit: gix::ObjectId,
+    pub base_commit: gix_hash::ObjectId,
     pub base_path: Vec<u8>,
     /// Digest of the complete *base* artifact key, for both decode and replay.
     pub namespace: [u8; 32],

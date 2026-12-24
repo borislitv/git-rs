@@ -24,9 +24,16 @@ fn packet(bytes: &[u8], output: &mut Vec<u8>) {
     output.extend_from_slice(bytes);
 }
 
-fn fixture(version: Version) -> Result<(Session, gix::ObjectId, gix::ObjectId, CapacityBudget)> {
+fn fixture(
+    version: Version,
+) -> Result<(
+    Session,
+    gix_hash::ObjectId,
+    gix_hash::ObjectId,
+    CapacityBudget,
+)> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let hidden = graph.commit(tree, &[], 2)?;
@@ -51,7 +58,7 @@ fn fixture(version: Version) -> Result<(Session, gix::ObjectId, gix::ObjectId, C
     Ok((session, tip, hidden, budget))
 }
 
-fn v0(want: gix::ObjectId) -> Vec<u8> {
+fn v0(want: gix_hash::ObjectId) -> Vec<u8> {
     let mut bytes = Vec::new();
     packet(format!("want {want}\n").as_bytes(), &mut bytes);
     bytes.extend_from_slice(b"0000");
@@ -59,10 +66,84 @@ fn v0(want: gix::ObjectId) -> Vec<u8> {
     bytes
 }
 
+fn tagged_blob(extra: &str) -> Result<(Source, gix_hash::ObjectId, gix_hash::ObjectId)> {
+    let mut graph = Graph::default();
+    let blob = graph.object(gix_object::Kind::Blob, b"contents")?;
+    let inner = graph.object(
+        gix_object::Kind::Tag,
+        format!("object {blob}\ntype blob\ntag inner\n{extra}\n continuation\ntype tree\n")
+            .as_bytes(),
+    )?;
+    let outer = graph.object(
+        gix_object::Kind::Tag,
+        format!("object {inner}\ntype tag\ntag outer\n\n").as_bytes(),
+    )?;
+    Ok((graph.source()?, outer, blob))
+}
+
+#[test]
+fn malformed_nested_tags_fail_before_advertisement_or_pack_selection() -> Result<()> {
+    for extra in [
+        " continuation\n",
+        "type tree\n",
+        "tagger A <a@example.invalid> 1 +0000\ntagger B <b@example.invalid> 2 +0000\n",
+    ] {
+        let (source, outer, _) = tagged_blob(extra)?;
+        let budget = CapacityBudget::new(16 << 20);
+        let snapshot = source.open(
+            Control::new(Instant::now() + Duration::from_secs(10)),
+            budget.clone(),
+            ReadLimits::default(),
+        )?;
+        assert!(
+            snapshot.select_objects([outer], None, &[]).is_err(),
+            "{extra:?}"
+        );
+        let upload = UploadSession::new(
+            snapshot,
+            [(b"refs/tags/outer".as_slice(), outer)],
+            b"refs/heads/main",
+            Version::V0,
+        );
+        assert!(upload.is_err(), "{extra:?}");
+        assert_eq!(budget.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn peeling_counts_only_tag_objects_and_stops_before_the_message() -> Result<()> {
+    let (source, outer, blob) = tagged_blob("tagger A <a@example.invalid> 1 +0000\n")?;
+    let snapshot = source.open(
+        Control::new(Instant::now() + Duration::from_secs(10)),
+        CapacityBudget::new(16 << 20),
+        ReadLimits {
+            max_graph_objects: 2,
+            ..ReadLimits::default()
+        },
+    )?;
+    let upload = UploadSession::new(
+        snapshot,
+        [(b"refs/tags/outer".as_slice(), outer)],
+        b"refs/heads/main",
+        Version::V0,
+    )?;
+    let mut output = Vec::new();
+    upload.advertise(false, &mut output)?;
+    let mut wire = output.as_slice();
+    let first = git_rs::protocol::read_packet(&mut wire)?.unwrap();
+    assert!(first.starts_with(format!("{outer} refs/tags/outer\0").as_bytes()));
+    assert_eq!(
+        git_rs::protocol::read_packet(&mut wire)?.unwrap(),
+        format!("{blob} refs/tags/outer^{{}}\n").as_bytes()
+    );
+    Ok(())
+}
+
 #[test]
 fn upload_advertises_all_ten_thousand_supported_catalog_refs() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let refs: Vec<_> = (0..10_000)
@@ -107,7 +188,7 @@ fn upload_advertises_all_ten_thousand_supported_catalog_refs() -> Result<()> {
 #[test]
 fn upload_borrows_full_length_catalog_names_under_its_own_working_set_budget() -> Result<()> {
     let mut graph = Graph::default();
-    let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+    let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
     let tree = graph.tree(b"file", blob)?;
     let tip = graph.commit(tree, &[], 1)?;
     let refs: Vec<_> = (0..10_000)
@@ -155,7 +236,7 @@ fn full_catalog_fetch_accepts_the_native_head_want_but_retains_a_wire_bound() ->
     for version in [Version::V0, Version::V1, Version::V2] {
         for count in [10_001, 10_002] {
             let mut graph = Graph::default();
-            let blob = graph.object(gix::objs::Kind::Blob, b"contents\n")?;
+            let blob = graph.object(gix_object::Kind::Blob, b"contents\n")?;
             let tree = graph.tree(b"file", blob)?;
             let tip = graph.commit(tree, &[], 1)?;
             let refs: Vec<_> = (0..10_000)

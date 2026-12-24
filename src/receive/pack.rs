@@ -2,9 +2,6 @@ use super::vendor_check;
 use git_rs_core::receive::CommandBatch;
 use std::io::BufRead;
 
-type Resolve<'a> =
-    dyn Fn(&gix::hash::oid, &mut [u8]) -> gix::error::Result<Option<(gix::objs::Kind, usize)>> + 'a;
-
 /// Private protocol authority, not a request-controlled EOF flag. HTTP callers
 /// construct it only after framed body and (if present) gzip finalization; SSH
 /// uses the validated command/single-pack boundary on its owned bounded reader.
@@ -21,8 +18,8 @@ pub(super) fn prepare<'budget>(
     boundary: Boundary,
     limits: ReadLimits,
     budget: &'budget dyn pack::memory::Budget,
-    resolve: &Resolve<'_>,
-    check: &dyn Fn() -> gix::error::Result,
+    resolve: &pack::bundle::write::AdmittedResolve<'_>,
+    check: &dyn Fn() -> gix_error::Result,
 ) -> Result<Option<pack::bundle::write::AdmittedOutcome<'budget>>> {
     check()?;
     match boundary {
@@ -35,10 +32,10 @@ pub(super) fn prepare<'budget>(
         }
         Boundary::Ssh => Ok(Some(pack::Bundle::prepare_single_pack_admitted(
             input,
-            gix::hash::Kind::Sha1,
+            gix_hash::Kind::Sha1,
             options(limits),
             budget,
-            gix::zlib::Workspace::ZLIB_RS_0_6_8,
+            gix_zlib::Workspace::ZLIB_RS_0_6_8,
             resolve,
             check,
         )?)),
@@ -51,10 +48,10 @@ pub(super) fn prepare<'budget>(
             }
             let outcome = pack::Bundle::prepare_stream_admitted(
                 input,
-                gix::hash::Kind::Sha1,
+                gix_hash::Kind::Sha1,
                 options(limits),
                 budget,
-                gix::zlib::Workspace::ZLIB_RS_0_6_8,
+                gix_zlib::Workspace::ZLIB_RS_0_6_8,
                 resolve,
                 check,
             )?;
@@ -70,7 +67,7 @@ use git_rs_core::{
     CapacityBudget, Control, Object, ReadLimits, SnapshotIdentity, SnapshotSession,
     VerifiedObjectProvider, receive::IncomingObjects,
 };
-use gix::odb::pack;
+use gix_pack as pack;
 
 pub(super) fn options(limits: ReadLimits) -> pack::bundle::write::ControlledOptions {
     pack::bundle::write::ControlledOptions {
@@ -85,7 +82,7 @@ pub(super) fn options(limits: ReadLimits) -> pack::bundle::write::ControlledOpti
             max_delta_depth: limits.max_delta_depth,
             max_delta_bytes: limits.max_decode_bytes as u64,
         },
-        compression: gix::zlib::Compression::default(),
+        compression: gix_zlib::Compression::default(),
     }
 }
 
@@ -101,11 +98,11 @@ impl<'a> Normalized<'a> {
     pub(super) fn open(outcome: &'a pack::bundle::write::AdmittedOutcome<'_>) -> Result<Self> {
         let bytes: &[u8] = &outcome.pack;
         Ok(Self {
-            data: pack::data::File::from_data(bytes, Default::default(), gix::hash::Kind::Sha1)?,
+            data: pack::data::File::from_data(bytes, Default::default(), gix_hash::Kind::Sha1)?,
             index: pack::index::File::from_data(
                 &outcome.index[..],
                 Default::default(),
-                gix::hash::Kind::Sha1,
+                gix_hash::Kind::Sha1,
             )?,
             bytes,
         })
@@ -133,8 +130,8 @@ impl<'a> Normalized<'a> {
             control.check()?;
             data.resize(size.min(end + 32 * 1024), 0)?;
         }
-        let _workspace = budget.reservation(gix::zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
-        let mut inflate = gix::zlib::Inflate::default();
+        let _workspace = budget.reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate)?;
+        let mut inflate = gix_zlib::Decompress::default();
         let start = usize::try_from(entry.data_offset)?;
         let end = self.bytes.len() - 20;
         let (_, consumed, _) =
@@ -146,7 +143,7 @@ impl<'a> Normalized<'a> {
 
     fn object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,
@@ -155,7 +152,7 @@ impl<'a> Normalized<'a> {
             .lookup(id)
             .map(|position| {
                 self.at(
-                    self.index.pack_offset_at_index(position),
+                    self.index.pack_offset_at_index(position)?,
                     control,
                     budget,
                     limits,
@@ -190,7 +187,7 @@ impl IncomingObjects for Entries<'_, '_> {
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,
-    ) -> Result<Option<(gix::ObjectId, Object)>> {
+    ) -> Result<Option<(gix_hash::ObjectId, Object)>> {
         let Some(pack) = self.normalized else {
             return Ok(None);
         };
@@ -201,8 +198,8 @@ impl IncomingObjects for Entries<'_, '_> {
             return Ok(None);
         }
         let (object, next) = pack.at(self.next, control, budget, limits)?;
-        let mut hash = gix::hash::hasher(gix::hash::Kind::Sha1);
-        hash.update(&gix::objs::encode::loose_header(
+        let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hash.update(&gix_object::encode::loose_header(
             object.kind,
             object.data.as_slice().len() as u64,
         ));
@@ -226,13 +223,15 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for Combined<'_, '_, P> {
     fn identity(&self) -> &SnapshotIdentity {
         self.identity
     }
-    fn header(&self, id: &gix::hash::oid, control: &Control) -> Result<Option<gix::objs::Header>> {
+    fn header(&self, id: &gix_hash::oid, control: &Control) -> Result<Option<gix_object::Header>> {
         control.check()?;
         if let Some(pack) = self.incoming
             && let Some(position) = pack.index.lookup(id)
         {
-            let entry = pack.data.entry(pack.index.pack_offset_at_index(position))?;
-            return Ok(Some(gix::objs::Header {
+            let entry = pack
+                .data
+                .entry(pack.index.pack_offset_at_index(position)?)?;
+            return Ok(Some(gix_object::Header {
                 kind: entry
                     .header
                     .as_kind()
@@ -244,7 +243,7 @@ impl<P: VerifiedObjectProvider> VerifiedObjectProvider for Combined<'_, '_, P> {
     }
     fn object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,

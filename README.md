@@ -83,7 +83,10 @@ resource limits. The chart adds an optional Grafana dashboard and PodMonitor.
 Drain old processes and [run `git-rs migrate`](OPERATIONS.md#source-layout-3)
 even on layout 3 before restarting with matching binaries. Migration preserves
 existing data; [older histories](docs/large-receive.md#re-importing-older-repositories)
-still need validation before a push can reuse their tips.
+still need validation before a push can reuse their tips. Maintenance elects its
+worker in PostgreSQL; remove old Kubernetes Lease and API-access settings from values.
+Rewarm blame after this engine update. A server-only version bump no longer changes
+artifact compatibility; engine, codec and native-runtime changes still do.
 
 **0.1.10** adds group membership, multiple write prefixes and `git-rs access` for
 operators and automation. Anonymous HTTP and the custom SSH adapter default to off.
@@ -291,7 +294,7 @@ The `test-server` image adds only explicitly selected observer/receive fixtures;
 ordinary serving still runs the unmodified production image. Kubernetes smoke uses
 an independent oracle pod, verifies runtime image digests, performs a schema-first
 maintenance enablement and checks standby readiness, leader replacement and queued
-cleanup. Candidate-only tests separately exercise named-Lease CAS/SSA/expiry behavior.
+cleanup. The maintenance phase exercises renewal failure and same-pod takeover.
 These are verification definitions, not a successful-run or production HA claim;
 inspect the exact source, binary/image identities, inventory, outcomes and cleanup evidence.
 

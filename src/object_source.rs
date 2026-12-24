@@ -254,7 +254,7 @@ impl Source {
         SnapshotIdentity {
             source: self.snapshot.id.as_bytes().to_vec(),
             generation,
-            object_hash: gix::hash::Kind::Sha1,
+            object_hash: gix_hash::Kind::Sha1,
         }
     }
 }
@@ -477,8 +477,8 @@ impl PackSource for RangeStore {
     fn pack_size(&self, pack: usize) -> Result<u64> {
         Ok(self.pack(pack)?.pack_size)
     }
-    fn pack_hash(&self, pack: usize) -> Result<gix::ObjectId> {
-        Ok(gix::ObjectId::from(
+    fn pack_hash(&self, pack: usize) -> Result<gix_hash::ObjectId> {
+        Ok(gix_hash::ObjectId::from(
             crate::protocol::Oid::parse(self.pack(pack)?.hash.as_bytes())?.0,
         ))
     }

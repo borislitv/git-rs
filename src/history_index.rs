@@ -9,7 +9,7 @@ use crate::{
     object_source::Source,
 };
 use git_rs_core::{CapacityBudget, CapacityReservation, Control};
-use gix::ObjectId;
+use gix_hash::ObjectId;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 

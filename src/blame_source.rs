@@ -97,12 +97,7 @@ impl LazySnapshot {
         self
     }
 
-    fn observe_read(
-        &self,
-        id: &gix::hash::oid,
-        header_only: bool,
-        control: &Control,
-    ) -> Result<()> {
+    fn observe_read(&self, id: &gix_hash::oid, header_only: bool, control: &Control) -> Result<()> {
         if let Some(observer) = &self.observer {
             control.check()?;
             observer.source_read(id, header_only, control);
@@ -127,7 +122,7 @@ impl VerifiedObjectProvider for LazySnapshot {
     fn identity(&self) -> &SnapshotIdentity {
         self.packs.identity()
     }
-    fn header(&self, id: &gix::hash::oid, control: &Control) -> Result<Option<gix::objs::Header>> {
+    fn header(&self, id: &gix_hash::oid, control: &Control) -> Result<Option<gix_object::Header>> {
         self.observe_read(id, true, control)?;
         // A prepared header need not enter RangeStore::read_exact.
         self.operation.check()?;
@@ -135,7 +130,7 @@ impl VerifiedObjectProvider for LazySnapshot {
     }
     fn object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,
@@ -146,7 +141,7 @@ impl VerifiedObjectProvider for LazySnapshot {
     }
     fn verified_object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         control: &Control,
         budget: &CapacityBudget,
         limits: ReadLimits,
@@ -191,11 +186,7 @@ impl VerifiedObjectProvider for LazySnapshot {
         }
         Ok(object)
     }
-    fn pack_location(
-        &self,
-        id: &gix::hash::oid,
-        control: &Control,
-    ) -> Result<Option<PackLocation>> {
+    fn pack_location(&self, id: &gix_hash::oid, control: &Control) -> Result<Option<PackLocation>> {
         self.packs.locate(id, control)
     }
 }

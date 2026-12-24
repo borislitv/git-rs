@@ -1030,6 +1030,35 @@ fn gitlinks_are_external_but_blob_edges_and_branch_targets_are_not() {
 }
 
 #[test]
+fn receive_rejects_repeated_or_continued_tag_fields_but_not_message_lines() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"payload".to_vec());
+    for (field, valid) in [
+        ("", true),
+        (" continuation\n", false),
+        ("tagger B <b@example.invalid> 2 +0000\n", false),
+        ("extension value\n", false),
+    ] {
+        let tag = physical(
+            Kind::Tag,
+            format!(
+                "object {}\ntype blob\ntag release\ntagger A <a@example.invalid> 1 +0000\n{field}\n continuation\nextension value\n",
+                blob.id
+            )
+            .into_bytes(),
+        );
+        let batch = f.batch(&command_bytes(
+            &[(zero(), tag.id, b"refs/tags/release")],
+            b"",
+        ));
+        let result = f
+            .session(&[blob.clone(), tag.clone()], ReceiveLimits::default())
+            .run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[tag]));
+        assert_eq!(result.is_ok(), valid, "extra header: {field:?}");
+    }
+}
+
+#[test]
 fn opaque_messages_folded_extensions_and_optional_tagger_do_not_scan_as_headers() {
     let f = Fixture::new();
     let tree = physical(Kind::Tree, Vec::new());

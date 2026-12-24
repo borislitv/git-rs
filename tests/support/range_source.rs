@@ -15,14 +15,14 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-pub fn hash(bytes: &[u8]) -> Result<gix::ObjectId> {
-    let mut hash = gix::hash::hasher(gix::hash::Kind::Sha1);
+pub fn hash(bytes: &[u8]) -> Result<gix_hash::ObjectId> {
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
     hash.update(bytes);
     Ok(hash.try_finalize()?)
 }
 
-pub fn oid(kind: gix::objs::Kind, bytes: &[u8]) -> Result<gix::ObjectId> {
-    Ok(gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, bytes)?)
+pub fn oid(kind: gix_object::Kind, bytes: &[u8]) -> Result<gix_hash::ObjectId> {
+    Ok(gix_object::compute_hash(gix_hash::Kind::Sha1, kind, bytes)?)
 }
 
 // Stored DEFLATE blocks make the few deliberately constructed delta instructions
@@ -42,12 +42,12 @@ pub fn compressed(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn full(kind: gix::objs::Kind, bytes: &[u8]) -> Vec<u8> {
+pub fn full(kind: gix_object::Kind, bytes: &[u8]) -> Vec<u8> {
     let code = match kind {
-        gix::objs::Kind::Commit => 1,
-        gix::objs::Kind::Tree => 2,
-        gix::objs::Kind::Blob => 3,
-        gix::objs::Kind::Tag => 4,
+        gix_object::Kind::Commit => 1,
+        gix_object::Kind::Tree => 2,
+        gix_object::Kind::Blob => 3,
+        gix_object::Kind::Tag => 4,
     };
     let mut size = bytes.len();
     let mut first = (code << 4) | (size as u8 & 15);
@@ -72,36 +72,36 @@ pub fn full(kind: gix::objs::Kind, bytes: &[u8]) -> Vec<u8> {
 /// contracts. Object creation is a fixture primitive, not a traversal oracle.
 #[derive(Default)]
 pub struct Graph {
-    entries: Vec<(gix::ObjectId, Vec<u8>)>,
+    entries: Vec<(gix_hash::ObjectId, Vec<u8>)>,
 }
 
 impl Graph {
-    pub fn object(&mut self, kind: gix::objs::Kind, bytes: &[u8]) -> Result<gix::ObjectId> {
+    pub fn object(&mut self, kind: gix_object::Kind, bytes: &[u8]) -> Result<gix_hash::ObjectId> {
         let id = oid(kind, bytes)?;
         self.entries.push((id, full(kind, bytes)));
         Ok(id)
     }
 
-    pub fn tree(&mut self, name: &[u8], blob: gix::ObjectId) -> Result<gix::ObjectId> {
+    pub fn tree(&mut self, name: &[u8], blob: gix_hash::ObjectId) -> Result<gix_hash::ObjectId> {
         let mut bytes = b"100644 ".to_vec();
         bytes.extend_from_slice(name);
         bytes.push(0);
         bytes.extend_from_slice(blob.as_slice());
-        self.object(gix::objs::Kind::Tree, &bytes)
+        self.object(gix_object::Kind::Tree, &bytes)
     }
 
     pub fn commit(
         &mut self,
-        tree: gix::ObjectId,
-        parents: &[gix::ObjectId],
+        tree: gix_hash::ObjectId,
+        parents: &[gix_hash::ObjectId],
         time: u64,
-    ) -> Result<gix::ObjectId> {
+    ) -> Result<gix_hash::ObjectId> {
         let mut bytes = format!("tree {tree}\n");
         for parent in parents {
             bytes.push_str(&format!("parent {parent}\n"));
         }
         bytes.push_str(&format!("author A <a@example.invalid> {time} +0000\ncommitter A <a@example.invalid> {time} +0000\n\nsynthetic\n"));
-        self.object(gix::objs::Kind::Commit, bytes.as_bytes())
+        self.object(gix_object::Kind::Commit, bytes.as_bytes())
     }
 
     pub fn source(self) -> Result<Source> {
@@ -112,7 +112,7 @@ impl Graph {
 pub struct Pack {
     pub bytes: Vec<u8>,
     pub index: Vec<u8>,
-    hash: gix::ObjectId,
+    hash: gix_hash::ObjectId,
     digest: [u8; 32],
     index_digest: [u8; 32],
 }
@@ -123,7 +123,7 @@ impl Pack {
             .len()
             .checked_sub(20)
             .ok_or_else(|| git_rs::invalid("fixture pack is truncated"))?;
-        let hash = gix::ObjectId::from(<[u8; 20]>::try_from(&bytes[trailer..])?);
+        let hash = gix_hash::ObjectId::from(<[u8; 20]>::try_from(&bytes[trailer..])?);
         let digest = openssl::sha::sha256(&bytes);
         let index_digest = openssl::sha::sha256(&index);
         Ok(Self {
@@ -135,7 +135,7 @@ impl Pack {
         })
     }
 
-    pub fn new(entries: &[(gix::ObjectId, Vec<u8>)]) -> Result<Self> {
+    pub fn new(entries: &[(gix_hash::ObjectId, Vec<u8>)]) -> Result<Self> {
         let mut bytes = b"PACK\0\0\0\x02".to_vec();
         bytes.extend_from_slice(&u32::try_from(entries.len())?.to_be_bytes());
         let mut offsets = Vec::new();
@@ -200,7 +200,7 @@ impl Source {
         let identity = SnapshotIdentity {
             source: b"synthetic-range-contract".to_vec(),
             generation: b"one".to_vec(),
-            object_hash: gix::hash::Kind::Sha1,
+            object_hash: gix_hash::Kind::Sha1,
         };
         let provider = RangePackSet::new(
             self,
@@ -227,7 +227,7 @@ impl PackSource for Source {
     fn pack_size(&self, pack: usize) -> Result<u64> {
         Ok(self.pack(pack)?.bytes.len() as u64)
     }
-    fn pack_hash(&self, pack: usize) -> Result<gix::ObjectId> {
+    fn pack_hash(&self, pack: usize) -> Result<gix_hash::ObjectId> {
         Ok(self.pack(pack)?.hash)
     }
     fn pack_digest(&self, pack: usize) -> Result<[u8; 32]> {

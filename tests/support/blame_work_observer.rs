@@ -170,7 +170,7 @@ impl WorkObserver {
     }
 }
 impl Observer for WorkObserver {
-    fn source_read(&self, id: &gix::hash::oid, _: bool, _: &Control) {
+    fn source_read(&self, id: &gix_hash::oid, _: bool, _: &Control) {
         if self
             .watch_source
             .is_some_and(|watch| id.as_bytes() == watch.0)

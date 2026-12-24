@@ -1321,7 +1321,6 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/git-rs")
     parser.add_argument("--runtime-image", default=os.environ.get("GIT_RS_TEST_RUNTIME_IMAGE"), required=False)
     parser.add_argument("--revision", default=os.environ.get("GIT_RS_TEST_REVISION"))
-    parser.add_argument("--cluster-container", required=True, help="existing disposable Kubernetes 1.37 cluster")
     parser.add_argument("--fixture-dir", type=Path, default=os.environ.get("GIT_RS_TEST_FIXTURE_DIR"),
                         help="fresh private directory to retain fixture logs/results after cleanup")
     args = parser.parse_args()
@@ -1337,7 +1336,6 @@ def main():
     with context as directory:
         fixture = Fixture(Path(directory), args.binary.resolve(), runtime_image=args.runtime_image, revision=args.revision)
         try:
-            fixture.configure_maintenance(args.cluster_container)
             fixture.setup(args.provision)
             exercise(fixture)
             fixture.results["status"] = "passed"

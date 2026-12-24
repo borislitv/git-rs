@@ -56,8 +56,8 @@ Gitoxide supplies controlled pack/index/delta, ref-name, object, traversal, diff
 and blame primitives through a normal full-revision owned-fork dependency.
 Default features are disabled and SHA-1 enabled; the lockfile retains SHA1_DC
 support. No request repository, Git config/include discovery or symbolic-HEAD
-filesystem workaround is needed. Kubert supplies named-Lease CAS/SSA candidacy;
-only the separately confirmed PostgreSQL fence authorizes maintenance. See
+filesystem workaround is needed. Maintenance uses PostgreSQL for both
+leader election and fenced job publication; no Kubernetes client is needed. See
 [dependency sources](dependency-sources.md) and the [Rust data plane](rust-data-plane.md).
 
 S3 uses reqwest 0.13.5 with native TLS and the official AWS request signer,

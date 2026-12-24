@@ -1,4 +1,4 @@
-use super::{Request, UploadSession, encode, peel};
+use super::{Request, UploadSession, encode};
 use crate::{
     SnapshotSession, VerifiedObjectProvider,
     objects::{Result, invalid, metadata_header_end},
@@ -95,11 +95,8 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
     }
     let mut roots = ChargedVec::new(snapshot.capacity.clone(), max)?;
     for id in request.wants.as_slice() {
-        let id = peel(snapshot, *id)?.unwrap_or(*id);
-        if snapshot
-            .transfer_header(&id)?
-            .is_some_and(|header| header.kind == Kind::Commit)
-        {
+        let (id, kind) = snapshot.peel_tags(*id, SnapshotSession::transfer_header)?;
+        if kind == Kind::Commit {
             roots.push(id, &snapshot.control)?;
         }
     }

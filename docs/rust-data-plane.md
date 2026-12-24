@@ -30,7 +30,7 @@ Cooperative in-process cancellation is not a hard realtime cancellation boundary
 | Complete blame | Pinned Rust core, NativeRootV1 whole-file Myers and complete porcelain | Native oracle equivalence, general graph/rename behavior, bounded complete response, source fencing and cooperative cancellation |
 | History and backup | Maintained admitted topological traversal, Rust bundle envelope and streaming pack writer | Complete ordered history equality, independently verified bundle/restore, leased output ownership |
 | Truncation and compaction | Admitted rewrite/catalog selection, multipart output and exact SQL journal | Verified pre-rewrite backup, all-catalog object preservation, stale/unknown publication and reader fencing |
-| Source cleanup | Durable jobs, advisory Kubernetes candidacy and PostgreSQL fence | Least-privilege named Lease, monotonic authority, cancellation/drain, permanent retirement and late PUT reconciliation |
+| Source cleanup | Durable jobs and PostgreSQL election | Monotonic fencing, cancellation/drain, permanent retirement and late PUT reconciliation |
 
 No request bare repository, checkout, hook/config execution or pack-file/tmpfs
 bridge is required. Protocol strings such as `git-upload-pack` and
@@ -240,7 +240,7 @@ verdict for a changed checkout. No deadline/resource limit is raised for those c
 
 The runtime gate consumes prebuilt inputs in separate attested systemd units for
 filesystem inventory, serial PostgreSQL source/maintenance contracts, integration,
-receive, dependency failures, candidate Lease behavior and real Kubernetes smoke.
+receive, dependency failures, expired-leader takeover and real Kubernetes smoke.
 Fresh Kubernetes 1.37 containers, controllers, backends, PG/S3 and actual CRI tasks
 must fit the same aggregate envelope. External clients never share their Git
 installation or repositories with a backend. See [runtime contracts](runtime-contracts.md).

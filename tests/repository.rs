@@ -120,17 +120,17 @@ fn capacity() -> CapacityBudget {
     CapacityBudget::new(16 * 1024 * 1024)
 }
 
-fn synthetic() -> Result<(Source, gix::ObjectId, gix::ObjectId)> {
-    let blob = oid(gix::objs::Kind::Blob, b"content\n")?;
+fn synthetic() -> Result<(Source, gix_hash::ObjectId, gix_hash::ObjectId)> {
+    let blob = oid(gix_object::Kind::Blob, b"content\n")?;
     let mut tree_bytes = b"100644 byte-\xff\0".to_vec();
     tree_bytes.extend_from_slice(blob.as_slice());
-    let tree = oid(gix::objs::Kind::Tree, &tree_bytes)?;
+    let tree = oid(gix_object::Kind::Tree, &tree_bytes)?;
     let commit_bytes = format!("tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\ninitial\n").into_bytes();
-    let commit = oid(gix::objs::Kind::Commit, &commit_bytes)?;
+    let commit = oid(gix_object::Kind::Commit, &commit_bytes)?;
     let source = Source::new(vec![Pack::new(&[
-        (blob, full(gix::objs::Kind::Blob, b"content\n")),
-        (tree, full(gix::objs::Kind::Tree, &tree_bytes)),
-        (commit, full(gix::objs::Kind::Commit, &commit_bytes)),
+        (blob, full(gix_object::Kind::Blob, b"content\n")),
+        (tree, full(gix_object::Kind::Tree, &tree_bytes)),
+        (commit, full(gix_object::Kind::Commit, &commit_bytes)),
     ])?]);
     Ok((source, commit, blob))
 }
@@ -235,13 +235,13 @@ fn invalid_snapshot_targets_are_rejected_before_advertisement() -> Result<()> {
             "missing" => {
                 refs.insert(
                     b"refs/tags/zz-missing".to_vec(),
-                    gix::ObjectId::from([1; 20]),
+                    gix_hash::ObjectId::from([1; 20]),
                 );
             }
             "missing-empty-tree" => {
                 refs.insert(
                     b"refs/tags/zz-missing".to_vec(),
-                    gix::ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?,
+                    gix_hash::ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?,
                 );
             }
             "non-commit" => {
@@ -314,7 +314,7 @@ fn isolated_snapshot_ignores_git_environment() -> Result<()> {
         assert_eq!(id, blob);
         assert_eq!(object.data.as_slice(), b"content\n");
         assert!(
-            odb.object(&gix::ObjectId::from_hex(
+            odb.object(&gix_hash::ObjectId::from_hex(
                 b"4b825dc642cb6eb9a060e54bf8d69288fbee4904"
             )?)?
             .is_none()
@@ -407,17 +407,17 @@ fn snapshot_refs_resolve_native_ref_delta_commits_through_ranges() -> Result<()>
     let budget = capacity();
     let request = control();
     let odb = source.open(request.clone(), budget.clone(), ReadLimits::default())?;
-    let id = gix::ObjectId::from(commits[15].0);
+    let id = gix_hash::ObjectId::from(commits[15].0);
     assert!(odb.pack_location(&id)?.is_some());
     let body = odb.object(&id)?.expect("native physical commit");
-    assert_eq!(body.kind, gix::objs::Kind::Commit);
+    assert_eq!(body.kind, gix_object::Kind::Commit);
     assert_eq!(
         body.data.as_slice(),
         native(&path, &["cat-file", "commit", &commits[15].hex()], b"")?
     );
     let (_, content) = odb.lookup_blob(&id, b"file.txt")?.unwrap();
     assert_eq!(content.data.as_slice(), b"shared content\n");
-    assert!(odb.is_ancestor(gix::ObjectId::from(commits[0].0).as_ref(), &id)?);
+    assert!(odb.is_ancestor(gix_hash::ObjectId::from(commits[0].0).as_ref(), &id)?);
     assert_eq!(
         odb.reachable_from_refs([(b"refs/heads/main".as_slice(), id)])?
             .len(),
@@ -469,15 +469,15 @@ fn physical_object_headers_match_native_types_and_sizes() -> Result<()> {
     let request = control();
     let odb = source.open(request.clone(), capacity(), ReadLimits::default())?;
     for (id, kind) in [
-        (blob, gix::objs::Kind::Blob),
-        (empty, gix::objs::Kind::Blob),
-        (tree, gix::objs::Kind::Tree),
-        (commit, gix::objs::Kind::Commit),
-        (tag, gix::objs::Kind::Tag),
+        (blob, gix_object::Kind::Blob),
+        (empty, gix_object::Kind::Blob),
+        (tree, gix_object::Kind::Tree),
+        (commit, gix_object::Kind::Commit),
+        (tag, gix_object::Kind::Tag),
     ] {
         let native_size = native(&path, &["cat-file", "-s", id], b"")?;
         let header = odb
-            .header(&gix::ObjectId::from_hex(id.as_bytes())?)?
+            .header(&gix_hash::ObjectId::from_hex(id.as_bytes())?)?
             .unwrap();
         assert_eq!(header.kind, kind);
         assert_eq!(
@@ -485,13 +485,13 @@ fn physical_object_headers_match_native_types_and_sizes() -> Result<()> {
             std::str::from_utf8(&native_size)?.trim().parse::<u64>()?
         );
     }
-    assert!(odb.header(&gix::ObjectId::from([0; 20]))?.is_none());
+    assert!(odb.header(&gix_hash::ObjectId::from([0; 20]))?.is_none());
     request.cancel();
     assert!(
-        odb.header(&gix::ObjectId::from_hex(blob.as_bytes())?)
+        odb.header(&gix_hash::ObjectId::from_hex(blob.as_bytes())?)
             .is_err()
     );
-    assert!(odb.header(&gix::ObjectId::from([0; 20])).is_err());
+    assert!(odb.header(&gix_hash::ObjectId::from([0; 20])).is_err());
     Ok(())
 }
 
@@ -512,9 +512,9 @@ fn large_ref_delta_headers_fit_a_small_address_space() -> Result<()> {
         for case in std::env::var(CASES)?.split(',') {
             let (id, size) = case.split_once(':').unwrap();
             let header = odb
-                .header(&gix::ObjectId::from_hex(id.as_bytes())?)?
+                .header(&gix_hash::ObjectId::from_hex(id.as_bytes())?)?
                 .unwrap();
-            assert_eq!(header.kind, gix::objs::Kind::Blob);
+            assert_eq!(header.kind, gix_object::Kind::Blob);
             assert_eq!(header.size, size.parse::<u64>()?);
         }
         assert!(reads.largest.load(Ordering::Relaxed) <= 32 * 1024);

@@ -84,10 +84,10 @@ pub(super) fn run_http(
         let CommandSection::Commands(batch) = &section else {
             return Err(invalid("unexpected input after HTTP no-op"));
         };
-        const HEADER: usize = gix::odb::pack::data::header::SIZE;
+        const HEADER: usize = gix_pack::data::header::SIZE;
         let mut header = [0; HEADER];
         body.read_exact(&mut header)?;
-        let (_, count) = gix::odb::pack::data::header::decode(&header)?;
+        let (_, count) = gix_pack::data::header::decode(&header)?;
         if count as usize > profile.limits().1.max_incoming_objects {
             return Err(invalid("large receive pack count exceeds profile"));
         }

@@ -1,5 +1,5 @@
-//! Durable source jobs. Kubernetes candidacy never substitutes for these
-//! DB-clock leadership/job predicates or for the repository's source barriers.
+//! Durable source jobs. Local deadlines bound work; DB-clock leadership and
+//! job predicates fence mutations alongside the repository's source barriers.
 
 use crate::{
     Result, invalid,
@@ -36,11 +36,11 @@ impl Authority {
     }
     pub fn check(&self) -> Result<()> {
         if self.lost.load(Ordering::Acquire)
-            || Instant::now()
-                >= *self
-                    .deadline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            || *self
+                .deadline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                <= Instant::now()
         {
             self.lose();
             return Err(invalid("maintenance authority expired or uncertain"));
@@ -53,11 +53,11 @@ impl Authority {
             .and_then(|(_, job)| job.upgrade());
         if job.is_some_and(|job| {
             !job.completed.load(Ordering::Acquire)
-                && Instant::now()
-                    >= *job
-                        .deadline
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                && *job
+                    .deadline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    <= Instant::now()
         }) {
             self.lose();
             return Err(invalid("maintenance job lease expired locally"));
@@ -70,23 +70,14 @@ impl Authority {
             .deadline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if Instant::now() >= *current || Instant::now() >= deadline {
+        let now = Instant::now();
+        if self.lost.load(Ordering::Acquire) || now >= *current || now >= deadline {
             drop(current);
             self.lose();
             return Err(invalid("late maintenance renewal cannot revive authority"));
         }
         *current = deadline;
         Ok(())
-    }
-    pub fn constrain(&self, deadline: Instant) {
-        {
-            let mut current = self
-                .deadline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *current = (*current).min(deadline);
-        }
-        let _expired = self.check();
     }
     pub fn attach(&self, operation: &Arc<process::Operation>, job: &Arc<Job>) -> Result<()> {
         self.check()?;
@@ -102,7 +93,9 @@ impl Authority {
         Ok(())
     }
     pub fn lose(&self) {
-        self.lost.store(true, Ordering::Release);
+        if self.lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Some(work) = self
             .work
             .lock()
@@ -139,11 +132,11 @@ pub(crate) struct Job {
 impl Job {
     pub fn check_local(&self) -> Result<()> {
         self.authority.check()?;
-        if Instant::now()
-            >= *self
-                .deadline
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if *self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            <= Instant::now()
         {
             self.authority.lose();
             return Err(invalid("maintenance job lease expired locally"));
@@ -190,6 +183,7 @@ impl Job {
                 self.authority.fence
             ));
             if done.is_ok_and(|row| row.trim() == "1") {
+                self.check_local()?;
                 self.completed.store(true, Ordering::Release);
                 return Ok(());
             }
@@ -330,8 +324,8 @@ fn decode_status(row: &str) -> Result<Status> {
     })
 }
 
-/// Owner authorization and durable enqueue are independent of the worker's
-/// Kubernetes credentials and lifetime. A cancelled requester does not own a job.
+/// Owner authorization and durable enqueue are independent of worker leadership
+/// and lifetime. A cancelled requester does not own a job.
 pub fn request_cleanup(slug: &str, principal: &str) -> Result<Status> {
     crate::auth::repository(slug)?;
     crate::auth::principal(principal)?;
@@ -441,4 +435,41 @@ fn poll(state: &mut Status, deadline: Instant) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_renewal_cancels_attached_work_and_cannot_be_retried() {
+        let until = Instant::now() + Duration::from_secs(60);
+        let authority = Authority::new("worker".into(), "campaign".into(), 1, until);
+        let operation = process::Operation::until(until);
+        let job = Arc::new(Job {
+            id: "job".into(),
+            repo: "repo".into(),
+            kind: "compact".into(),
+            token: "token".into(),
+            generation: 1,
+            attempts: 1,
+            payload: Vec::new(),
+            authority: authority.clone(),
+            deadline: Mutex::new(until),
+            completed: AtomicBool::new(false),
+        });
+        authority.attach(&operation, &job).unwrap();
+        assert!(authority.renewed(Instant::now()).is_err());
+        assert!(operation.check().is_err());
+        assert!(authority.renewed(until).is_err());
+        assert!(job.check_local().is_err());
+    }
+
+    #[test]
+    fn fresh_reply_does_not_bridge_a_gap_in_the_previous_lease() {
+        let now = Instant::now();
+        let authority = Authority::new("worker".into(), "campaign".into(), 1, now);
+        assert!(authority.renewed(now + Duration::from_secs(60)).is_err());
+        assert!(authority.check().is_err());
+    }
 }

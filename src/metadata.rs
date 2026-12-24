@@ -221,10 +221,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
     if sql("SELECT to_regnamespace('git_rs') IS NULL;")?.trim() == "t" {
         migrate()?;
     }
-    source_initialized()?;
-    if sql("SELECT to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL;")?.trim() != "t" {
-        return Err(invalid("run git-rs migrate before configuring repository discovery"));
-    }
+    require_repository_warmer()?;
     // Sharing the application login is explicit and needs no grants. Discovery
     // still requires repository access for the configured Git principal.
     let Some(role) = role else {
@@ -257,9 +254,68 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
     Ok(())
 }
 
-pub fn source_initialized() -> Result<()> {
-    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "3" {
-        return Err(invalid("source schema is not initialized for repository warming"));
+// Layout 3 predates receive proofs and partial compaction. Check the singleton
+// and exact catalog names/signatures, never scan repository data or execute a
+// mutating function to determine readiness. Warming and derived storage are
+// independent of the ability to serve and maintain the source.
+pub const SOURCE_READY_SQL: &str = "
+    SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean
+       AND (SELECT count(*)=1 AND min(version)=3 FROM git_rs.schema_version)
+       AND NOT EXISTS (
+           SELECT FROM unnest(ARRAY[
+               'repositories','repository_leases','permissions','refs','packs',
+               'operations','ref_updates','staged_objects','retired_objects',
+               'maintenance_leadership','maintenance_jobs','maintenance_job_results',
+               'maintenance_operations','maintenance_scanner','maintenance_upload_scans',
+               'receive_closed_packs','receive_closed_catalog','receive_tip_catalog','receive_tips',
+               'full_object_packs','full_object_catalog',
+               'self_contained_delta_packs','self_contained_delta_catalog'
+           ]) AS required(name) WHERE to_regclass('git_rs.' || name) IS NULL
+       )
+       AND NOT EXISTS (
+           SELECT FROM unnest(ARRAY[
+               'ref_write_levels(uuid,text,bytea[])',
+               'publish(uuid,uuid,text,bytea,bigint,uuid,bytea[],bytea[],bytea[],boolean[])',
+               'receive_prepare_tips(uuid,bigint)',
+               'receive_record_tips(uuid,uuid,bigint,integer,boolean[])',
+               'receive_carry_tips(uuid,bigint,bytea,bytea)',
+               'record_full_pack(uuid,uuid,text)',
+               'maintenance_manifest_entry(text,text,text,text,text,bigint,bigint)',
+               'maintenance_catalog_manifest(uuid)',
+               'maintenance_swap_group(text,uuid,bigint,uuid,uuid,bigint,uuid,bigint,bigint,bytea,bytea,text,text,text,text,text,bigint,bigint,text[],boolean)',
+               'maintenance_inspect(text,uuid,bigint,uuid,uuid,bigint,uuid,bigint,bigint,bytea,integer)',
+               'maintenance_confirm(uuid,uuid,bigint,bigint,bigint,bigint,bytea,bytea)',
+               'maintenance_enqueue(uuid,text,text,bytea,integer,integer)',
+               'maintenance_scan(text,uuid,bigint,integer,integer,integer)',
+               'maintenance_acquire(text,uuid,integer)',
+               'maintenance_renew(text,uuid,bigint,integer)',
+               'maintenance_release(text,uuid,bigint)',
+               'maintenance_assert_leader(text,uuid,bigint)',
+               'maintenance_claim(text,uuid,bigint,uuid,integer)',
+               'maintenance_assert_job(text,uuid,bigint,uuid,uuid,bigint)',
+               'maintenance_heartbeat(text,uuid,bigint,uuid,uuid,bigint,integer)',
+               'maintenance_finish(text,uuid,bigint,uuid,uuid,bigint,text,text,text,integer)',
+               'maintenance_confirm_finish(uuid,uuid,bigint,bigint,text,text,text)',
+               'maintenance_leadership_identity()','maintenance_protect_key()',
+               'maintenance_retirement()','maintenance_compact_enqueue()','maintenance_journal_identity()'
+           ]) AS required(signature) WHERE to_regprocedure('git_rs.' || signature) IS NULL
+       )";
+
+pub fn source_initialized() -> Result<bool> {
+    Ok(sql(SOURCE_READY_SQL)?.trim() == "t")
+}
+
+pub fn require_repository_warmer() -> Result<()> {
+    const DISCOVERY_SQL: &str = "
+        SELECT to_regclass('git_rs.warm_repositories') IS NOT NULL
+           AND to_regclass('git_rs.warm_progress') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL";
+    if !source_initialized()? || sql(DISCOVERY_SQL)?.trim() != "t" {
+        return Err(invalid(
+            "run git-rs migrate on the writable primary before configuring repository discovery",
+        ));
     }
     Ok(())
 }
@@ -498,8 +554,10 @@ fn acquire_lease(
     let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
     let id = scratch::identifier()?;
     let authorized = authorized_repository(slug, principal, write);
+    // Direct clients can bypass /readyz. Check the same source contract in
+    // the lease transaction, after authentication and without another round trip.
     let query = format!(
-        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
+        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} AND ({SOURCE_READY_SQL}) FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
         text(&id),
         text(slug),
         text(&id)
@@ -536,11 +594,11 @@ fn acquire_lease(
 
 /// A maintenance caller already owns the fenced job and this committed source
 /// hold. Do not manufacture an ACL principal or a new, unfenced serving route.
-pub(crate) fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> {
+pub fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> {
     let repo = format!(
         "(SELECT r.id FROM repositories r WHERE r.id={}::uuid AND EXISTS(SELECT 1 FROM repository_leases l WHERE l.id={}::uuid AND l.repo_id=r.id AND NOT l.exclusive AND l.expires_at>clock_timestamp()))",
         text(repo_id),
-        text(&lease.id)
+        text(lease.ordinary_id(repo_id)?)
     );
     let query = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; {} COMMIT;",

@@ -140,10 +140,10 @@ Under an exclusive barrier, orphan cleanup and compaction carry forward only
 the exact, still-live publication into the new epoch. Compaction retains that
 immutable bootstrap pack and combines eligible groups; the replacement receives
 no proof. Its journal covers the entire resulting catalog. Objects already
-present in the retained pack are omitted from the replacement. If changing
-the selected copy would require an out-of-budget decode or increase the cost
-of a shared base across retained packs, the swap fails closed. Serving and
-compaction both look up duplicates in the database's native hash order.
+present in the retained pack are omitted from the replacement. If losing a
+cheaper duplicate can raise a descendant's decode cost, compaction checks the
+affected packs using only surviving bases. An over-budget chain blocks the swap.
+Serving and compaction look up duplicates in the database's native hash order.
 The bytewise sort for manifest comparison leaves that lookup order intact.
 Keep the baseline guards unchanged even when published closure can reduce the
 amount of work. This is source metadata, not a derived cache or a
@@ -181,10 +181,12 @@ Layout evidence is separate: ordinary normalized packs contain full entries,
 even when their commits depend on earlier packs. Maintenance can keep such a
 pack unchanged while writing a disjoint replacement for a different group.
 The SQL swap checks the exact input and output manifests and retains only
-validated bootstrap or full-object layouts outside the selected hashes.
+validated bootstrap, full-object or self-contained truncate layouts outside
+the selected hashes.
 Only object-preserving transitions can carry tip evidence forward. Truncation
-removes the original journal entries and their tip evidence. The replacement
-gets independent layout evidence if every emitted object was a full entry.
+removes the original journal entries and their tip evidence. Verified replacement
+packs containing only full entries remain eligible for grouping. A replacement
+with internal delta bases stays pinned independently of receive proofs.
 
 ### Re-importing older repositories
 

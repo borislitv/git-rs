@@ -38,8 +38,8 @@ const MAX_SIZE_SAMPLES: usize = 64;
 const SIZE_UNIT: u64 = 64 * 1024;
 
 struct LinearStep {
-    parent: Option<gix::ObjectId>,
-    blob: gix::ObjectId,
+    parent: Option<gix_hash::ObjectId>,
+    blob: gix_hash::ObjectId,
 }
 
 /// Scheduling hints from the worker's completed, scoped path census. Never
@@ -47,10 +47,10 @@ struct LinearStep {
 #[derive(Clone, Copy)]
 pub(in crate::blame) enum Parent {
     Root,
-    One(gix::ObjectId),
+    One(gix_hash::ObjectId),
     Merge,
 }
-pub(in crate::blame) type Parents = std::collections::BTreeMap<gix::ObjectId, Parent>;
+pub(in crate::blame) type Parents = std::collections::BTreeMap<gix_hash::ObjectId, Parent>;
 
 // Cheap scheduling proof only: use verified objects and the maintained
 // fallible parsers. The producer checks applicability again at each lane.
@@ -60,7 +60,7 @@ fn linear_step<P: VerifiedObjectProvider>(
     control: &Control,
     metadata_limit: usize,
 ) -> Result<Option<LinearStep>> {
-    use gix::objs::{CommitRefIter, Kind, TreeRefIter, commit::ref_iter::Token};
+    use gix_object::{CommitRefIter, Kind, TreeRefIter, commit::ref_iter::Token};
 
     let commit = session
         .verified_object(request.commit)?
@@ -212,14 +212,14 @@ impl Drop for WorkReport<'_> {
 
 #[derive(Clone, Copy)]
 struct Point {
-    commit: gix::ObjectId,
-    blob: gix::ObjectId,
+    commit: gix_hash::ObjectId,
+    blob: gix_hash::ObjectId,
     weight: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::blame) struct Endpoint {
-    pub start: gix::ObjectId,
+    pub start: gix_hash::ObjectId,
     pub end: Option<CoreEndpoint>,
 }
 
@@ -324,7 +324,7 @@ fn estimate_blob_work<P: VerifiedObjectProvider>(
             let header = session
                 .header(&chunk[chunk.len() / 2].blob)?
                 .ok_or_else(|| invalid("missing sampled segment blob"))?;
-            if header.kind != gix::objs::Kind::Blob {
+            if header.kind != gix_object::Kind::Blob {
                 return Err(invalid("sampled segment object is not a blob"));
             }
             stats.size_samples += 1;

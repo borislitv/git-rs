@@ -610,12 +610,8 @@ fn health(address: &str, engine: Arc<Engine>, active: Arc<Admission>) -> Result<
     let updated = ready.clone();
     std::thread::Builder::new().spawn(move || {
         loop {
-            let check = git_rs::process::Operation::new(5)
-                .enter(|| metadata::sql(git_rs::health::WRITABLE_PRIMARY_SQL));
-            updated.store(
-                check.is_ok_and(|value| value.trim() == "t"),
-                Ordering::Release,
-            );
+            let check = git_rs::process::Operation::new(5).enter(metadata::source_initialized);
+            updated.store(check.unwrap_or(false), Ordering::Release);
             std::thread::sleep(Duration::from_secs(5));
         }
     })?;
@@ -744,7 +740,7 @@ fn run() -> Result<()> {
             .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.initialize()),
         Some("schema-ready") if args.len() == 2 => {
             git_rs::process::Operation::new(10).enter(|| {
-                metadata::source_initialized()?;
+                metadata::require_repository_warmer()?;
                 git_rs::derived_cache::DerivedCache::from_env()?.initialized()
             })
         }
@@ -831,6 +827,11 @@ fn run() -> Result<()> {
                 },
                 "truncate" => {
                     let (keep, backup, drop_other_refs) = truncate_options(&args)?;
+                    if !metadata::source_initialized()? {
+                        return Err(invalid(
+                            "run git-rs migrate on the writable primary before truncation",
+                        ));
+                    }
                     history::truncate(&engine, &args[2], &args[3], keep, backup, drop_other_refs)
                 }
                 _ => Err(invalid("unsupported administration action")),

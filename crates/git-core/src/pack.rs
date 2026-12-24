@@ -222,12 +222,15 @@ impl<G> PackSet<G> {
             let pack_id = u32::try_from(set.bundles.len())
                 .map_err(|_| invalid("snapshot pack ID space exhausted"))?;
             let mut bundle = gix_pack::Bundle::at(path, hash)?;
-            // Never use the library's path CRC as cache identity. Ordinals are
+            // Never use paths as cache identity. Ordinals are
             // snapshot-local, checked, immutable, and never reused in this set.
             bundle.pack.id = pack_id;
             bundle.pack = bundle
                 .pack
-                .with_alloc_limit_bytes(Some(limits.max_decode_bytes));
+                .with_decode_limits(gix_pack::data::DecodeLimits {
+                    max_entry_bytes: Some(limits.max_decode_bytes as u64),
+                    max_decode_workspace_bytes: Some(limits.max_decode_bytes as u64),
+                });
             set.bundles.push(bundle);
         }
         control.check()?;
@@ -261,7 +264,7 @@ impl<G> PackSet<G> {
             if let Some(index) = bundle.index.lookup(id) {
                 return Ok(Some(PackLocation {
                     pack,
-                    offset: bundle.index.pack_offset_at_index(index),
+                    offset: bundle.index.pack_offset_at_index(index)?,
                 }));
             }
         }
@@ -545,7 +548,7 @@ impl<G> PackSet<G> {
                         .check()
                         .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
                 };
-                let (status, _, produced) = gix_zlib::Inflate::default().once_controlled(
+                let (status, _, produced) = gix_zlib::Decompress::default().once_controlled(
                     source,
                     instructions.as_mut_slice(),
                     &check,

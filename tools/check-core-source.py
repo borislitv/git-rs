@@ -12,36 +12,79 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/borislitv/gitoxide"
-GITOXIDE_REV = "cbac24a0fcad041acb73973e58212dcc71be9a1f"
+GITOXIDE_REV = "2a529e0e03d06ecd6d8cb37e6f62693c973b3e23"
 GITOXIDE_CONTROLLED_SOURCES = {
+    "gix-blame/src/file/bounded.rs",
     "gix-blame/src/file/function.rs",
-    "gix-blame/src/file/segments.rs",
+    "gix-blame/src/file/mod.rs",
     "gix-blame/src/file/prepared.rs",
+    "gix-blame/src/file/segments.rs",
     "gix-blame/src/lib.rs",
+    "gix-blame/src/memo.rs",
     "gix-blame/src/native.rs",
+    "gix-blame/src/types.rs",
     "gix-diff/src/blob/mod.rs",
     "gix-diff/src/blob/platform.rs",
     "gix-diff/src/blob/raw.rs",
+    "gix-diff/src/rewrites/mod.rs",
+    "gix-diff/src/rewrites/similarity.rs",
+    "gix-diff/src/rewrites/tracker.rs",
+    "gix-diff/src/rewrites/work.rs",
+    "gix-diff/src/tree/function.rs",
+    "gix-diff/src/tree/mod.rs",
+    "gix-diff/src/tree_with_rewrites/controlled.rs",
+    "gix-diff/src/tree_with_rewrites/directories.rs",
+    "gix-diff/src/tree_with_rewrites/function.rs",
+    "gix-diff/src/tree_with_rewrites/mod.rs",
+    "gix-imara-diff/src/byte_input.rs",
     "gix-imara-diff/src/control.rs",
+    "gix-imara-diff/src/histogram.rs",
+    "gix-imara-diff/src/histogram/lcs.rs",
+    "gix-imara-diff/src/histogram/list_pool.rs",
+    "gix-imara-diff/src/intern.rs",
     "gix-imara-diff/src/lib.rs",
+    "gix-imara-diff/src/myers.rs",
+    "gix-imara-diff/src/myers/middle_snake.rs",
     "gix-imara-diff/src/myers/preprocess.rs",
+    "gix-imara-diff/src/myers/slice.rs",
+    "gix-imara-diff/src/postprocess.rs",
     "gix-imara-diff/src/slider_heuristic.rs",
+    "gix-imara-diff/src/util.rs",
     "gix-object/src/tree/ref_iter.rs",
-    "gix-pack/src/bundle/write/admitted.rs", "gix-pack/src/bundle/write/controlled.rs",
-    "gix-pack/src/bundle/write/mod.rs", "gix-pack/src/data/delta.rs",
-    "gix-pack/src/data/entry/decode.rs", "gix-pack/src/data/file/decode/entry.rs",
-    "gix-pack/src/index/encode.rs", "gix-pack/src/index/init.rs", "gix-pack/src/index/write/mod.rs",
-    "gix-pack/src/lib.rs", "gix-pack/src/memory.rs", "gix-revwalk/src/queue.rs",
-    "gix-traverse/src/commit/mod.rs", "gix-traverse/src/commit/topo/admission.rs",
-    "gix-traverse/src/commit/topo/init.rs", "gix-traverse/src/commit/topo/iter.rs",
-    "gix-traverse/src/commit/topo/mod.rs", "gix-utils/src/decode.rs",
-    "gix-url/src/fsck.rs", "gix-url/src/lib.rs", "gix-validate/src/path.rs", "gix-zlib/src/lib.rs",
+    "gix-pack/src/bundle/write/admitted.rs",
+    "gix-pack/src/bundle/write/controlled.rs",
+    "gix-pack/src/bundle/write/mod.rs",
+    "gix-pack/src/cache/mod.rs",
+    "gix-pack/src/data/delta.rs",
+    "gix-pack/src/data/entry/decode.rs",
+    "gix-pack/src/data/file/decode/entry.rs",
+    "gix-pack/src/data/file/decode/mod.rs",
+    "gix-pack/src/data/output/bytes.rs",
+    "gix-pack/src/data/output/entry/mod.rs",
+    "gix-pack/src/index/access.rs",
+    "gix-pack/src/index/encode.rs",
+    "gix-pack/src/index/init.rs",
+    "gix-pack/src/index/write/mod.rs",
+    "gix-pack/src/lib.rs",
+    "gix-pack/src/memory.rs",
+    "gix-revwalk/src/queue.rs",
+    "gix-traverse/src/commit/mod.rs",
+    "gix-traverse/src/commit/topo/admission.rs",
+    "gix-traverse/src/commit/topo/init.rs",
+    "gix-traverse/src/commit/topo/iter.rs",
+    "gix-traverse/src/commit/topo/mod.rs",
+    "gix-url/src/fsck.rs",
+    "gix-url/src/lib.rs",
+    "gix-utils/src/decode.rs",
+    "gix-validate/src/path.rs",
+    "gix-zlib/src/controlled.rs",
+    "gix-zlib/src/lib.rs",
+    "gix-zlib/src/stream/deflate/controlled.rs",
+    "gix-zlib/src/stream/deflate/mod.rs",
+    "gix-zlib/src/stream/mod.rs",
 }
 CODEC_REPOSITORY = "https://github.com/borislitv/iconv-native-rs"
-CODEC_REV = "f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f"
-KUBERT_REPOSITORY = "https://github.com/borislitv/kubert"
-KUBERT_REV = "5ebc70e236e14852c82ace1dc772e3c48c1839f7"
-KUBERT_FEATURES = ["lease", "openssl-tls"]
+CODEC_REV = "a92c344df3582ff4f9e3c89bc7b5257fcf6e28d6"
 ZSTD_PACKAGES = {"zstd-safe": "8.4.0", "zstd-sys": "2.2.0+zstd.1.6.0"}
 ZSTD_CHECKSUMS = {"zstd-safe": "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793",
                   "zstd-sys": "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"}
@@ -51,12 +94,12 @@ ZSTD_FEATURES = {"zstd-safe": ["alloc", "std", "vendored"], "zstd-sys": ["std", 
 ZSTD_NOTICES = {"zstd-safe": ["LICENSE"], "zstd-sys": ["LICENSE", "LICENSE.BSD-2-Clause",
                 "LICENSE.BSD-3-Clause", "zstd/LICENSE", "zstd/COPYING"]}
 RECEIVE_DEPENDENCIES = {
-    "gix-config": {"version": "=0.62.1"},
-    "gix-pack": {"version": "=0.77.0", "features": ["generate", "streaming-input"]},
-    "gix-packetline": {"version": "=0.24.1", "features": ["blocking-io"]},
-    "gix-validate": {"version": "=0.13.1"},
-    "gix-url": {"version": "=0.40.1"},
-    "gix-traverse": {"version": "=0.64.0"},
+    "gix-config": {"version": "=0.63.0"},
+    "gix-pack": {"version": "=0.78.0", "features": ["generate", "streaming-input"]},
+    "gix-packetline": {"version": "=0.24.2", "features": ["blocking-io"]},
+    "gix-validate": {"version": "=0.13.2"},
+    "gix-url": {"version": "=0.41.0"},
+    "gix-traverse": {"version": "=0.65.0"},
 }
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 GZIP_PACKAGES = {
@@ -199,58 +242,8 @@ def audit_rustix(root, manifests, lock, metadata=None, dependency=None):
             raise ValueError("external rustix version/license/features/notices differ")
 
 
-def audit_kubert(root, manifests, lock, metadata=None, dependency=None):
-    provenance = json.loads((root / "docs/kubert-source.json").read_text())
-    source = {"git": KUBERT_REPOSITORY, "rev": KUBERT_REV}
-    identity = {"name": "kubert", "version": "0.25.0", "license": "Apache-2.0"}
-    paths = {"kubert/src/lease.rs", "kubert/src/admin/diagnostics/lease.rs", "kubert/Cargo.toml"}
-    hashes = provenance["controlled_source_sha256"]
-    if (provenance["format"] != 1 or provenance["source"] != source or provenance["package"] != identity
-            or provenance["upstream"] != {"git": "https://github.com/olix0r/kubert", "rev": "a2ff424f072a0de77d98ab97592d6f66ae1d9546"}
-            or provenance["default_features"] is not False or provenance["features"] != KUBERT_FEATURES
-            or provenance["notices_in_source"] != ["LICENSE", "FORK_PROVENANCE.md"]
-            or set(hashes) != paths or any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in hashes.values())):
-        raise ValueError("kubert requires the selected owned source, controlled hashes, minimal features and license provenance")
-    required = {**source, "version": "=0.25.0", "default-features": False, "features": KUBERT_FEATURES}
-    direct = []
-    for index, manifest in enumerate(manifests):
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for name, spec in manifest.get(section, {}).items():
-                if name == "kubert" or (isinstance(spec, dict) and spec.get("package") == "kubert"):
-                    if index != 0 or section != "dependencies" or name != "kubert" or spec != required:
-                        raise ValueError("kubert requires one normal root owned Git dependency with minimal Lease/TLS features")
-                    direct.append(name)
-    if direct != ["kubert"]:
-        raise ValueError("kubert requires one normal root owned Git dependency with minimal Lease/TLS features")
-    expected = f"git+{KUBERT_REPOSITORY}?rev={KUBERT_REV}#{KUBERT_REV}"
-    packages = [package for package in lock["package"] if package["name"] == "kubert"]
-    if len(packages) != 1 or packages[0]["version"] != "0.25.0" or packages[0].get("source") != expected:
-        raise ValueError("kubert requires one unique selected owned Git lock identity")
-    if metadata is not None:
-        graph = json.loads(metadata.read_text())
-        packages = [package for package in graph["packages"] if package["name"] == "kubert"]
-        ids = {package["id"] for package in packages}
-        features = [sorted(node["features"]) for node in graph["resolve"]["nodes"] if node["id"] in ids]
-        if (len(packages) != 1 or packages[0]["version"] != "0.25.0" or packages[0].get("source") != expected
-                or packages[0]["license"] != "Apache-2.0" or features != [KUBERT_FEATURES]):
-            raise ValueError("kubert resolved Cargo source/license/Lease features differ")
-    if dependency is not None:
-        if (git(dependency, "rev-parse", "HEAD") != KUBERT_REV
-                or git(dependency, "remote", "get-url", "origin").removesuffix(".git") != KUBERT_REPOSITORY
-                or git(dependency, "status", "--porcelain", "--untracked-files=all")):
-            raise ValueError("external kubert checkout is not the clean selected owned revision")
-        package = tomllib.loads((dependency / "kubert/Cargo.toml").read_text())["package"]
-        if any(package[key] != value for key, value in identity.items()):
-            raise ValueError("external kubert version/license differs")
-        if any(not (dependency / path).is_file() for path in provenance["notices_in_source"]):
-            raise ValueError("external kubert license/provenance notice missing")
-        for path, digest in hashes.items():
-            if hashlib.sha256((dependency / path).read_bytes()).hexdigest() != digest:
-                raise ValueError(f"{path}: controlled Lease source hash differs")
-
-
 def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_registry=None,
-          rustix_dependency=None, kubert_dependency=None):
+          rustix_dependency=None):
     provenance = json.loads((root / "docs/gitoxide-source.json").read_text())
     source = provenance["source"]
     rev = source["rev"]
@@ -291,7 +284,7 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             for name, spec in manifest.get(section, {}).items():
                 if name == "iconv-native":
-                    required = {"git": CODEC_REPOSITORY, "rev": CODEC_REV, "version": "=0.1.0",
+                    required = {"git": CODEC_REPOSITORY, "rev": CODEC_REV, "version": "=0.2.0",
                                 "default-features": False, "features": ["libc-iconv"]}
                     if section != "dependencies" or spec != required:
                         raise ValueError("codec requires a normal direct Git dependency without fallback")
@@ -312,9 +305,8 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
     audit_gzip(root, manifests, lock, metadata, gzip_registry)
     audit_rustix(root, manifests, lock, metadata, rustix_dependency)
     codecs = [p for p in lock["package"] if p["name"] == "iconv-native"]
-    if codec_direct != 1 or len(codecs) != 1 or codecs[0].get("source") != codec_source or codecs[0]["version"] != "0.1.0":
+    if codec_direct != 1 or len(codecs) != 1 or codecs[0].get("source") != codec_source or codecs[0]["version"] != "0.2.0":
         raise ValueError("missing, duplicate or inconsistent codec Git lock identity")
-    audit_kubert(root, manifests, lock, metadata, kubert_dependency)
     packages = [p for p in lock["package"] if p["name"] == "gix" or p["name"].startswith("gix-")]
     names = [p["name"] for p in packages]
     if not direct or not direct <= set(names) or len(names) != len(set(names)):
@@ -323,8 +315,8 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
         raise ValueError("registry, mixed revision or alternate Gitoxide source in Cargo.lock")
     imara = next((p for p in packages if p["name"] == "gix-imara-diff"), None)
     if imara is None or [edge for edge in imara.get("dependencies", [])
-                         if edge.split()[0] == "hashbrown"] != ["hashbrown 0.16.1"]:
-        raise ValueError("gix-imara-diff requires its retained hashbrown 0.16.1 lock edge")
+                         if edge.split()[0] == "hashbrown"] != ["hashbrown 0.17.1"]:
+        raise ValueError("gix-imara-diff requires its retained hashbrown 0.17.1 lock edge")
     # The digest covers compact sorted-key JSON records, sorted by package name.
     closure = sorted(({"name": p["name"], "version": p["version"],
                        "license": provenance["licenses"].get(p["name"], provenance["licenses"]["default_gitoxide"])}
@@ -383,7 +375,6 @@ def audit(root, dependency=None, codec_dependency=None, metadata=None, gzip_regi
           + "; zstd-safe 8.4.0 (2 registry packages)"
           + "; gzip flate2 1.1.10 / zlib-rs 0.6.8"
            + "; rustix 1.1.6 I/O profile"
-          + f"; kubert {KUBERT_REPOSITORY}@{KUBERT_REV} Lease/TLS profile"
           + ("; resolved zstd features verified" if metadata else ""))
 
 
@@ -395,12 +386,11 @@ def main():
     parser.add_argument("--gzip-registry-root", type=Path,
                         help="registry source directory containing flate2-1.1.10 and zlib-rs-0.6.8")
     parser.add_argument("--rustix-root", type=Path)
-    parser.add_argument("--kubert-root", type=Path)
     parser.add_argument("--cargo-metadata", type=Path,
                         help="cargo metadata --locked --format-version 1 output; verifies feature unification")
     args = parser.parse_args()
     audit(args.project_root, args.dependency_root, args.codec_root, args.cargo_metadata,
-          args.gzip_registry_root, args.rustix_root, args.kubert_root)
+          args.gzip_registry_root, args.rustix_root)
 
 
 if __name__ == "__main__":

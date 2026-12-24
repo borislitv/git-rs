@@ -233,7 +233,7 @@ impl BaseWindow {
 
 struct Decoder<'a> {
     decoded: pack::memory::Buffer<'a, u8>,
-    inflate: input::Inflater,
+    inflate: gix_zlib::Decompress,
 }
 
 fn checked(control: &Control) -> gix_error::Result {
@@ -381,7 +381,10 @@ impl<'a> Packed<'a> {
         let (backing, count, size) = match input {
             Input::Memory(bytes) => {
                 let file = pack::data::File::from_data(bytes, Default::default(), HASH)?
-                    .with_alloc_limit_bytes(Some(limits.max_decode_bytes));
+                    .with_decode_limits(gix_pack::data::DecodeLimits {
+                        max_entry_bytes: Some(limits.max_decode_bytes as u64),
+                        max_decode_workspace_bytes: Some(limits.max_decode_bytes as u64),
+                    });
                 let count = file.num_objects() as usize;
                 (Backing::Memory(file), count, bytes.len())
             }
@@ -432,7 +435,7 @@ impl<'a> Packed<'a> {
             index: ChargedVec::new(budget.clone(), count)?,
             decoder: RefCell::new(Decoder {
                 decoded: pack::memory::Buffer::new(decoder_budget),
-                inflate: input::Inflater::new(input),
+                inflate: gix_zlib::Decompress::default(),
             }),
             polls: Cell::new(DECODER_POLLS),
             exhausted: Cell::new(false),
@@ -510,12 +513,11 @@ impl<'a> Packed<'a> {
                     framing = budget.buffer(size)?;
                 }
                 framing.resize_controlled(size, 0, control)?;
-                let (_, consumed, _) =
-                    packed.decoder_result(decoder.inflate.memory()?.once_controlled(
-                        &bytes[start..end],
-                        framing.as_mut_slice(),
-                        &|| packed.tick(control),
-                    ))?;
+                let (_, consumed, _) = packed.decoder_result(decoder.inflate.once_controlled(
+                    &bytes[start..end],
+                    framing.as_mut_slice(),
+                    &|| packed.tick(control),
+                ))?;
                 let (base_size, prefix) =
                     pack::data::delta::decode_header_size(framing.as_slice())?;
                 let (result_size, _) =
@@ -708,7 +710,7 @@ impl<'a> Packed<'a> {
         let outcome = self.decoder_result(self.file()?.decode_entry_admitted(
             entry,
             &mut decoder.decoded,
-            decoder.inflate.memory()?,
+            &mut decoder.inflate,
             &|_, _| Ok(None),
             pack::data::decode::Limits {
                 max_delta_depth: limits.max_delta_depth,

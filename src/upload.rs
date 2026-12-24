@@ -193,7 +193,7 @@ impl Upload {
                     .snapshot
                     .refs
                     .iter()
-                    .map(|(name, id)| (name.as_slice(), gix::ObjectId::from(id.0))),
+                    .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
                 &source.snapshot.default_ref,
                 version,
             )

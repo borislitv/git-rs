@@ -102,13 +102,16 @@ class RuntimeContracts(unittest.TestCase):
             self.assertEqual(mounts, [f"type=bind,src={self.directory},dst={self.directory}"])
             path = Path(argv[argv.index("--env-file") + 1])
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.assertIn("PGPASSWORD=" + secret + "\n", path.read_text())
-            self.assertNotIn("GIT_CONFIG_GLOBAL", path.read_text())
+            environment = path.read_text()
+            self.assertIn("PGPASSWORD=" + secret + "\n", environment)
+            self.assertNotIn("GIT_CONFIG_GLOBAL", environment)
+            self.assertNotIn("KUBERNETES_SERVICE_", environment)
             return subprocess.CompletedProcess([], 0, b"synthetic result\n", b"")
 
         with patch.object(runtime, "run", side_effect=daemon):
             result = instance.execute(["history", "team/project", "alice"],
-                                      {"PGPASSWORD": secret, "GIT_CONFIG_GLOBAL": "/foreign/config"})
+                                      {"PGPASSWORD": secret, "GIT_CONFIG_GLOBAL": "/foreign/config",
+                                       "KUBERNETES_SERVICE_HOST": "foreign", "KUBERNETES_SERVICE_PORT": "443"})
         self.assertEqual(result.stdout, b"synthetic result\n")
         self.assertEqual(len(seen), 1)
         self.assertEqual(list(self.directory.iterdir()), [], "credential file must be removed after execution")
@@ -119,21 +122,6 @@ class RuntimeContracts(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "runtime-fixture"):
                 instance.start([], {}, None, program="/usr/local/bin/examples/blame-http-fixture")
         external.assert_not_called()
-
-    def test_maintenance_credentials_are_not_part_of_a_serving_mount(self):
-        server = self.directory / "server"
-        server.mkdir(mode=0o700)
-        account = self.directory / "maintenance" / "account"
-        account.parent.mkdir(mode=0o700)
-        account.mkdir(mode=0o700)
-        with patch.object(runtime, "run", return_value=subprocess.CompletedProcess([], 0,
-                           json.dumps([self.image_record()]).encode(), b"")):
-            instance = runtime.Runtime(server, self.owner, "loaded-server", None, self.revision, Mock())
-        ordinary, _, _ = instance.arguments(None)
-        maintenance, _, _ = instance.arguments(None, service_account=account)
-        self.assertNotIn(str(account), " ".join(ordinary))
-        self.assertNotIn("serviceaccount", " ".join(ordinary))
-        self.assertIn(f"type=bind,src={account},dst=/var/run/secrets/kubernetes.io/serviceaccount,readonly", maintenance)
 
     def test_failed_container_attach_retains_exact_cleanup_identity(self):
         instance = self.make_runtime()
