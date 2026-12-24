@@ -9,7 +9,30 @@ use gix_object::Kind;
 #[derive(Clone, Copy)]
 enum Frame {
     Enter(Edge),
-    Leave(ObjectId, Kind),
+    Leave(ObjectId, Kind, bool),
+}
+
+// A gitlink names a commit in a different repository. A single ordinary
+// entry anywhere in the tree requires the full descendant proof.
+fn leaf_tree(id: &ObjectId, data: &[u8], control: &crate::Control) -> Result<bool> {
+    if data.is_empty() {
+        return Ok(true);
+    }
+    if !data.starts_with(b"160000 ") {
+        return Ok(false);
+    }
+    let mut entries = gix_object::TreeRefIter::from_bytes(data, id.kind());
+    let check = || {
+        control
+            .check()
+            .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
+    };
+    while let Some(entry) = entries.next_controlled(&check)? {
+        if !entry.mode.is_commit() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) struct Work<'a, P> {
@@ -19,6 +42,7 @@ pub(super) struct Work<'a, P> {
     reads: usize,
     edges: usize,
     complete: Set<ObjectId>,
+    warned: Set<ObjectId>,
     packed_complete: Option<Map<ObjectId, Kind>>,
     gitmodules_done: Set<ObjectId>,
     warnings_seen: Set<(ObjectId, semantics::WarningKind)>,
@@ -38,6 +62,7 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             reads: 0,
             edges: 0,
             complete: Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?,
+            warned: Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?,
             packed_complete: packed
                 .then(|| Map::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects))
                 .transpose()?,
@@ -92,12 +117,13 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
         kind: Kind,
         bytes: &[u8],
         mut edge: impl FnMut(Edge) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let snapshot = self.snapshot;
         let control = &snapshot.control;
         let edges = &mut self.edges;
         let warnings = &mut self.warnings;
         let warnings_seen = &mut self.warnings_seen;
+        let mut warned = false;
         semantics::inspect(
             *id,
             kind,
@@ -115,12 +141,18 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                 edge(value)
             },
             |warning| {
+                warned = true;
                 if warnings_seen.insert((warning.object, warning.kind), control)? {
                     warnings.push(warning, control)?;
                 }
                 Ok(())
             },
-        )
+        )?;
+        Ok(warned)
+    }
+
+    pub fn warning_free(&self, id: &ObjectId) -> bool {
+        !self.warned.contains(id)
     }
 
     pub fn closure(
@@ -136,13 +168,22 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             }
             return Ok(());
         }
-        let kind = if self.packed_complete.is_some() {
-            self.snapshot
-                .header(&root)?
-                .ok_or_else(|| invalid("missing packed receive root"))?
-                .kind
+        // An ordinary root needs a verified read to establish its type.
+        // Consume that same object on the first frame; never hold its bytes
+        // across the traversal of its children. Packed roots use headers.
+        let mut root_object = if self.packed_complete.is_none() {
+            Some(self.read(&root)?)
         } else {
-            self.read(&root)?.header().kind
+            None
+        };
+        let kind = match &root_object {
+            Some(object) => object.header().kind,
+            None => {
+                self.snapshot
+                    .header(&root)?
+                    .ok_or_else(|| invalid("missing packed receive root"))?
+                    .kind
+            }
         };
         if expected.is_some_and(|expected| expected != kind) {
             return Err(invalid("unexpected receive root object type"));
@@ -166,16 +207,24 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             }),
             &snapshot.control,
         )?;
+        // Save the parent's accumulated warnings at entry. Propagate a
+        // child's result at exit, including when another root visited it
+        // first and its diagnostic has already been reported.
+        let mut warned = false;
         while let Some(frame) = stack.pop() {
             snapshot.control.check()?;
             match frame {
-                Frame::Leave(id, kind) => {
+                Frame::Leave(id, kind, parent_warned) => {
                     active.remove(&id);
                     if let Some(complete) = &mut self.packed_complete {
                         complete.insert(id, kind, &snapshot.control)?;
                     } else {
                         self.complete.insert(id, &snapshot.control)?;
+                        if warned {
+                            self.warned.insert(id, &snapshot.control)?;
+                        }
                     }
+                    warned |= parent_warned;
                 }
                 Frame::Enter(edge) => {
                     if let Some(kind) = self
@@ -192,7 +241,13 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                     }
                     // Check type even if a different typed edge visited this ID.
                     // An OID-only visited fast path before this check is unsound.
-                    let object = self.read(&edge.id)?;
+                    let object = match root_object.take() {
+                        Some(object) => {
+                            debug_assert_eq!(edge.id, root);
+                            object
+                        }
+                        None => self.read(&edge.id)?,
+                    };
                     if object.header().kind != edge.kind {
                         return Err(invalid("receive graph edge type mismatch"));
                     }
@@ -218,6 +273,13 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                             self.warnings.push(warning, &snapshot.control)?;
                         }
                     }
+                    // This diagnostic belongs to the naming tree, not to
+                    // the same bytes reached through an ordinary blob edge.
+                    if edge.gitmodules {
+                        warned |= self
+                            .warnings_seen
+                            .contains(&(edge.id, semantics::WarningKind::GitmodulesParse));
+                    }
                     if active.contains(&edge.id) {
                         return Err(invalid("receive object graph cycle"));
                     }
@@ -227,16 +289,25 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                             .as_ref()
                             .is_some_and(|map| map.get(&edge.id).is_some())
                     {
+                        warned |= self.warned.contains(&edge.id);
                         continue;
                     }
-                    if let Some(prior) = prior
-                        && prior.contains(&edge.id)?
-                    {
-                        continue;
+                    if let Some(prior) = prior {
+                        let leaf = edge.kind == Kind::Blob
+                            || (edge.kind == Kind::Tree
+                                && leaf_tree(&edge.id, object.as_slice(), &snapshot.control)?);
+                        let closed = if leaf {
+                            prior.contains_leaf(&edge.id)?
+                        } else {
+                            prior.contains(&edge.id)?
+                        };
+                        if closed {
+                            continue;
+                        }
                     }
                     active.insert(edge.id, &snapshot.control)?;
-                    stack.push(Frame::Leave(edge.id, edge.kind), &snapshot.control)?;
-                    self.inspect(&edge.id, edge.kind, object.as_slice(), |child| {
+                    stack.push(Frame::Leave(edge.id, edge.kind, warned), &snapshot.control)?;
+                    warned = self.inspect(&edge.id, edge.kind, object.as_slice(), |child| {
                         stack.push(Frame::Enter(child), &snapshot.control)
                     })?;
                 }

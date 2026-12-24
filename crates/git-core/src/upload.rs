@@ -3,9 +3,8 @@
 
 use crate::{
     CapacityBuffer, MAX_REF_BYTES, MAX_REFS, SnapshotSession, VerifiedObjectProvider,
-    objects::{Result, invalid, metadata_header_end},
+    objects::{Result, invalid},
     storage::{ChargedVec, Set},
-    write_pack::PackWriteLimits,
 };
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -83,7 +82,8 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             {
                 return Err(invalid("upload branch target must be a physical commit"));
             }
-            let peeled = peel(&snapshot, id)?;
+            let (target, _) = snapshot.peel_tags(id, SnapshotSession::transfer_header)?;
+            let peeled = (target != id).then_some(target);
             advertised.insert(id, &snapshot.control)?;
             if let Some(peeled) = peeled {
                 advertised.insert(peeled, &snapshot.control)?;
@@ -602,15 +602,13 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             }
         }
         if sideband == 0 {
-            self.snapshot
-                .write_pack(&selection, output, PackWriteLimits::default())?;
+            self.snapshot.write_transfer(&selection, output)?;
         } else {
             let mut bands = Sideband {
                 output: &mut *output,
                 max: sideband,
             };
-            self.snapshot
-                .write_pack(&selection, &mut bands, PackWriteLimits::default())?;
+            self.snapshot.write_transfer(&selection, &mut bands)?;
             encode::flush_to_write(&mut *bands.output)?;
         }
         output.flush()?;
@@ -911,38 +909,4 @@ fn copy<P: VerifiedObjectProvider>(
     let mut output = snapshot.capacity.buffer(bytes.len())?;
     output.extend_controlled(bytes, bytes.len(), &snapshot.control)?;
     Ok(output)
-}
-fn peel<P: VerifiedObjectProvider>(
-    snapshot: &SnapshotSession<P>,
-    original: ObjectId,
-) -> Result<Option<ObjectId>> {
-    let mut id = original;
-    let mut seen = Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?;
-    loop {
-        snapshot.control.check()?;
-        if !seen.insert(id, &snapshot.control)? {
-            return Err(invalid("upload tag cycle"));
-        }
-        let header = snapshot
-            .transfer_header(&id)?
-            .ok_or_else(|| invalid("missing upload ref target"))?;
-        if header.kind != Kind::Tag {
-            return Ok((id != original).then_some(id));
-        }
-        let tag = snapshot.required(&id, Kind::Tag)?;
-        let end = metadata_header_end(
-            tag.data.as_slice(),
-            snapshot.limits.max_metadata_bytes,
-            &snapshot.control,
-        )?;
-        let tag = gix_object::TagRef::from_bytes(&tag.data.as_slice()[..end], id.kind())?;
-        let target = tag.target();
-        if snapshot
-            .transfer_header(&target)?
-            .is_none_or(|header| header.kind != tag.target_kind)
-        {
-            return Err(invalid("upload tag target kind mismatch"));
-        }
-        id = target;
-    }
 }

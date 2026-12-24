@@ -1,12 +1,12 @@
 {
   "source": {
     "git": "https://github.com/borislitv/iconv-native-rs",
-    "rev": "f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f"
+    "rev": "a92c344df3582ff4f9e3c89bc7b5257fcf6e28d6"
   },
   "upstream": {
     "git": "https://github.com/bdbai/iconv-native-rs",
-    "rev": "d386e5223966bcde2654523e2b2135223a5c3602",
-    "version": "0.1.0"
+    "rev": "8c44dd2dd82575011b46e68a3c34644422e08366",
+    "version": "0.2.0"
   },
   "license": "MIT OR Apache-2.0",
   "notices_in_source": ["LICENSE"],

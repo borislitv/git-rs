@@ -302,7 +302,7 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
             "-d", "git_rs", "-v", "ON_ERROR_STOP=1", "-c", query).stdout.decode().strip()
 
     assert sql("SELECT version FROM git_rs.schema_version") == "3", "upgrade schema before enabling workers"
-    # The preceding upgrades exercised the migration hook already. This is the
+    # The preceding upgrades exercised the migration Job already. This is the
     # separate schema-first worker enablement, not another concurrent migration.
     values["migration"] = {"enabled": False}
     values["maintenance"] = {"enabled": True, "replicaCount": 2, "cacheBytes": 8 * 1024 * 1024,
@@ -319,29 +319,34 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
         assert len(result) == 2 and not any(pod["metadata"].get("deletionTimestamp") for pod in result)
         for pod in result:
             assert not pod["spec"]["automountServiceAccountToken"]
-            assert pod["spec"]["serviceAccountName"] != "backend"
+            assert not any("serviceAccountToken" in source for volume in pod["spec"]["volumes"]
+                           for source in volume.get("projected", {}).get("sources", []))
             assert len(pod["spec"]["containers"]) == 1 and pod["spec"]["containers"][0]["image"] == runtime["reference"]
             status = pod["status"]["containerStatuses"][0]
             assert status["ready"] and status["imageID"].removeprefix("containerd://") in {runtime["reference"], runtime["cri_id"]}
         return result
-
-    current = pods()
-    account = current[0]["spec"]["serviceAccountName"]
-    role = json.loads(cluster.kubectl("get", "role/" + account, "-o", "json").stdout)
-    assert role["rules"] == [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
-                              "resourceNames": ["backend-source"], "verbs": ["get", "patch"]}]
 
     def leadership():
         row = sql("SELECT fence,coalesce(owner_identity,''),coalesce(lease_until>clock_timestamp(),false) "
                   "FROM git_rs.maintenance_leadership WHERE name='source'").split("|")
         return {"fence": int(row[0]), "owner": row[1], "live": row[2] == "t"}
 
+    def probe_leader(leader):
+        current = pods()
+        uid, _, instance = leader["owner"].partition("/")
+        assert instance, "missing process identity in PostgreSQL maintenance owner"
+        holder, = [pod for pod in current if pod["metadata"]["uid"] == uid]
+        addresses = [pod["status"]["podIP"] for pod in current]
+        probes = client("probes", [argument for address in addresses for argument in ("--maintenance-address", address)])["probes"]
+        assert [probe["address"] for probe in probes] == addresses and len(set(addresses)) == 2
+        for probe in probes:
+            assert probe["/readyz"] == 200, "both eligible workers must be ready"
+            expected = 200 if probe["address"] == holder["status"]["podIP"] else 503
+            assert probe["/leaderz"] == expected, "only the PostgreSQL owner may serve /leaderz"
+        return holder, probes
+
     leader = wait_for_leader(leadership)
-    probes = client("probes", [argument for pod in current for argument in ("--maintenance-address", pod["status"]["podIP"])])["probes"]
-    assert all(probe["/readyz"] == 200 for probe in probes), "both eligible standbys must be ready"
-    assert sorted(probe["/leaderz"] for probe in probes) == [200, 503], "exactly one locally authoritative leader expected"
-    lease_before = json.loads(cluster.kubectl("get", "lease/backend-source", "-o", "json").stdout)
-    assert lease_before["spec"]["holderIdentity"] == leader["owner"]
+    holder, probes = probe_leader(leader)
 
     def cleanup_job(fence):
         queued = cluster.kubectl("exec", "deployment/backend", "-c", "backend", "--", "/usr/local/bin/git-rs",
@@ -360,30 +365,24 @@ def maintenance_contract(cluster, runtime, values, values_path, install, client)
         return identifier
 
     first_job = cleanup_job(leader["fence"])
-    # Reapplying the chart's empty Lease spec must preserve the controller's
-    # acquired fields and its ownership rather than seeding a second campaign.
+    # A no-op upgrade must preserve the live PostgreSQL campaign.
     command(install)
-    lease_after = json.loads(cluster.kubectl("get", "lease/backend-source", "-o", "json").stdout)
-    assert lease_after["metadata"]["uid"] == lease_before["metadata"]["uid"]
-    for key in ("holderIdentity", "leaseTransitions", "acquireTime"):
-        assert lease_after["spec"][key] == lease_before["spec"][key], ("Helm altered live Lease state", key)
-    assert leadership()["fence"] == leader["fence"]
-    owner_uid = leader["owner"].split("/", 1)[0]
-    holder = next(pod for pod in current if pod["metadata"]["uid"] == owner_uid)
+    assert leadership() == leader, "upgrade changed maintenance ownership"
+    owner_uid = holder["metadata"]["uid"]
     options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": owner_uid}}
     cluster.kubectl("delete", "--raw", f"/api/v1/namespaces/{cluster.namespace}/pods/{holder['metadata']['name']}",
                     "-f", "-", data=json.dumps(options).encode())
     cluster.kubectl("wait", "--for=delete", "pod/" + holder["metadata"]["name"], "--timeout=120s")
     cluster.kubectl("rollout", "status", "deployment/backend-maintenance", "--timeout=120s")
     successor = wait_for_leader(leadership, leader["fence"])
-    assert successor["owner"].split("/", 1)[0] != owner_uid
+    replacement, replacement_probes = probe_leader(successor)
+    assert replacement["metadata"]["uid"] != owner_uid
     second_job = cleanup_job(successor["fence"])
-    pods()
     assert_runtime_pods(cluster, runtime)
     client("upgrade")
     return {"eligible_replicas": 2, "first_fence": leader["fence"], "replacement_fence": successor["fence"],
             "jobs": [first_job, second_job], "standby_probes": probes,
-            "upgrade_preserved_lease": True, "replacement_completed_work": True}
+            "replacement_probes": replacement_probes, "upgrade_preserved_fence": True, "replacement_completed_work": True}
 
 
 def check_pg_controls(cluster, version):
@@ -451,7 +450,7 @@ def exercise(args, base, cluster):
     for name in ["postgres", "s3"]:
         cluster.kubectl("rollout", "status", "deployment/" + name, "--timeout=120s")
 
-    # Start from an explicit resource version before a short-lived Helm hook or
+    # Start from an explicit resource version before a short-lived migration or
     # init container can disappear. The trace consumer joins only these bound
     # image/container identities, not arbitrary pods that happen to run git-rs.
     cluster.process_watch = PodProcessWatch(cluster, base, {"runtime": runtime, "external-client-oracle": oracle})
@@ -473,7 +472,7 @@ def exercise(args, base, cluster):
     values_path.write_text(yaml.safe_dump(values))
     helm = [args.helm, "--kubeconfig", kubeconfig, "--namespace", cluster.namespace]
     install = [*helm, "upgrade", "--install", "smoke", ROOT / "charts/git-rs", "--values", values_path,
-               "--wait", "--timeout", "120s"]
+               "--wait", "--wait-for-jobs", "--timeout", "120s"]
     print("Installing the independent chart with verified TLS PostgreSQL/S3", flush=True)
     command(install)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
@@ -532,6 +531,9 @@ def exercise(args, base, cluster):
     wait_ssh(address, ssh_port)
     assert_runtime_pods(cluster, runtime, restart_snapshot=True)
     client("cold")
+    # Change the immutable Job template so upgrade exercises a second migration.
+    values["migration"] = {"podAnnotations": {"git-rs.test/run": "upgrade"}}
+    values_path.write_text(yaml.safe_dump(values))
     command(install)
     wait_ssh(address, ssh_port)
     client("upgrade")
@@ -583,7 +585,7 @@ def main():
         finally:
             try:
                 if cluster.process_watch:
-                    # Install and the first post-restart upgrade both run the hook.
+                    # Install and upgrade each ran their own migration Job.
                     cluster.process_watch.close(expected_migrations=2 if completed else 0)
             finally:
                 try:

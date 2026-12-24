@@ -12,6 +12,19 @@ imagePullSecrets: []
 # Additional Kubernetes objects, rendered literally. Use operator resources, not Secrets with credentials.
 extraObjects: []
 
+grafana:
+  dashboards:
+    enabled: false
+    namespace: "" # Empty installs the ConfigMap in the release namespace.
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}
+monitoring:
+  podMonitor:
+    enabled: false # Requires the Prometheus Operator PodMonitor CRD.
+    labels: {}
+    annotations: {}
+
 service:
   type: ClusterIP
   sshPort: 22
@@ -47,13 +60,7 @@ terminationGracePeriodSeconds: 150
 maintenance:
   enabled: false
   replicaCount: 2
-  leaseName: "" # Defaults to <fullname>-source; pre-created with empty spec.
-  serviceAccount:
-    create: true
-    name: ""
-  tokenAudience: "" # Empty uses the API server's default service-account audience.
-  leaseSeconds: 30
-  renewGraceSeconds: 15
+  # The source PostgreSQL primary owns the leadership fence and job leases.
   expirySafetySeconds: 2
   pgFenceLeaseSeconds: 20
   heartbeatSeconds: 5
@@ -203,8 +210,8 @@ objectBucket:
 
 migration:
   enabled: true
-  # Initializes/verifies the schema and refreshes its publication function. A hook runs
-  # once per install/upgrade; serving replicas never race to run migrations.
+  # A normal Job runs on install and when its pod template changes (including image).
+  # Disable only for an externally migrated source or the repository bootstrap Job.
   activeDeadlineSeconds: 600
   # Finite migration Jobs can opt out of injected, long-running mesh sidecars.
   podAnnotations: {}

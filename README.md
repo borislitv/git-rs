@@ -76,6 +76,18 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.11** lets ordinary pushes reuse previously validated tips. Maintenance
+can compact groups of similar-sized packs and leave large packs in place.
+Full clones and backups can stream larger histories within the catalog and
+resource limits. The chart adds an optional Grafana dashboard and PodMonitor.
+Drain old processes and [run `git-rs migrate`](OPERATIONS.md#source-layout-3)
+even on layout 3 before restarting with matching binaries. Migration preserves
+existing data; [older histories](docs/large-receive.md#re-importing-older-repositories)
+still need validation before a push can reuse their tips. Maintenance elects its
+worker in PostgreSQL; remove old Kubernetes Lease and API-access settings from values.
+Rewarm blame after this engine update. A server-only version bump no longer changes
+artifact compatibility; engine, codec and native-runtime changes still do.
+
 **0.1.10** adds group membership, multiple write prefixes and `git-rs access` for
 operators and automation. Anonymous HTTP and the custom SSH adapter default to off.
 Drain old processes and [migrate the source database to layout 3](OPERATIONS.md#source-layout-3)
@@ -130,17 +142,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-Use the **0.1.10** release with this revision's examples:
+Use the **0.1.11** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.10` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.11` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.10
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,
@@ -282,7 +294,7 @@ The `test-server` image adds only explicitly selected observer/receive fixtures;
 ordinary serving still runs the unmodified production image. Kubernetes smoke uses
 an independent oracle pod, verifies runtime image digests, performs a schema-first
 maintenance enablement and checks standby readiness, leader replacement and queued
-cleanup. Candidate-only tests separately exercise named-Lease CAS/SSA/expiry behavior.
+cleanup. The maintenance phase exercises renewal failure and same-pod takeover.
 These are verification definitions, not a successful-run or production HA claim;
 inspect the exact source, binary/image identities, inventory, outcomes and cleanup evidence.
 
@@ -303,7 +315,8 @@ inspect the exact source, binary/image identities, inventory, outcomes and clean
   limit and a 256 MiB complete-output limit. Optional complete-body/checkpoint reuse
   still requires source holds and fresh fences. Jobs have finite independent lifetimes;
   waiters retain their individual deadlines. Warming is disabled by default.
-- The serving RAM range cache defaults to 64 MiB with at most 256 lookup slots. The entry
+- The serving RAM range cache defaults to 64 MiB with up to 16,384 lookup slots
+  and up to 256 concurrent shared fills. The entry
   limit is 8 MiB for `baseline-v1`; `large-v1` uses half the configured capacity clamped
   to 8–128 MiB. Fills, metadata and evicted-but-live pins retain their byte charges.
   This is backing-capacity accounting, not a process/pod RSS or allocator-overhead guarantee.

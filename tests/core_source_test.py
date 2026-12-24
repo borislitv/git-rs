@@ -11,14 +11,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/borislitv/gitoxide"
-REV = "cbac24a0fcad041acb73973e58212dcc71be9a1f"
+REV = "2a529e0e03d06ecd6d8cb37e6f62693c973b3e23"
 SOURCE = f"git+{REPO}?rev={REV}#{REV}"
 CODEC_REPO = "https://github.com/borislitv/iconv-native-rs"
-CODEC_REV = "f8022d89dfe9e9fd2a6e3ce0bac5a68a4c77e89f"
+CODEC_REV = "a92c344df3582ff4f9e3c89bc7b5257fcf6e28d6"
 CODEC_SOURCE = f"git+{CODEC_REPO}?rev={CODEC_REV}#{CODEC_REV}"
-KUBERT_REPO = "https://github.com/borislitv/kubert"
-KUBERT_REV = "5ebc70e236e14852c82ace1dc772e3c48c1839f7"
-KUBERT_SOURCE = f"git+{KUBERT_REPO}?rev={KUBERT_REV}#{KUBERT_REV}"
 ZSTD = json.loads((ROOT / "docs/zstd-source.json").read_text())
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 GZIP_PACKAGES = {
@@ -39,26 +36,28 @@ class SourcePolicyTests(unittest.TestCase):
             (self.root / "docs" / path.name).write_bytes(path.read_bytes())
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text(
-            f'[dependencies]\ngix = {{ git = "{REPO}", rev = "{REV}" }}\n'
+            '[workspace]\nmembers = ["crates/git-core"]\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
+            '[lints]\nworkspace = true\n'
+            f'[dependencies]\ngix-hash = {{ git = "{REPO}", rev = "{REV}" }}\n'
             'zstd-safe = { version = "=8.4.0", default-features = false, features = ["std", "vendored"] }\n'
-            f'gix-packetline = {{ git = "{REPO}", rev = "{REV}", version = "=0.24.1", default-features = false, features = ["blocking-io"] }}\n'
+            f'gix-packetline = {{ git = "{REPO}", rev = "{REV}", version = "=0.24.2", default-features = false, features = ["blocking-io"] }}\n'
             'flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }\n'
-            'rustix = { version = "=1.1.6", default-features = false, features = ["std", "event", "fs", "net", "pipe"] }\n'
-            f'kubert = {{ git = "{KUBERT_REPO}", rev = "{KUBERT_REV}", version = "=0.25.0", default-features = false, features = ["lease", "openssl-tls"] }}\n')
+            'rustix = { version = "=1.1.6", default-features = false, features = ["std", "event", "fs", "net", "pipe"] }\n')
         self.core_manifest = self.root / "crates/git-core/Cargo.toml"
-        profiles = (("gix-pack", "0.77.0", ', features = ["generate", "streaming-input"]'),
-                    ("gix-packetline", "0.24.1", ', features = ["blocking-io"]'),
-                    ("gix-config", "0.62.1", ""), ("gix-url", "0.40.1", ""),
-                    ("gix-traverse", "0.64.0", ""), ("gix-validate", "0.13.1", ""))
+        profiles = (("gix-pack", "0.78.0", ', features = ["generate", "streaming-input"]'),
+                    ("gix-packetline", "0.24.2", ', features = ["blocking-io"]'),
+                    ("gix-config", "0.63.0", ""), ("gix-url", "0.41.0", ""),
+                    ("gix-traverse", "0.65.0", ""), ("gix-validate", "0.13.2", ""))
         self.core_manifest.write_text(
+            '[lints]\nworkspace = true\n'
             f'[dependencies]\ngix-object = {{ git = "{REPO}", rev = "{REV}" }}\n'
-            f'iconv-native = {{ git = "{CODEC_REPO}", rev = "{CODEC_REV}", version = "=0.1.0", default-features = false, features = ["libc-iconv"] }}\n'
+            f'iconv-native = {{ git = "{CODEC_REPO}", rev = "{CODEC_REV}", version = "=0.2.0", default-features = false, features = ["libc-iconv"] }}\n'
             + "".join(f'{name} = {{ git = "{REPO}", rev = "{REV}", version = "={version}", default-features = false{features} }}\n'
                       for name, version, features in profiles))
         self.gitoxide = [p for p in tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
                          if p["name"] == "gix" or p["name"].startswith("gix-")]
         self.lock = "".join(f'[[package]]\nname = "{p["name"]}"\nversion = "{p["version"]}"\nsource = "{SOURCE}"\n'
-                            + ('dependencies = ["bstr", "hashbrown 0.16.1"]\n'
+                            + ('dependencies = ["bstr", "hashbrown 0.17.1"]\n'
                                if p["name"] == "gix-imara-diff" else "")
                             for p in self.gitoxide)
         self.lock += "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{ZSTD["checksums"][name]}"\n'
@@ -66,8 +65,7 @@ class SourcePolicyTests(unittest.TestCase):
         self.lock += "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{checksum}"\n'
                              for name, (version, checksum) in GZIP_PACKAGES.items())
         self.lock += f'[[package]]\nname = "rustix"\nversion = "1.1.6"\nsource = "{REGISTRY_SOURCE}"\nchecksum = "{RUSTIX_CHECKSUM}"\n'
-        self.lock += f'[[package]]\nname = "kubert"\nversion = "0.25.0"\nsource = "{KUBERT_SOURCE}"\n'
-        self.lock += f'[[package]]\nname = "iconv-native"\nversion = "0.1.0"\nsource = "{CODEC_SOURCE}"\n'
+        self.lock += f'[[package]]\nname = "iconv-native"\nversion = "0.2.0"\nsource = "{CODEC_SOURCE}"\n'
         (self.root / "Cargo.lock").write_text(self.lock)
 
     def invoke(self, *args, override=None):
@@ -86,11 +84,17 @@ class SourcePolicyTests(unittest.TestCase):
     def test_one_owned_pin_is_accepted(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("49 Gitoxide packages", result.stdout)
+        self.assertIn(f"{len(self.gitoxide)} Gitoxide packages", result.stdout)
 
     def test_mixed_revision_is_rejected(self):
         (self.root / "Cargo.lock").write_text(self.lock.replace(SOURCE, SOURCE[:-40] + "b" * 40, 1))
         self.assert_rejected("mixed revision")
+
+    def test_workspace_lints_apply_to_every_package(self):
+        self.core_manifest.write_text(self.core_manifest.read_text().replace("workspace = true", ""))
+        self.assert_rejected("inherit the workspace lints")
+        self.manifest.write_text(self.manifest.read_text().replace('"forbid"', '"deny"'))
+        self.assert_rejected("must forbid unsafe Rust")
 
     def test_coherent_unqualified_revision_is_rejected(self):
         for name in ("docs/gitoxide-source.json", "Cargo.toml", "crates/git-core/Cargo.toml", "Cargo.lock"):
@@ -103,24 +107,24 @@ class SourcePolicyTests(unittest.TestCase):
         self.assert_rejected("registry")
 
     def test_imara_hashbrown_edge_cannot_drift_during_a_git_source_update(self):
-        for changed in ('"hashbrown 0.17.1"', '"hashbrown"', '"bstr"'):
+        for changed in ('"hashbrown 0.16.0"', '"hashbrown"', '"bstr"'):
             with self.subTest(dependency=changed):
-                (self.root / "Cargo.lock").write_text(self.lock.replace('"hashbrown 0.16.1"', changed))
-                self.assert_rejected("retained hashbrown 0.16.1 lock edge")
+                (self.root / "Cargo.lock").write_text(self.lock.replace('"hashbrown 0.17.1"', changed))
+                self.assert_rejected("retained hashbrown 0.17.1 lock edge")
 
     def test_missing_manifest_pin_is_rejected(self):
-        (self.root / "Cargo.toml").write_text(f'[dependencies]\ngix = {{ git = "{REPO}" }}\n')
+        self.manifest.write_text(self.manifest.read_text().replace(f', rev = "{REV}"', "", 1))
         self.assert_rejected("missing or mixed")
 
     def test_duplicate_gitoxide_types_are_rejected(self):
-        (self.root / "Cargo.lock").write_text(self.lock + f'[[package]]\nname = "gix"\nversion = "2.0.0"\nsource = "{SOURCE}"\n')
+        (self.root / "Cargo.lock").write_text(self.lock + f'[[package]]\nname = "gix-hash"\nversion = "2.0.0"\nsource = "{SOURCE}"\n')
         self.assert_rejected("duplicate")
 
     def test_codec_source_cannot_be_registry_missing_or_duplicate(self):
         for lock in (
             self.lock.replace(CODEC_SOURCE, "registry+https://github.com/rust-lang/crates.io-index"),
             self.lock[:self.lock.index('[[package]]\nname = "iconv-native"')],
-            self.lock + f'[[package]]\nname = "iconv-native"\nversion = "0.1.0"\nsource = "{CODEC_SOURCE}"\n',
+            self.lock + f'[[package]]\nname = "iconv-native"\nversion = "0.2.0"\nsource = "{CODEC_SOURCE}"\n',
         ):
             with self.subTest(lock=lock):
                 (self.root / "Cargo.lock").write_text(lock)
@@ -212,9 +216,6 @@ class SourcePolicyTests(unittest.TestCase):
         graph["packages"].append({"id": "rustix", "name": "rustix", "version": "1.1.6", "source": REGISTRY_SOURCE,
                                   "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"})
         graph["resolve"]["nodes"].append({"id": "rustix", "features": ["alloc", "default", "event", "fs", "net", "pipe", "std"]})
-        graph["packages"].append({"id": "kubert", "name": "kubert", "version": "0.25.0", "source": KUBERT_SOURCE,
-                                  "license": "Apache-2.0"})
-        graph["resolve"]["nodes"].append({"id": "kubert", "features": ["lease", "openssl-tls"]})
         path = self.root / "metadata.json"
         path.write_text(json.dumps(graph))
         result = self.invoke("--cargo-metadata", str(path))
@@ -251,7 +252,7 @@ class SourcePolicyTests(unittest.TestCase):
         original = self.core_manifest.read_text()
         for bad in (original.replace('["generate", "streaming-input"]', '["streaming-input"]'),
                     original.replace('["blocking-io"]', '[]'),
-                    original.replace('version = "=0.13.1"', 'version = "=0.13.0"'),
+                    original.replace('version = "=0.13.2"', 'version = "=0.13.0"'),
                     original.replace('default-features = false, features = ["generate"',
                                      'default-features = true, features = ["generate"')):
             with self.subTest(manifest=bad):
@@ -270,7 +271,7 @@ class SourcePolicyTests(unittest.TestCase):
     def test_root_packetline_wire_profile_is_required(self):
         original = self.manifest.read_text()
         for bad in (original.replace('features = ["blocking-io"]', 'features = []'),
-                    original.replace('version = "=0.24.1"', 'version = "=0.24.0"')):
+                    original.replace('version = "=0.24.2"', 'version = "=0.24.0"')):
             with self.subTest(manifest=bad):
                 self.manifest.write_text(bad)
                 self.assert_rejected("exact root packetline")
@@ -322,7 +323,7 @@ class SourcePolicyTests(unittest.TestCase):
 
     def test_gitmodules_config_and_url_direct_profiles_are_required(self):
         original = self.core_manifest.read_text()
-        for name, version in (("gix-config", "0.62.1"), ("gix-url", "0.40.1")):
+        for name, version in (("gix-config", "0.63.0"), ("gix-url", "0.41.0")):
             line = next(line for line in original.splitlines(keepends=True) if line.startswith(name + " ="))
             for bad in (original.replace(line, ""),
                         original.replace(line, line.replace(f'"={version}"', f'"{version}"')),
@@ -364,48 +365,6 @@ class SourcePolicyTests(unittest.TestCase):
                     del changed["controlled_source_sha256"][name]
                 path.write_text(json.dumps(changed))
                 self.assert_rejected("exact pack/traversal source inventory")
-
-    def test_kubert_requires_its_normal_owned_lease_dependency(self):
-        original = self.manifest.read_text()
-        line = next(line for line in original.splitlines(keepends=True) if line.startswith("kubert ="))
-        for bad in (original.replace(line, ""),
-                    original.replace(line, line.replace(f'git = "{KUBERT_REPO}"', 'path = "local/kubert"')),
-                    original.replace(line, line.replace(KUBERT_REV, "b" * 40)),
-                    original.replace(line, line.replace('default-features = false', 'default-features = true')),
-                    original.replace(line, line.replace('["lease", "openssl-tls"]', '["runtime", "lease", "openssl-tls"]'))):
-            with self.subTest(manifest=bad):
-                self.manifest.write_text(bad)
-                self.assert_rejected("one normal root owned Git dependency")
-
-    def test_kubert_lock_identity_cannot_be_missing_mixed_or_duplicated(self):
-        entry = f'[[package]]\nname = "kubert"\nversion = "0.25.0"\nsource = "{KUBERT_SOURCE}"\n'
-        for bad in (self.lock.replace(entry, ""), self.lock + entry,
-                    self.lock.replace(KUBERT_SOURCE, REGISTRY_SOURCE),
-                    self.lock.replace(KUBERT_SOURCE, KUBERT_SOURCE[:-40] + "b" * 40),
-                    self.lock.replace(entry, entry.replace('version = "0.25.0"', 'version = "0.24.0"'))):
-            with self.subTest(lock=bad):
-                (self.root / "Cargo.lock").write_text(bad)
-                self.assert_rejected("unique selected owned Git lock identity")
-
-    def test_coherent_unhardened_kubert_revision_is_rejected(self):
-        for name in ("docs/kubert-source.json", "Cargo.toml", "Cargo.lock"):
-            path = self.root / name
-            path.write_text(path.read_text().replace(KUBERT_REV, "a2ff424f072a0de77d98ab97592d6f66ae1d9546"))
-        self.assert_rejected("selected owned source")
-
-    def test_kubert_license_and_controlled_source_inventory_cannot_drift(self):
-        path = self.root / "docs/kubert-source.json"
-        original = json.loads(path.read_text())
-        for missing in ("kubert/src/lease.rs", "kubert/src/admin/diagnostics/lease.rs", "kubert/Cargo.toml"):
-            with self.subTest(missing=missing):
-                changed = json.loads(json.dumps(original))
-                del changed["controlled_source_sha256"][missing]
-                path.write_text(json.dumps(changed))
-                self.assert_rejected("controlled hashes")
-        changed = json.loads(json.dumps(original))
-        changed["package"]["license"] = "MIT"
-        path.write_text(json.dumps(changed))
-        self.assert_rejected("license provenance")
 
 
 if __name__ == "__main__":

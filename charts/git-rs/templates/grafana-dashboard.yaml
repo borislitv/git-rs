@@ -1,0 +1,20 @@
+{{- $cfg := .Values.grafana.dashboards -}}
+{{- if $cfg.enabled }}
+{{- $scope := printf "%s/%s" .Release.Namespace .Release.Name }}
+{{- $uid := printf "git-rs-%s" (sha256sum $scope | trunc 20) }}
+{{- $dashboard := required "missing git-rs dashboard" (.Files.Get "dashboards/git-rs.json") }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "git-rs.fullname" . }}-{{ sha256sum $scope | trunc 8 }}-dashboard
+  namespace: {{ default .Release.Namespace $cfg.namespace | quote }}
+  labels:
+    {{- merge (include "git-rs.labels" . | fromYaml) $cfg.labels | toYaml | nindent 4 }}
+  {{- with $cfg.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ $uid }}.json: |-
+    {{- $dashboard | replace "__UID__" $uid | replace "__NAMESPACE__" .Release.Namespace | replace "__RELEASE__" .Release.Name | nindent 4 }}
+{{- end }}

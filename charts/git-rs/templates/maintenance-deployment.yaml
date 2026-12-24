@@ -22,7 +22,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "git-rs.maintenanceServiceAccount" . | quote }}
+      serviceAccountName: {{ include "git-rs.serviceAccount" . | quote }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.maintenance.terminationGracePeriodSeconds }}
       securityContext:
@@ -49,12 +49,6 @@ spec:
             {{- include "git-rs.s3Env" . | nindent 12 }}
             - name: GIT_RS_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
-            - name: GIT_RS_LEADER_LEASE_NAME
-              value: {{ include "git-rs.maintenanceLease" . | quote }}
-            - name: GIT_RS_LEADER_LEASE_NAMESPACE
-              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
-            - {name: GIT_RS_LEADER_LEASE_SECONDS, value: {{ .Values.maintenance.leaseSeconds | quote }}}
-            - {name: GIT_RS_LEADER_RENEW_GRACE_SECONDS, value: {{ .Values.maintenance.renewGraceSeconds | quote }}}
             - {name: GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS, value: {{ .Values.maintenance.expirySafetySeconds | quote }}}
             - {name: GIT_RS_LEADER_PG_FENCE_LEASE_SECONDS, value: {{ .Values.maintenance.pgFenceLeaseSeconds | quote }}}
             - {name: GIT_RS_LEADER_PG_FENCE_HEARTBEAT_SECONDS, value: {{ .Values.maintenance.heartbeatSeconds | quote }}}
@@ -80,7 +74,6 @@ spec:
           resources:
             {{- toYaml .Values.maintenance.resources | nindent 12 }}
           volumeMounts:
-            - {name: identity, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
             - {name: scratch, mountPath: /scratch}
             - {name: temporary, mountPath: /tmp}
             - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}
@@ -88,21 +81,6 @@ spec:
             - {name: s3-ca, mountPath: /etc/git-rs/s3-ca, readOnly: true}
             {{- end }}
       volumes:
-        - name: identity
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken:
-                  path: token
-                  expirationSeconds: 3600
-                  {{- if .Values.maintenance.tokenAudience }}
-                  audience: {{ .Values.maintenance.tokenAudience | quote }}
-                  {{- end }}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - downwardAPI:
-                  items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]
         - name: scratch
           emptyDir:
             {{- if .Values.maintenance.scratch.medium }}

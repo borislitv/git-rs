@@ -12,6 +12,13 @@ use git_rs_core::{CapacityBudget, Control, ReadLimits};
 // OFS chain uses one codec, each live external REF resolution needs another.
 const INFLATE: usize = gix_zlib::Workspace::ZLIB_RS_0_6_8.entry_inflate;
 
+#[test]
+fn replacement_pack_must_fit_one_range_index() {
+    use git_rs_core::pack::ranges::check_index_object_count;
+    check_index_object_count(4_000_000).unwrap();
+    assert!(check_index_object_count(4_000_001).is_err());
+}
+
 // Tiny synthetic pack fixtures. These writers intentionally use fixed Git v2
 // entry headers and v1 indexes; product decoding remains entirely in gix-pack.
 // Stored DEFLATE blocks keep corruption/offset fixtures independently readable.
@@ -701,6 +708,64 @@ fn compaction_cannot_rebind_a_delta_to_a_retained_duplicate() -> CoreResult<()> 
 }
 
 #[test]
+fn retaining_a_ref_pack_cannot_make_its_own_descendant_unreadable() -> CoreResult<()> {
+    for depth in [2, 64] {
+        let dir = Directory::new();
+        let mut bytes = b"hello".to_vec();
+        let mut chain = vec![(blob(&bytes), full_hello())];
+        for _ in 0..depth {
+            let n = u8::try_from(bytes.len())?;
+            let mut delta = vec![0x76];
+            delta.extend_from_slice(chain.last().unwrap().0.as_slice());
+            delta.extend(compressed(&[n, n + 1, 0x90, n, 1, b'!']));
+            bytes.push(b'!');
+            chain.push((blob(&bytes), delta));
+        }
+        let retained = dir.write("retained", &chain);
+        let parent = chain[depth - 1].0;
+        let child = chain[depth].0;
+        let prefix = &bytes[..bytes.len() - 1];
+        let winner = dir.write("winner", &[(parent, full_blob(prefix))]);
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let budget = CapacityBudget::new(8 << 20);
+        let open = |catalog: TestCatalog, max_delta_depth| {
+            let limits = ReadLimits {
+                max_delta_depth,
+                ..ReadLimits::default()
+            };
+            catalog.open(&control, &budget, limits, limits, DecoderOptions::default())
+        };
+        let inputs = [winner, retained.clone()];
+        // Both the parent's retained chain and the child's old chain fit,
+        // but the child needs one more step after the full parent is removed.
+        let tight = open(TestCatalog::from_files(&inputs)?, depth - 1)?;
+        assert_eq!(tight.verified_object(&child)?.unwrap().as_slice(), bytes);
+        assert!(tight.catalog_objects_except(&[1].into()).is_err());
+        drop(tight);
+
+        let source = open(TestCatalog::from_files(&inputs)?, depth)?;
+        let selected = source.catalog_objects_except(&[1].into())?;
+        assert!(selected.is_empty());
+        let mut pack = Vec::new();
+        let mut index = Vec::new();
+        source
+            .write_pack(&selected, &mut pack, Default::default())?
+            .write_index(&mut index)?;
+        for pos in [0, 1] {
+            let mut catalog = TestCatalog::from_files(std::slice::from_ref(&retained))?;
+            catalog.0.insert(pos, (pack.clone(), index.clone()));
+            let restored = open(catalog, depth)?;
+            assert_eq!(
+                restored.verified_object(&parent)?.unwrap().as_slice(),
+                prefix
+            );
+            assert_eq!(restored.verified_object(&child)?.unwrap().as_slice(), bytes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn output_ofs_conversion_does_not_splice_duplicate_base_chains() -> CoreResult<()> {
     fn shorten(distance: usize, size: u8) -> Vec<u8> {
         let mut entry = vec![0x64, u8::try_from(distance).unwrap()];
@@ -1162,6 +1227,37 @@ fn packed_receive_rechecks_leaf_plans_for_the_semantic_session() -> CoreResult<(
 }
 
 #[test]
+fn verbatim_pack_and_bundle_fit_without_a_deflate_workspace() -> CoreResult<()> {
+    let dir = Directory::new();
+    let id = blob(b"hello");
+    let path = dir.write("verbatim", &[(id, full_hello())]);
+    let expected = std::fs::read(path.with_extension("pack"))?;
+    let budget = CapacityBudget::new(512 << 10);
+    let session = TestCatalog::from_files(&[path])?.open(
+        &Control::new(Instant::now() + Duration::from_secs(10)),
+        &budget,
+        ReadLimits::default(),
+        ReadLimits::default(),
+        DecoderOptions::default(),
+    )?;
+    let selection = session.select_objects([id], None, &[])?;
+    let mut pack = Vec::new();
+    session.write_pack(&selection, &mut pack, Default::default())?;
+    assert_eq!(pack, expected);
+    let mut bundle = Vec::new();
+    let manifest = session.export_bundle(
+        [(b"refs/tags/contents".as_slice(), id)],
+        b"refs/heads/main",
+        &mut bundle,
+    )?;
+    manifest.verify(&mut bundle.as_slice())?;
+    assert!(bundle.ends_with(&expected));
+    drop((manifest, selection, session));
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResult<()> {
     use git_rs_core::pack::ranges::RangePackSet;
     use git_rs_core::{SnapshotIdentity, SnapshotSession};
@@ -1223,7 +1319,8 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
     let all = [base, middle, tip];
     let selected = session.select_objects(all, None, &[])?;
     let mut output = Vec::new();
-    session.write_pack(&selected, &mut output, Default::default())?;
+    let written = session.write_pack(&selected, &mut output, Default::default())?;
+    assert!(!written.all_entries_full());
     let mut expected = pack[..12].to_vec();
     expected.push(0x76); // OFS -> REF; the base appears later in the output.
     expected.extend_from_slice(middle.as_slice());
@@ -1281,6 +1378,8 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
     // A common base cannot be referenced by a standalone pack. Materialize
     // the middle if it fits, but never silently emit a thin pack for the tip.
     let common = session.select_objects([base], None, &[])?;
+    let full = session.write_pack(&common, &mut Vec::new(), Default::default())?;
+    assert!(full.all_entries_full());
     let subset = session.select_objects(all, Some(&common), &[])?;
     let mut partial = Vec::new();
     session.write_pack(&subset, &mut partial, Default::default())?;
@@ -3250,6 +3349,27 @@ fn mapped_workspace_reclaims_only_an_unpinned_cached_base() -> CoreResult<()> {
         max_cache_entry_bytes: SIZE,
         ..DecoderOptions::default()
     };
+    // A previous full decode retains 1 MiB of disposable scratch. The larger
+    // OFS workspace fits only after that scratch is actually freed.
+    let warm = PackSet::open_with_options(
+        [index.clone()],
+        &dir,
+        gix_hash::Kind::Sha1,
+        &control,
+        limits,
+        DecoderOptions {
+            retained_workspace_bytes: SIZE,
+            ..DecoderOptions::default()
+        },
+        budget.clone(),
+    )?;
+    drop(warm.decode(&base, &control, &budget, limits)?.unwrap());
+    assert_eq!(warm.cache_stats(&control)?.workspace_capacity, SIZE);
+    let value = warm.decode(&target, &control, &budget, limits)?.unwrap();
+    assert_eq!(value.data.as_slice(), b"x");
+    drop((value, warm));
+    assert_eq!(budget.used(), 0);
+
     let packs = dir.open_cached([index], &control, &budget, limits, options);
     let pinned = packs
         .decode_verified(&base, &control, &budget, limits)?
@@ -3747,7 +3867,7 @@ fn controlled_headers_use_actual_workspace_and_only_verified_memos() {
 }
 
 #[test]
-fn workspace_growth_requires_overlap_admission_then_reuses_large_small_large() {
+fn workspace_growth_honors_capacity_then_reuses_large_small_large() {
     let root = Directory::new();
     let small = vec![b's'; 4096];
     let large = vec![b'l'; 32768];
@@ -3768,26 +3888,21 @@ fn workspace_growth_requires_overlap_admission_then_reuses_large_small_large() {
         ..DecoderOptions::default()
     };
     let packs = root.open_cached([index], &control, &budget, limits, options);
+    let baseline = budget.used();
     drop(packs.decode(&a, &control, &budget, limits).unwrap());
-    let steady = budget.used();
     assert_eq!(
         packs.cache_stats(&control).unwrap().workspace_capacity,
         4096
     );
-    // Admission must include both old and replacement buffers during relocation.
-    // Enough for the replacement only if the old 4 KiB charge is released
-    // prematurely; the metadata allowance is deliberately just 1 KiB.
-    let blocker = budget
-        .buffer(128 * 1024 - steady - (32768 - 4096 + 1024))
-        .unwrap();
+    // Even discarding the old scratch cannot free enough for a 32 KiB decode.
+    let blocker = budget.buffer(128 * 1024 - baseline - 31 * 1024).unwrap();
     let denial = packs.decode(&b, &control, &budget, limits).unwrap_err();
-    assert!(denial.to_string().contains("capacity"));
     assert_eq!(
-        packs.cache_stats(&control).unwrap().workspace_capacity,
-        4096
+        denial.downcast_ref::<git_rs_core::CapacityError>(),
+        Some(&git_rs_core::CapacityError::Exhausted)
     );
     drop(blocker);
-    assert_eq!(budget.used(), steady);
+    assert_eq!(budget.used(), baseline);
     for id in [b, a, b] {
         let object = packs
             .decode(&id, &control, &budget, limits)

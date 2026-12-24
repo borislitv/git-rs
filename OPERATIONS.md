@@ -74,8 +74,7 @@ releases it even if the target or ACL was revoked. A later pass also repairs an 
    [loopback runtime contract](docs/warm-reconcile-runtime.md). Run the SQL contract against a
    disposable migrated database (`psql -X -v ON_ERROR_STOP=1 -f tests/warm_reconcile.sql`); add
    `-v warm_cache_fixture=1` if that database also has the independently migrated cache schema.
-   Kubernetes rollout requires a qualified named Lease and a separate PG mutation fence for
-   takeover safety. The worker is not wired into the Helm chart.
+   This worker is separate from the elected source maintenance process.
 
 The reconciler never schedules from receive. The older `GIT_RS_BLAME_WARM_PATH` hint remains
 available for compatibility; leave it unset when deploying the separate worker. A confirmed
@@ -95,7 +94,7 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `GIT_RS_S3_ALLOW_IN_CLUSTER_HTTP=1` | Opt into source S3 HTTP only at `<service>.<namespace>.svc.cluster.local`; off by default |
 | `GIT_RS_S3_ACCESS_KEY`, `GIT_RS_S3_SECRET_KEY` | service S3 credentials |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | custom S3 TLS trust roots for the in-process transport |
-| `GIT_RS_CACHE_BYTES` | reusable RAM cache capacity for `serve` and `backup`, default 67108864 bytes; `0` disables. Each `backup` starts cold and releases its cache on exit. |
+| `GIT_RS_CACHE_BYTES` | RAM cache for immutable source ranges in `serve`, `backup` and `truncate`. Default 67108864 bytes; `0` disables it. Each CLI invocation starts cold and releases its cache on exit. |
 | `GIT_RS_METADATA_BYTES` | per-snapshot allocation-accounting budget, default/max 134217728 bytes; minimum 4096 |
 | `GIT_RS_OPERATION_SECONDS` | operation deadline, integer `1..3600`, default 120 |
 | `GIT_RS_BLAME_CONCURRENCY`, `GIT_RS_BLAME_WAITERS` | shared receive/upload/blame/history CPU runtime: 1 / 0; concurrency 1–4, waiters 0–3, total at most 4 |
@@ -539,11 +538,53 @@ publication rolls back, including refs, audit/journal, generation and earlier pa
 inserts in the same transaction. Previously committed staged upload intents remain
 available for fenced cleanup. Deduplicated `ON CONFLICT DO NOTHING` attachments
 and ref-only pushes do not consume a catalog slot. Final DB-clock lease checks
-still apply. Compaction deletes the old catalog before inserting its replacement,
+still apply. Compaction deletes the selected inputs before inserting their replacement,
 so a catalog at exactly 4096 can still be compacted.
 
-Retire older source migrators before upgrading. Run `git-rs migrate` with the
-updated binary even on schema v3: it
+After draining old writers and running `migrate`, ordinary pushes can reuse
+[previously verified tips](docs/large-receive.md#later-ordinary-pushes).
+Check for `receive_tip_catalog`, `receive_tips`, `full_object_packs`, the
+`full_object_catalog` view and the `maintenance_swap_group` function even on
+layout 3. Back up the entire source database consistently with its immutable
+pack/index objects. This includes `ref_updates`, `operations`, refs, the pack
+catalog and the underlying proof tables. Never rebuild a proof by assigning
+the current epoch or digest to stale data. Prefer a coordinated roll-forward
+with the compatible worker and server.
+
+The migration revokes `PUBLIC EXECUTE` on the five new publication functions.
+The usual schema owner retains access. For separate SQL logins, check the
+intended grants on the new tables and views and grant execution explicitly:
+`receive_prepare_tips` and `receive_record_tips` for serving, `maintenance_swap_group`
+and `receive_carry_tips` for maintenance, and `record_full_pack` for both and
+for the truncation command. These functions run with the caller's privileges.
+The dedicated read-only warmer needs none of these grants.
+
+The eight-pack trigger queues a planning pass. A successful pass can leave
+several packs or find no eligible group. Check `maintenance_operations` and
+the catalog to distinguish a committed swap from a planning pass. Larger
+full-object catalogs combine up to eight similarly sized inputs at a time,
+with at most 8 GiB of pack data and 24 MiB of indexes per group. When all
+selected objects also exist in retained packs, the result can be an empty
+pack. The next group includes that empty pack so the same hash can be reused
+without a catalog conflict. Small catalogs
+(up to 32 eligible packs, 4 MiB of data and 24 MiB of indexes) can merge in
+one pass if no single pack accounts for over half the data. An original
+validated bootstrap stays pinned. Unknown layouts need
+the legacy complete rewrite to avoid stranding delta bases. The worker preserves
+unreachable objects; compaction cannot reclaim history or replace backups.
+Track cumulative index bytes and pack count. Large single inputs, mixed delta
+layouts, active tree size and cold reads can still require operator planning.
+Before enabling maintenance on an existing installation, rehearse a full
+rewrite of a restored copy if any unpinned layout is unknown. That path
+still has a 1,000,000-object builder limit and a 12 GiB output pack limit.
+Count unreachable objects as well as reachable ones. Leave room for new
+packs and indexes while the worker runs. An over-limit legacy rewrite
+cannot be fixed by retrying the same job.
+
+Retire older source migrators before upgrading. If an earlier v3 preview
+installed `receive_record_tips(uuid,uuid,bigint,integer)`, drain those writers
+before migration. The old call cannot express per-target validation and is
+removed. Run `git-rs migrate` with the updated binary even on schema v3. It
 refreshes the trigger function transactionally and is repeatable. Verify that the
 enabled `maintenance_catalog_enqueue` trigger on `git_rs.packs` calls the installed
 `git_rs.maintenance_compact_enqueue()` function, and that its definition matches
@@ -668,6 +709,20 @@ the live S3 bucket. A verified backup is mandatory. Retained commits receive new
 change; signatures/mergetag are removed. For merge histories, N is the topo-ordered count per branch,
 not first-parent depth. Boundary commits become roots; each branch tip tree is preserved.
 
+**Before truncating a writable repository**, rehearse the rewrite and a subsequent
+ordinary push on an isolated copy. Truncation removes the original validation
+journal. If the retained graph exceeds the ordinary walk budget, even a small
+push can fail after a successful clone. To remove an obsolete branch, delete
+its ref. Normal compaction preserves validated tips.
+
+Truncation records the verified replacement layout, not a receive proof.
+A full-object pack remains eligible for grouping. A self-contained delta pack
+stays pinned, so maintenance can combine later packs without rewriting it.
+
+Allow memory for `GIT_RS_CACHE_BYTES` in addition to the job budget. The backup and rewrite
+share one source cache. Disabling it can cause a separate storage request for each object
+header during selection. The new pack and index are always read back independently.
+
 Ordered maintenance procedure:
 
 1. Verify the owner identity, repository, intended N, destination durability and admitted resource headroom.
@@ -707,29 +762,25 @@ client clones, WAL and retained metadata backups can still contain old data.
 
 Serving and ordinary enqueue commands need no Kubernetes credentials. Deploy
 `git-rs maintenance --scratch /scratch/private --health 0.0.0.0:8081` separately,
-with two replicas and a distinct maintenance-only ServiceAccount. Scratch is an
+with two replicas. It needs no Kubernetes API access. Scratch is an
 explicit private ephemeral workspace, not a repository/cache source of truth.
 `--once --wait SECONDS` is an elected fixture/operator mode, never an unfenced
 one-shot deletion fallback.
 
-The chart precreates one kept named Lease with `spec: {}`. The worker role grants
-only GET/PATCH of that exact name; it cannot list/watch/create/delete Leases or
-access Secrets/pods. The projected token, verified CA and namespace are mounted
-read-only. Production uses in-cluster credentials, not inferred kubeconfig or
-external credential plugins. Identity combines Pod UID/process nonce with a fresh
-PostgreSQL campaign UUID.
-
-Kubernetes candidacy is advisory. Only a confirmed, monotonic PostgreSQL fence
+The source PostgreSQL primary elects one worker with an atomic campaign UUID
+and increasing fence. The chart disables service-account token mounting. A Pod UID
+labels its process for operators; outside Kubernetes the process generates its own
+identity. Each new campaign has a fresh UUID. Only a confirmed PostgreSQL fence
 with a live DB-clock lease authorizes work. Logged job/result/publication journals
 bind leader fence, fresh job token and claim generation. Expired campaigns cannot
 revive. Loss/uncertainty stops claims, cancels actual CPU/I/O and forbids publication;
-normal shutdown drains work before PostgreSQL release and Kubernetes vacate.
-The two systems are not atomic and this is not an instantaneous zero-overlap claim.
+normal shutdown drains work before releasing the fence. A timed-out confirmation
+never extends local authority, even when the database committed the renewal.
 
 | Maintenance setting | Default / contract |
 | --- | --- |
-| `GIT_RS_LEADER_LEASE_NAME`, `GIT_RS_LEADER_LEASE_NAMESPACE`, `GIT_RS_POD_UID` | Required exact named Lease and Pod UID |
-| `GIT_RS_LEADER_LEASE_SECONDS`, `GIT_RS_LEADER_RENEW_GRACE_SECONDS`, `GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS` | 30 / 15 / 2; validated API/deadline margins |
+| `GIT_RS_POD_UID` | Optional owner prefix; the chart supplies the Pod UID |
+| `GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS` | 2; safety margin subtracted from local lease validity |
 | `GIT_RS_LEADER_PG_FENCE_LEASE_SECONDS`, `GIT_RS_LEADER_PG_FENCE_HEARTBEAT_SECONDS` | 20 / 5; live DB-clock renewal and independent local expiry |
 | `GIT_RS_MAINTENANCE_JOB_LEASE_SECONDS`, `GIT_RS_MAINTENANCE_JOB_SECONDS` | 20 / 120; separate job lease and hard operation lifetime |
 | `GIT_RS_MAINTENANCE_CONCURRENCY` | Exactly 1 source job |
@@ -747,16 +798,17 @@ and multipart cursors survive restart and successful physical deletion.
 
 Upgrade in two operations:
 
-1. Keep `maintenance.enabled=false`, deploy the new source binary/chart, run the
-   serialized migration and verify committed source schema v3. Stop incompatible
-   old maintenance processes; a schema-version check alone is not quiescence.
-2. Enable `maintenance.enabled=true` using the same image digest, separate account
-   and named Lease. Both eligible standbys must become ready; exactly one locally
-   confirmed authority should answer `/leaderz` with 200. Validate a queued job and
-   exact immutable result before accepting maintenance.
+1. Drain incompatible processes, including old maintenance workers. Run `git-rs migrate`
+   even for layout 3 before restarting an existing installation. Keep `maintenance.enabled=false`
+   until `git-rs schema-ready` succeeds and serving passes a native smoke test.
+2. Enable `maintenance.enabled=true` with the same image digest. Both replicas should
+   become ready, but only one should answer `/leaderz` with 200. Validate a queued
+   job and its immutable result before accepting maintenance.
 
-The post-upgrade migration hook runs after ordinary resources are applied; enabling
-workers before the first schema upgrade can make rollout wait on an absent schema.
+For a new installation with automated migration, the chart creates a regular
+migration Job alongside the workloads. Use `helm ... --wait --wait-for-jobs`.
+The Job does not wait for serving readiness. Remove legacy Lease settings from
+values; a retained Lease from a prior release no longer grants any authority.
 There is no source downgrade/reset procedure. Preserve leadership fences and
 journals; rollback requires a schema-v3-compatible binary and drained ownership.
 
@@ -766,7 +818,9 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   The entry size limit is 8 MiB for `baseline-v1` and half the configured capacity
   clamped to 8–128 MiB for `large-v1`. Total admission still applies. Metadata, buffer
   capacity, in-flight fills and evicted reader pins are charged in bytes without 4 KiB
-  rounding. There are at most 256 lookup slots; invalidation drops
+  rounding. The lookup table targets one slot per 4 KiB of configured
+  capacity, clamped to 256–16,384 slots. It can fall back to 256 slots
+  on allocation failure. At most 256 shared fills run at once. Invalidation drops
   lookups without refunding pinned readers or allowing a crossed fill to reinstall itself.
   Accounting excludes allocator/kernel/TLS/runtime overhead and is not total pod RSS.
 - Four admitted transports share one CPU runtime, default one worker/no queue. Raising
@@ -782,13 +836,24 @@ journals; rollback requires a schema-v3-compatible binary and drained ownership.
   1 GiB CPU-job budget. The [bootstrap profiles](docs/large-receive.md) have separate
   wire and memory limits and require an empty repository.
   Chart defaults are provisional, not a guarantee that worst-case concurrent work fits.
+- Fetch and bundle export (including the backup before truncation) use a graph
+  object limit of `max(1000000, floor(total_index_bytes / 24))`, capped at
+  5,592,405. Each physical SHA-1 index entry takes at least 24 bytes. This
+  ceiling covers the catalog's distinct objects while retaining the existing
+  limits of 10 million edges, 64 GiB of pack output, job capacity and deadline.
+  A successful small push does not guarantee that a full clone fits these
+  independent limits. Rehearse cold clones and restore from verified backups
+  as the visible graph grows.
 - Receive accepts at most 10,000 commands; truncation N is `1..10000` with retained
-  commit metadata up to 64 MiB per branch. History traverses at most one million commits.
-- `/livez` checks process responsiveness; `/readyz` checks a reachable writable PostgreSQL primary.
-  Serving readiness does not certify the schema, S3 or replication health. Maintenance readiness
-  additionally requires an eligible Lease observation and recent schema-v3 writable-primary check;
-  `/leaderz` separately requires live local authority. Gate initial
-  client exposure on successful migration and a native Git smoke test.
+  commit metadata up to 64 MiB per branch. The rewrite shares the export
+  session's graph limits and must fit one source pack (at most 4,000,000
+  index entries). If the selection exceeds that count, the verified backup
+  remains available and the source catalog stays unchanged. History listing
+  traverses at most one million commits.
+- `/livez` checks process responsiveness. Serving and maintenance `/readyz` require
+  a writable primary with the current source tables and functions, not just layout 3.
+  They do not certify S3 or replication health. `/leaderz` additionally requires live
+  local authority. Gate initial exposure on migration and a native Git smoke test.
 - `/metrics` on the health listener exposes request/phase/stage/dependency/subprocess histograms,
   failures, cache outcomes, S3 object bytes and admission rejections, alongside the active/cache
   gauges. See [metrics and PromQL](docs/metrics.md). Monitor pod/child RSS, CPU throttling,

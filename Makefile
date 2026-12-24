@@ -1,13 +1,12 @@
 .PHONY: check preflight workspace-check core-source-check vendor-check cache-build cache-check blame-core-build blame-core-check blame-core-cleanup metadata integration receive upload history failures maintenance cache-matrix chart kubernetes istio image bench
 .PHONY: blame-gate-prepare blame-gate-check blame-gate-cleanup
-.PHONY: runtime leader leader-dependency-build leader-dependency-check runtime-contracts-build vm-package
+.PHONY: runtime runtime-contracts-build vm-package
 .PHONY: istio-prepare
 
 HELM ?= helm
 VENDOR_TARGET_DIR ?= $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)/vendor)
 GITOXIDE_DIR ?= .local/gitoxide
 CODEC_DIR ?= .local/iconv-native
-KUBERT_DIR ?= .local/kubert
 BLAME_GATE_BUNDLE ?= $(abspath .local/blame-prebuilt)
 BLAME_GATE_BUILDER_IMAGE ?= git-rs:blame-build
 BLAME_GATE_IMAGE ?= git-rs:blame-test
@@ -16,7 +15,7 @@ RUNTIME_FIXTURE_IMAGE ?= git-rs:test-server
 ORACLE_IMAGE ?= git-rs:test
 ISTIO_ARTIFACTS ?= $(abspath .local/istio-artifacts)
 SOURCE_REVISION ?= $(shell git rev-parse HEAD)
-VENDOR_PACKAGES = -p gix-pack -p gix-zlib -p gix-blame -p gix-diff -p gix-imara-diff -p gix-traverse -p gix-revwalk
+VENDOR_PACKAGES = -p gix-blame -p gix-diff -p gix-imara-diff -p gix-object -p gix-pack -p gix-revwalk -p gix-traverse -p gix-url -p gix-utils -p gix-validate -p gix-zlib
 
 core-source-check:
 	python3 tools/check-core-source.py
@@ -51,14 +50,12 @@ workspace-check:
 
 # Test the exact external checkout, never a copied application source subtree.
 vendor-check:
-	python3 tools/check-core-source.py --dependency-root "$(GITOXIDE_DIR)" --codec-root "$(CODEC_DIR)" --kubert-root "$(KUBERT_DIR)"
-	cargo test --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES)
-	cargo clippy --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES) --lib --tests -- -D warnings
+	python3 tools/check-core-source.py --dependency-root "$(GITOXIDE_DIR)" --codec-root "$(CODEC_DIR)"
+	cargo test --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES) --lib --tests
+	cargo clippy --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES) --lib --tests --no-deps -- -D warnings
 	cargo test --locked --manifest-path "$(GITOXIDE_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)" $(VENDOR_PACKAGES) --doc
 	cargo test --locked --manifest-path "$(CODEC_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)/iconv-native" --lib --tests
 	cargo clippy --locked --manifest-path "$(CODEC_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)/iconv-native" --lib --tests -- -D warnings
-	# The upstream library workspace has no committed lock; the application's graph remains locked above.
-	cargo check --manifest-path "$(KUBERT_DIR)/Cargo.toml" --target-dir "$(VENDOR_TARGET_DIR)/kubert" -p kubert --no-default-features --features lease,openssl-tls,k8s-openapi/v1_33 --lib
 
 cache-build:
 	cargo build --locked --bin git-rs --example cache-process
@@ -96,12 +93,12 @@ blame-core-cleanup:
 RUNTIME_PROFILE ?= legacy-2cpu-4g-v1
 
 runtime-contracts-build:
-	cargo test --locked --test metadata --test maintenance --test maintenance_leader --test leader_dependency --no-run
+	cargo test --locked --test metadata --test maintenance --test maintenance_leader --no-run
 	python3 -B tests/runtime_gate.py export-contracts --target-dir "$${CARGO_TARGET_DIR:-target}" --destination "$${RUNTIME_CONTRACT_DIR:-.local/runtime-contracts}"
 
 # Run as root: the observer retains BPF/cgroup privileges and drops work to 10001.
-runtime metadata integration receive upload history failures maintenance cache-matrix leader leader-dependency-check kubernetes istio:
-	python3 -B tests/runtime_exec.py run --profile "$(RUNTIME_PROFILE)" --phase "$(if $(filter leader-dependency-check,$@),leader,$@)" --unit "$$RUNTIME_GATE_UNIT" --slice "$$RUNTIME_GATE_SLICE" --revision "$(SOURCE_REVISION)" --runtime-image "$(RUNTIME_IMAGE)" --fixture-image "$(RUNTIME_FIXTURE_IMAGE)" --oracle-image "$(ORACLE_IMAGE)" --target-dir "$${RUNTIME_CONTRACT_DIR:-.local/runtime-contracts}" --helm "$(HELM)" --istio-artifacts "$(ISTIO_ARTIFACTS)"
+runtime metadata integration receive upload history failures maintenance cache-matrix kubernetes istio:
+	python3 -B tests/runtime_exec.py run --profile "$(RUNTIME_PROFILE)" --phase "$@" --unit "$$RUNTIME_GATE_UNIT" --slice "$$RUNTIME_GATE_SLICE" --revision "$(SOURCE_REVISION)" --runtime-image "$(RUNTIME_IMAGE)" --fixture-image "$(RUNTIME_FIXTURE_IMAGE)" --oracle-image "$(ORACLE_IMAGE)" --target-dir "$${RUNTIME_CONTRACT_DIR:-.local/runtime-contracts}" --helm "$(HELM)" --istio-artifacts "$(ISTIO_ARTIFACTS)"
 
 chart:
 	python3 tests/chart.py --helm $(HELM)
@@ -112,8 +109,6 @@ istio-prepare:
 
 image:
 	docker build --build-arg "VCS_REF=$(SOURCE_REVISION)" --target release -t git-rs:dev .
-
-leader-dependency-build: runtime-contracts-build
 
 vm-package:
 	python3 -B tools/vm-release.py --image "$(RUNTIME_IMAGE)" --directory "$(VM_PACKAGE_DIR)"

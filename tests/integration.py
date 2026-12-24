@@ -186,7 +186,6 @@ class Fixture:
         self.results = {}
         self._oracles = {}
         self.blame_fixture_binary = None
-        self.lease_fixture = None
         self.blame_core_resources = False
         self.identity = uuid.uuid4().hex
         self.containers_started = bool(runtime_image)
@@ -245,16 +244,14 @@ class Fixture:
                       or path.name.startswith(("instance-", "request-"))]
         assert not unexpected, ("serving created a filesystem repository bridge", unexpected)
 
-    def configure_maintenance(self, cluster):
-        from maintenance_fixture import LeaseFixture
-        assert self.runtime and self.lease_fixture is None
-        directory = self.base / "maintenance-fixture"
-        directory.mkdir(mode=0o700)
-        self.lease_fixture = LeaseFixture(cluster, directory)
-        self.lease_fixture.setup()
+    def maintenance_once(self, name, *, timeout=90, **overrides):
+        env = {**self.env, "GIT_RS_POD_UID": "fixture-" + uuid.uuid4().hex, **overrides}
+        result = self.runtime.execute(["maintenance", "--scratch", str(self.server / name),
+                                       "--health", "127.0.0.1:0", "--once", "--wait", "30"], env, timeout=timeout)
+        (self.base / (name + ".log")).write_bytes(result.stdout + result.stderr)
 
     def cleanup(self, slug, principal="alice", *, expected="succeeded"):
-        assert self.runtime and self.lease_fixture, "cleanup execution requires real named-Lease credentials"
+        assert self.runtime, "cleanup requires the prebuilt maintenance runtime"
         queued = self.cli("cleanup", slug, principal).stdout.decode().rstrip("\n").split("\t")
         assert len(queued) == 3 and queued[1:] == ["queued", ""], queued
         identifier = queued[0]
@@ -264,12 +261,7 @@ class Fixture:
         for attempt in range(16):
             remaining = deadline - time.monotonic()
             assert remaining > 0, "maintenance dispatch exceeded its absolute fixture deadline"
-            env = {**self.env, **self.lease_fixture.environment,
-                   "GIT_RS_POD_UID": "fixture-" + uuid.uuid4().hex}
-            result = self.runtime.execute(["maintenance", "--scratch", str(self.server / "maintenance"),
-                                           "--health", "127.0.0.1:0", "--once", "--wait", "30"], env,
-                                          timeout=min(90, remaining), service_account=self.lease_fixture.account)
-            (self.base / f"maintenance-{identifier}-{attempt}.log").write_bytes(result.stdout + result.stderr)
+            self.maintenance_once(f"maintenance-{identifier}-{attempt}", timeout=min(90, remaining))
             state = self.sql("SELECT state,coalesce(error_code,'') FROM git_rs.maintenance_jobs WHERE id='" + identifier + "'").split("|")
             if state[0] in {"succeeded", "retry", "dead"}:
                 assert state[0] == expected, state
@@ -499,8 +491,6 @@ class Fixture:
             attempt(confirm)
             if not failures:
                 self.results["owned_containers_removed"] = True
-        if self.lease_fixture and not failures:
-            attempt(self.lease_fixture.close)
         if failures:
             self.results["status"] = "failed"
             self.results["cleanup_errors"] = [type(error).__name__ for error in failures]

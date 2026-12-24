@@ -4,6 +4,35 @@ An independent Helm v3/v4 chart with **no chart dependencies**. Kubernetes stand
 the stateless backend and an OpenSSH sidecar; optional operator resources are rendered directly.
 Chart/app version and the Cargo package version must match.
 
+## Monitoring
+
+Both features are opt-in. For Grafana with a dashboard sidecar and Prometheus
+Operator, enable them on the same release:
+
+```yaml
+grafana:
+  dashboards:
+    enabled: true
+    namespace: monitoring
+    labels: {grafana_dashboard: "1"}
+    annotations: {}
+monitoring:
+  podMonitor:
+    enabled: true
+    labels: {release: monitoring}
+```
+
+By default the ConfigMap lives in the release namespace. An override requires
+an existing namespace, installer permissions there and a sidecar watching it.
+The ConfigMap name, file and dashboard UID distinguish installations by release
+and namespace. Choose a Prometheus data source for this cluster in Grafana.
+Set the PodMonitor labels and Prometheus namespace selector to match your
+installation. Permit the scraper to read `/metrics` on the named `health`
+port (TCP 8081) of serving and optional maintenance Pods. No new Service,
+external route or network permission is created. If using another scraper,
+set `git_rs_namespace`, `git_rs_release` and `git_rs_component` (`serving` or
+`maintenance`) on each target. Without maintenance the last two panels are empty.
+
 ## Prerequisites and profiles
 
 | Profile | Values | Required infrastructure |
@@ -81,29 +110,30 @@ its replacement. A zero-unavailable rollout needs room on a fourth eligible host
    `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.10` OCI chart with these example values. The package pins the matching server
+3. Use the `0.1.11` OCI chart with these example values. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.10 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.11 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
    One normal Job initializes empty source and cache schemas, registers the cache namespace and
    binds the dedicated worker login. There is no post-install hook waiting on a pod that itself
-   needs migrations. On an existing older database run the appropriate explicit migrations
-   with compatible writers quiesced before upgrading.
+   needs migrations. Before upgrading an existing installation, drain old serving,
+   maintenance and warming processes and run `git-rs migrate` with the new binary
+   as source owner, even on layout 3. See [source upgrades](../../OPERATIONS.md#source-layout-3).
 
    With `repositoryWarmer.enabled`, **every new serving pod** runs `schema-ready` before
    `serve`, even after bootstrap has completed. Both PostgreSQL primaries must be reachable.
-   The source schema must support warming; the cache layout, active namespace, owner, role
+   The source must have the current serving and warming features; the cache layout, active namespace, owner, role
    and quota or persistent policy must match. A cache outage therefore blocks replacements
    and a full cold start. Avoid recycling serving pods during an outage. Their readiness
-   probe checks the source primary; it does not repeat the startup checks or wait for
-   cached results. Keep a restored or rebuilt cache isolated from live consumers until
+   probe checks the source primary and required source features, not cache availability
+   or cached results. Keep a restored or rebuilt cache isolated from live consumers until
    it is initialized or migrated and `schema-ready` passes with the serving configuration.
 
    If bootstrap fails, inspect the Job and its pod logs and fix the cause first. The same
@@ -488,33 +518,50 @@ Edit `.local/values.yaml` for the selected profile and precreate the required Se
 
 ```sh
 helm upgrade --install git-rs oci://ghcr.io/borislitv/charts/git-rs \
-  --version 0.1.10 --namespace git-backend -f .local/values.yaml \
-  --wait --timeout 10m
+  --version 0.1.11 --namespace git-backend -f .local/values.yaml \
+  --wait --wait-for-jobs --timeout 15m
 kubectl -n git-backend exec deployment/git-rs -c backend -- \
   git-rs create team/project alice
 ```
 
-A post-install/post-upgrade Job serializes schema initialization and verifies the schema version.
-For a preinitialized database, `migration.enabled=false` disables it. Serving replicas do not run
-migrations. Do not route client traffic until the Helm operation and migration Job have succeeded.
+With `migration.enabled=true` (default), Helm and GitOps apply a normal
+`<name>-migrate-<hash>` Job alongside the workloads and CNPG Cluster. Keep these
+resources in the same sync wave: the Job can wait for CNPG's app and CA Secrets,
+and new serving and maintenance pods cannot become ready until the source primary
+has the required schema features. Replicas never run migrations. Allow enough
+time for provisioning in `migration.activeDeadlineSeconds` (default 600) and the
+Helm timeout. Wait for Job completion and rollout before routing traffic.
+
+Pin an immutable image. A change to the migration pod template, including the
+image or PostgreSQL target, creates a new Job; an unchanged sync does not rerun
+a completed one. If it fails, inspect the logs, fix the cause and remove only
+the failed Job before retrying with the same template. After restoring a database,
+run `git-rs migrate` explicitly before resuming clients.
+
+For an upgrade, [back up and drain old writers](../../OPERATIONS.md#source-layout-3)
+including serving, maintenance and warming processes **before** applying the new
+release. Readiness gates new pods, not old ones. Layout 3 alone is not sufficient:
+the new image's `git-rs migrate` must refresh existing databases as schema owner.
+If the application lacks owner privileges, migrate manually before rollout and
+set `migration.enabled=false`. The repository warmer profile keeps this disabled:
+its bootstrap Job handles empty databases, not upgrades of existing ones.
 
 ### Separate elected maintenance
 
-Maintenance is disabled by default. First upgrade the source schema with
-`maintenance.enabled=false` and [verify committed schema v3](../../OPERATIONS.md#source-layout-3). Then apply the same
-image digest with `examples/maintenance.yaml` and the configured platform values.
-The post-upgrade migration hook runs after ordinary resources; do not enable
-workers in the first upgrade and wait for them to migrate their own schema.
+Maintenance is disabled by default. First migrate with `maintenance.enabled=false`
+and verify serving. Then apply the same image digest with `examples/maintenance.yaml`
+and the configured platform values.
 
-The chart creates a separate two-replica `<fullname>-maintenance` Deployment,
-maintenance-only ServiceAccount/Role/RoleBinding and kept `<fullname>-source`
-Lease. Its spec is empty; Helm must not own holder identity, transitions or times.
-The Role permits only GET/PATCH on that exact name, not list/watch/create/delete.
-The maintenance ServiceAccount must differ from serving. Automount is false;
-only the explicit finite token/CA/namespace projection reaches the worker.
+The separate two-replica `<fullname>-maintenance` Deployment uses the chart's
+service account with token automount disabled. It receives the pod UID through
+the Downward API and needs no Kubernetes API access, Lease or RBAC grants.
+Remove obsolete `maintenance` keys `leaseName`, `leaseSeconds`, `renewGraceSeconds`,
+`serviceAccount`, `tokenAudience` and `useApiServiceDns` from old values. After
+stopping all old workers, check for a retained `<fullname>-source` Lease (or the
+previous custom name) and remove it if no other controller uses it.
 
-Kubernetes candidacy is advisory; PostgreSQL's confirmed monotonic fence and
-DB-clock lease authorize source mutations. Jobs have separate fresh tokens,
+Only PostgreSQL's confirmed monotonic fence and DB-clock lease authorize source
+mutations. Jobs have separate fresh tokens,
 claim generations, bounded retry/dead-letter state and immutable result journals.
 `git-rs cleanup REPO OWNER [--wait SECONDS]` enqueues a durable job; the serving
 command never deletes objects or starts an unfenced worker. Compaction preserves
@@ -523,7 +570,7 @@ an explicit retention/backup-root policy and otherwise dead-letters.
 
 Both eligible standbys can be ready with an empty queue. `/leaderz` separately
 reports locally confirmed authority. Loss/uncertainty cancels actual work;
-shutdown drains it before releasing PostgreSQL/Kubernetes ownership. Default
+shutdown drains it before releasing PostgreSQL ownership. Default
 shutdown is 90 seconds with termination grace 110; validated lease/heartbeat
 margins must not be reduced independently.
 

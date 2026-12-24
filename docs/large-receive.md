@@ -138,14 +138,55 @@ ordinary bounded walk; schema migration alone does not certify an existing pack.
 Retirement removes the marker. A stale epoch or validator never proves closure.
 Under an exclusive barrier, orphan cleanup and compaction carry forward only
 the exact, still-live publication into the new epoch. Compaction retains that
-immutable bootstrap pack and combines the other packs; the replacement receives
+immutable bootstrap pack and combines eligible groups; the replacement receives
 no proof. Its journal covers the entire resulting catalog. Objects already
-present in the retained pack are omitted from the replacement. If changing
-the selected copy would require an out-of-budget decode or increase the cost
-of a shared base across retained packs, the swap fails closed.
+present in the retained pack are omitted from the replacement. If losing a
+cheaper duplicate can raise a descendant's decode cost, compaction checks the
+affected packs using only surviving bases. An over-budget chain blocks the swap.
+Serving and compaction look up duplicates in the database's native hash order.
+The bytewise sort for manifest comparison leaves that lookup order intact.
 Keep the baseline guards unchanged even when published closure can reduce the
 amount of work. This is source metadata, not a derived cache or a
 dependency on a blame warmer.
+
+An ordinary receive records each distinct new target whose reachable graph
+passed validation without warnings. For example, a historical tag without
+a tagger leaves a clean branch in the same push eligible. Warnings in shared
+history apply to every root that reaches them. A `.gitmodules` parse warning
+applies to the naming tree and its ancestors. The server keeps proven targets
+of live refs plus the 4096 most recent targets (OID breaks ties), at most
+14,096 distinct IDs.
+Removing a ref leaves its proof eligible for eviction on the next ordinary
+publication with new targets. Proofs bind to journal entries, validator version,
+storage epoch and the exact ordered catalog manifest. The receive session reads
+them with the refs and packs in one repeatable-read snapshot. An independent
+append during upload cannot displace that snapshot's proofs. If the metadata
+budget leaves too little room for some proofs, those targets use the bounded walk.
+
+The receiver authenticates the pack containing the boundary object before
+pruning descendants. Blobs, empty trees and trees containing only gitlinks have
+no local descendants. The receiver checks the object and its context directly.
+A proven leaf present in the held index is exempt from the graph count, while
+reads and decoded bytes remain charged. A delete-only push acquires the same
+initial snapshot, skips the graph proof checks and leaves the manifest unchanged.
+Reuse relies on continued availability
+of immutable objects in the rest of the catalog;
+it does not re-read every ancestor pack or serve as a storage integrity scan.
+Continue independent pack and index verification. The original fast-forward
+walk, incoming entry validation, ACL and expected-ref checks still apply.
+If the evidence is absent the bounded graph walk must complete. A tree with
+many live objects or a long interval since a known tip can still hit that limit.
+
+Layout evidence is separate: ordinary normalized packs contain full entries,
+even when their commits depend on earlier packs. Maintenance can keep such a
+pack unchanged while writing a disjoint replacement for a different group.
+The SQL swap checks the exact input and output manifests and retains only
+validated bootstrap, full-object or self-contained truncate layouts outside
+the selected hashes.
+Only object-preserving transitions can carry tip evidence forward. Truncation
+removes the original journal entries and their tip evidence. Verified replacement
+packs containing only full entries remain eligible for grouping. A replacement
+with internal delta bases stays pinned independently of receive proofs.
 
 ### Re-importing older repositories
 
@@ -213,12 +254,20 @@ The receive integration fixture pauses before HTTP EOF, interrupts a partial
 upload, changes authority during validation, and injects lost responses, short
 reads and changed data after page eviction. It checks retained intents, exact
 pack and index bytes, a native clone and an independent bundle restore.
+The regular fixture also takes an ordinary branch past 100,000 objects,
+checks failure with a mismatched catalog manifest, publishes 4096 unrelated
+tag targets and verifies the next fast-forward while a second writer tags
+the previous tip without adding a pack. The second writer also appends a
+pack during a mixed branch and tag push. The fixture checks the resulting
+proofs, another native push and a cold mirror clone.
 The optional
 `GIT_RS_TEST_LARGE_RECEIVE=1` lane of the existing receive integration fixture
 generates a synthetic native repack above the baseline count cap, pushes it to
 an empty repository, checks the exact published ref and pack object inventory,
-and compares the uploaded v2 index to native `git index-pack --strict`. It is
-not a multigigabyte or private-history resource qualification. For the latter,
+and compares the uploaded v2 index to native `git index-pack --strict`. A
+second repository crosses one million distinct objects through ordinary
+pushes, then exercises full clone, strict fsck and bundle backup. For a
+multigigabyte or private-history resource qualification,
 use an actual push into an empty target, record the emitted body bytes, physical
 count, successful complete ref batch and repository inventory, phase durations,
 and host peak memory. A pack can still fail an object/chain/edge/decoder limit,

@@ -209,7 +209,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     ) -> Result<Reachable> {
         let mut tips = IdList::new(self, self.limits.max_graph_objects)?;
         let mut refs_seen = 0usize;
-        for (_, mut id) in refs {
+        for (_, id) in refs {
             self.control.check()?;
             refs_seen = refs_seen
                 .checked_add(1)
@@ -217,45 +217,40 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             if refs_seen > self.limits.max_graph_objects {
                 return Err(invalid("ref count limit exceeded"));
             }
-            let mut tags = Seen::new(self)?;
-            loop {
-                self.control.check()?;
-                let header = probe(self, &id)?.ok_or_else(|| invalid("missing ref target"))?;
-                if header.kind == Kind::Commit {
-                    tips.push(&id, self)?;
-                    break;
-                }
-                // Terminal trees/blobs add no commits. Their physical header
-                // establishes existence/kind without applying a body-read limit
-                // intended for objects that actually participate in this walk.
-                if header.kind != Kind::Tag {
-                    break;
-                }
-                if tags.contains(&id) {
-                    return Err(invalid("tag cycle"));
-                }
-                tags.insert(id, self)?;
-                let object = self.required(&id, Kind::Tag)?;
-                let header_end = crate::objects::metadata_header_end(
-                    object.data.as_slice(),
-                    self.limits.max_metadata_bytes,
-                    &self.control,
-                )?;
-                // Peeling uses the validated header only. Parsing the opaque
-                // message/signature would scan a large body without control.
-                let tag = gix_object::TagRef::from_bytes(
-                    &object.data.as_slice()[..header_end],
-                    id.kind(),
-                )?;
-                let target = tag.target();
-                let header = probe(self, &target)?.ok_or_else(|| invalid("missing tag target"))?;
-                if header.kind != tag.target_kind {
-                    return Err(invalid("tag target type mismatch"));
-                }
-                id = target;
+            let (target, kind) = self.peel_tags(id, probe)?;
+            if kind == Kind::Commit {
+                tips.push(&target, self)?;
             }
         }
         self.walk_commits(tips, None).map(|(ids, _)| ids)
+    }
+
+    /// Check every typed edge once. Only tag objects count against the chain
+    /// limit; a terminal tree or blob needs a physical header, not a body read.
+    pub(crate) fn peel_tags(
+        &self,
+        mut id: ObjectId,
+        probe: fn(&Self, &oid) -> Result<Option<gix_object::Header>>,
+    ) -> Result<(ObjectId, Kind)> {
+        let mut header = probe(self, &id)?.ok_or_else(|| invalid("missing ref target"))?;
+        if header.kind != Kind::Tag {
+            return Ok((id, header.kind));
+        }
+        let mut tags = Seen::new(self)?;
+        while header.kind == Kind::Tag {
+            self.control.check()?;
+            if tags.contains(&id) {
+                return Err(invalid("tag cycle"));
+            }
+            tags.insert(id, self)?;
+            let (target, expected) = self.tag_target(&id)?;
+            header = probe(self, &target)?.ok_or_else(|| invalid("missing tag target"))?;
+            if header.kind != expected {
+                return Err(invalid("tag target type mismatch"));
+            }
+            id = target;
+        }
+        Ok((id, header.kind))
     }
 
     pub(crate) fn visit_commits(

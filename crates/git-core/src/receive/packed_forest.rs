@@ -280,7 +280,7 @@ pub(super) fn inventory(
                                 control,
                                 budget,
                                 totals: &totals,
-                                inflate: &mut input::Inflater::new(input),
+                                inflate: &mut gix_zlib::Decompress::default(),
                                 instructions: budget.buffer(0)?,
                             };
                             while let Some(&(root, _)) =
@@ -359,13 +359,13 @@ fn inflate_entry(
     input: Input<'_>,
     range: std::ops::Range<usize>,
     out: &mut [u8],
-    inflate: &mut input::Inflater,
+    inflate: &mut gix_zlib::Decompress,
     crc: Option<&mut crc32fast::Hasher>,
     control: &Control,
     totals: &Totals,
 ) -> Result<usize> {
-    match (input, inflate) {
-        (Input::Memory(bytes), input::Inflater::Memory(inflate)) => {
+    match input {
+        Input::Memory(bytes) => {
             let data = &bytes[range];
             let (_, consumed, produced) = codec(
                 inflate.once_controlled(data, out, &|| tick(control, totals)),
@@ -382,12 +382,9 @@ fn inflate_entry(
             }
             Ok(consumed)
         }
-        (Input::Staged(_), input::Inflater::Ranges(decoder)) => {
-            input.inflate(decoder, range, out, control, crc, || {
-                codec(tick(control, totals), totals)
-            })
-        }
-        _ => Err(invalid("receive codec does not match pack backing")),
+        Input::Staged(_) => input.inflate(inflate, range, out, control, crc, || {
+            codec(tick(control, totals), totals)
+        }),
     }
 }
 
@@ -445,7 +442,7 @@ struct Lane<'a> {
     control: &'a Control,
     budget: &'a CapacityBudget,
     totals: &'a Totals,
-    inflate: &'a mut input::Inflater,
+    inflate: &'a mut gix_zlib::Decompress,
     instructions: CapacityBuffer,
 }
 

@@ -4,10 +4,6 @@
 use crate::{Result, invalid};
 use std::io::{BufRead, Read};
 
-/// Sample the source connection in the background, never in the probe handler.
-pub const WRITABLE_PRIMARY_SQL: &str =
-    "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean;";
-
 pub fn path(input: &mut impl BufRead) -> Result<String> {
     fn line(input: &mut impl BufRead, max: usize) -> Result<String> {
         let mut bytes = Vec::new();

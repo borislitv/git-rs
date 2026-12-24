@@ -37,6 +37,22 @@ pub(crate) fn metadata_header_end(bytes: &[u8], limit: usize, control: &Control)
     Ok(bytes.len())
 }
 
+/// Parse only the bounded tag header. Gitoxide permits arbitrary extra lines
+/// after the required fields and optional tagger. Our receive and traversal
+/// contracts require the next line to be the separator (or EOF on old reads).
+pub(crate) fn tag_header(header: &[u8], hash: gix_hash::Kind) -> Result<gix_object::TagRef<'_>> {
+    let tag = gix_object::TagRef::from_bytes(header, hash)?;
+    let fields = 3 + usize::from(tag.tagger.is_some());
+    if header
+        .split(|&byte| byte == b'\n')
+        .nth(fields)
+        .is_some_and(|line| !line.is_empty())
+    {
+        return Err(invalid("unexpected tag header or continuation"));
+    }
+    Ok(tag)
+}
+
 pub(crate) fn invalid(message: &'static str) -> Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
 }
@@ -554,11 +570,26 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         Ok(Some(object))
     }
 
+    pub(crate) fn tag_target(&self, id: &oid) -> Result<(ObjectId, Kind)> {
+        // Borrow the verified bytes: peeling never needs a mutable copy of
+        // the cached message, and the pin drops before reading the target.
+        let object = self.required_verified(id, Kind::Tag)?;
+        let bytes = object.as_slice();
+        let end = metadata_header_end(bytes, self.limits.max_metadata_bytes, &self.control)?;
+        let tag = tag_header(&bytes[..end], id.kind())?;
+        Ok((tag.target(), tag.target_kind))
+    }
+
     pub(crate) fn required(&self, id: &oid, kind: Kind) -> Result<Object> {
+        self.required_verified(id, kind)?
+            .into_object(&self.control, &self.capacity)
+    }
+
+    fn required_verified(&self, id: &oid, kind: Kind) -> Result<VerifiedObject> {
         let object = self
-            .object(id)?
+            .verified_object(id)?
             .ok_or_else(|| invalid("missing physical object"))?;
-        if object.kind != kind {
+        if object.header().kind != kind {
             return Err(invalid("unexpected object type"));
         }
         Ok(object)

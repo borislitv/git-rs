@@ -85,7 +85,7 @@ pub(crate) fn decode_gzip(
     // Reserve their rounded Vec backing plus reader buffering and the explicitly
     // selected zlib-rs 0.6.8 workspace profile before constructing the decoder.
     let _workspace = budget.reservation(
-        gix::zlib::Workspace::ZLIB_RS_0_6_8.framing_inflate + 3 * 128 * 1024 + 32 * 1024,
+        gix_zlib::Workspace::ZLIB_RS_0_6_8.framing_inflate + 3 * 128 * 1024 + 32 * 1024,
     )?;
     let mut reader = Checked {
         inner: BufReader::with_capacity(32 * 1024, input),

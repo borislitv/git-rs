@@ -578,6 +578,38 @@ def backup_range_test(f, gateway, slug, principal):
     f.results["backup_pack_gets"] = {"uncached": reads[0], "cached": reads[1]}
 
 
+def truncation_range_test(f, gateway, source, normal_url):
+    print("truncation reuses immutable source ranges across backup and rewrite", flush=True)
+    reads = []
+    head = f.git(source, "rev-parse", "HEAD").stdout
+    tree = f.git(source, "rev-parse", "HEAD^{tree}").stdout
+    for capacity in (0, 1 << 20):
+        slug = f"team/trim-ranges-{capacity}"
+        f.cli("create", slug, "alice")
+        url = normal_url.replace("team/project.git", slug + ".git")
+        f.git(source, "push", url, "HEAD:refs/heads/main")
+        backup = f.server / f"trim-{capacity}.bundle"
+        before = gateway.pack_gets
+        f.cli("truncate", slug, "alice", "--keep", "1", "--backup", backup,
+              env=dict(f.env, GIT_RS_CACHE_BYTES=str(capacity)))
+        reads.append(gateway.pack_gets - before)
+        repo = f"(SELECT id FROM git_rs.repositories WHERE slug='{slug}')"
+        assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id={repo}") == "1"
+        assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "0"
+        restored = f.base / f"original-{capacity}.git"
+        f.git(source, "clone", "--mirror", backup, restored)
+        f.git(restored, "fsck", "--strict", "--full")
+        assert f.git(restored, "rev-parse", "HEAD").stdout == head
+        trimmed = f.base / f"trimmed-{capacity}.git"
+        f.git(source, "clone", "--mirror", url, trimmed)
+        f.git(trimmed, "fsck", "--strict", "--full")
+        assert f.git(trimmed, "rev-list", "--count", "HEAD").stdout.strip() == b"1"
+        assert f.git(trimmed, "rev-parse", "HEAD^{tree}").stdout == tree
+    # One cold source range plus one independent readback of the new pack.
+    assert reads[0] > reads[1] == 2, reads
+    f.results["truncate_pack_gets"] = {"uncached": reads[0], "cached": reads[1]}
+
+
 @contextmanager
 def paused_request(request, reached, release):
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -1276,6 +1308,7 @@ def exercise(f):
             commits.close()
         f.results["unknown_commit_confirmation_and_rollback"] = "passed"
         truncation_lease_test(f, source, url)
+        truncation_range_test(f, gateway, source, url)
         f.record_memory(phase="failures", required=("normal", "faults"))
     finally:
         gateway.close()
@@ -1288,7 +1321,6 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/git-rs")
     parser.add_argument("--runtime-image", default=os.environ.get("GIT_RS_TEST_RUNTIME_IMAGE"), required=False)
     parser.add_argument("--revision", default=os.environ.get("GIT_RS_TEST_REVISION"))
-    parser.add_argument("--cluster-container", required=True, help="existing disposable Kubernetes 1.37 cluster")
     parser.add_argument("--fixture-dir", type=Path, default=os.environ.get("GIT_RS_TEST_FIXTURE_DIR"),
                         help="fresh private directory to retain fixture logs/results after cleanup")
     args = parser.parse_args()
@@ -1304,7 +1336,6 @@ def main():
     with context as directory:
         fixture = Fixture(Path(directory), args.binary.resolve(), runtime_image=args.runtime_image, revision=args.revision)
         try:
-            fixture.configure_maintenance(args.cluster_container)
             fixture.setup(args.provision)
             exercise(fixture)
             fixture.results["status"] = "passed"

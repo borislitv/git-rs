@@ -33,7 +33,7 @@ const MAX_COMMITS: usize = 2_000_000;
 const MAX_EDGES: usize = 8_000_000;
 const SELECTION_BYTES: usize = 8 << 20;
 const RETAINED_BYTES: usize = 512 << 20;
-type Id = gix::ObjectId;
+type Id = gix_hash::ObjectId;
 
 #[derive(Default)]
 struct Counts {

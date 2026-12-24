@@ -29,12 +29,24 @@ impl Default for PackWriteLimits {
 pub struct PackManifest {
     pub pack_hash: ObjectId,
     pub pack_bytes: u64,
+    has_deltas: bool,
     entries: ChargedVec<(ObjectId, u32, u64)>,
     budget: CapacityBudget,
     control: Control,
 }
 
+pub(crate) struct WrittenPack {
+    pub pack_hash: ObjectId,
+    pub pack_bytes: u64,
+    has_deltas: bool,
+}
+
 impl PackManifest {
+    /// Full entries have no physical base dependency on the rest of the catalog.
+    pub fn all_entries_full(&self) -> bool {
+        !self.has_deltas
+    }
+
     pub fn object_count(&self) -> usize {
         self.entries.as_slice().len()
     }
@@ -93,14 +105,45 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         output: &mut impl Write,
         limits: PackWriteLimits,
     ) -> Result<PackManifest> {
+        let mut entries = ChargedVec::new(self.capacity.clone(), self.limits.max_graph_objects)?;
+        let pack = self.stream_pack(objects, output, limits, Some(&mut entries))?;
+        Ok(PackManifest {
+            pack_hash: pack.pack_hash,
+            pack_bytes: pack.pack_bytes,
+            has_deltas: pack.has_deltas,
+            entries,
+            budget: self.capacity.clone(),
+            control: self.control.clone(),
+        })
+    }
+
+    // Fetch and bundle output never write an index. Stream the same bytes
+    // without retaining an offset, CRC and OID for every exported object.
+    pub(crate) fn write_transfer(
+        &self,
+        objects: &ObjectSelection,
+        output: &mut impl Write,
+    ) -> Result<WrittenPack> {
+        self.stream_pack(objects, output, PackWriteLimits::default(), None)
+    }
+
+    fn stream_pack(
+        &self,
+        objects: &ObjectSelection,
+        output: &mut impl Write,
+        limits: PackWriteLimits,
+        mut entries: Option<&mut ChargedVec<(ObjectId, u32, u64)>>,
+    ) -> Result<WrittenPack> {
         self.control.check()?;
         if objects.identity() != self.identity() || limits.max_output_bytes < 32 {
             return Err(invalid(
                 "pack selection identity or output limit is invalid",
             ));
         }
+        if objects.len() > self.limits.max_graph_objects {
+            return Err(invalid("pack selection exceeds object limit"));
+        }
         let count = u32::try_from(objects.len())?;
-        let mut entries = ChargedVec::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let counted = Counted {
             output,
             bytes: 0,
@@ -113,17 +156,12 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             gix_pack::data::Version::V2,
             count,
         ))?;
-        // Admit the selected native workspace before constructing its compressor.
-        // It is an audited backend profile, not an arbitrary-allocator RSS cap.
-        let _workspace = self
-            .capacity
-            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.deflate)?;
-        let mut compressor =
-            gix_zlib::stream::deflate::Compress::new(gix_zlib::Compression::default());
+        let mut encoder = None;
+        let mut has_deltas = false;
         for id in objects.iter() {
             self.control.check()?;
             let start = output.inner.bytes;
-            output.inner.crc = Some(crc32fast::Hasher::new());
+            output.inner.crc = entries.is_some().then(crc32fast::Hasher::new);
             let packed = self
                 .provider
                 .packed_object_for_output(&id, &self.control, objects)?;
@@ -137,6 +175,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 // this snapshot need not have used the current writer's limits.
                 packed.validate_transfer(self.limits)?;
                 let header = if let Some(base_id) = packed.base {
+                    has_deltas = true;
                     // REF bases may occur later in the output. This is a complete
                     // pack, not a thin pack referring to client-local objects.
                     gix_pack::data::entry::Header::RefDelta { base_id }
@@ -150,6 +189,20 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     output.write_all(chunk)?;
                 }
             } else {
+                // A fully reusable pack needs no deflater. Admit it on the first
+                // reconstruction and drop it before releasing its reservation.
+                let (compressor, _) = match &mut encoder {
+                    Some(pair) => pair,
+                    None => {
+                        let workspace = self
+                            .capacity
+                            .reservation(gix_zlib::Workspace::ZLIB_RS_0_6_8.deflate)?;
+                        let compressor = gix_zlib::stream::deflate::Compress::new(
+                            gix_zlib::Compression::default(),
+                        );
+                        encoder.insert((compressor, workspace))
+                    }
+                };
                 let object = self
                     .verified_object(&id)?
                     .ok_or_else(|| invalid("missing object during pack generation"))?;
@@ -164,13 +217,15 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     check(&self.control)
                 })?;
             }
-            let crc = output
-                .inner
-                .crc
-                .take()
-                .expect("each entry starts its own CRC")
-                .finalize();
-            entries.push((id, crc, start), &self.control)?;
+            if let Some(index) = &mut entries {
+                let crc = output
+                    .inner
+                    .crc
+                    .take()
+                    .expect("each indexed entry starts its own CRC")
+                    .finalize();
+                index.push((id, crc, start), &self.control)?;
+            }
         }
         self.control.check()?;
         let pack_hash = output.hash.try_finalize()?;
@@ -178,12 +233,10 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         output.inner.flush()?;
         let pack_bytes = output.inner.bytes;
         self.control.check()?;
-        Ok(PackManifest {
+        Ok(WrittenPack {
             pack_hash,
             pack_bytes,
-            entries,
-            budget: self.capacity.clone(),
-            control: self.control.clone(),
+            has_deltas,
         })
     }
 }

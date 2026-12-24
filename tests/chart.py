@@ -190,19 +190,20 @@ def repository_ha_contracts(helm, reject):
         assert not {"GIT_RS_CACHE_TTL_SECONDS", "GIT_RS_CACHE_NAMESPACE_BYTES", "GIT_RS_CACHE_NAMESPACE_ROWS"} & env.keys()
     # A YAML-looking release name, resource name and Secret fields must stay strings.
     scalars = render(helm, profile | {
-        "fullnameOverride": "null", "maintenance": {"enabled": True, "leaseName": "false",
-                                                  "serviceAccount": {"name": "yes"}},
+        "fullnameOverride": "null", "maintenance": {"enabled": True}, "serviceAccount": {"name": "yes"},
+        "monitoring": {"podMonitor": {"enabled": True}},
         "http": {"credentialsSecret": "no", "credentialsKey": "123"},
         "postgresql": {"passwordSecret": "off", "passwordKey": "456"},
     }, file=values, release="true")
     instance = "app.kubernetes.io/instance"
+    assert resource(scalars, "PodMonitor")["metadata"]["name"] == "null"
     assert resource(scalars, "Service", "null")["spec"]["selector"][instance] == "true"
     assert resource(scalars, "HTTPRoute", "null")["spec"]["rules"][0]["backendRefs"][0]["name"] == "null"
     for name in ("null", "null-maintenance", "null-warmer"):
         deploy = resource(scalars, "Deployment", name)["spec"]
         assert deploy["selector"]["matchLabels"][instance] == deploy["template"]["metadata"]["labels"][instance] == "true"
-    assert resource(scalars, "Lease")["metadata"]["name"] == "false"
-    assert resource(scalars, "RoleBinding")["subjects"][0]["name"] == "yes"
+    assert resource(scalars, "ServiceAccount")["metadata"]["name"] == "yes"
+    assert resource(scalars, "Deployment", "null-maintenance")["spec"]["template"]["spec"]["serviceAccountName"] == "yes"
     pod = resource(scalars, "Deployment", "null")["spec"]["template"]["spec"]
     credentials = next(v["secret"] for v in pod["volumes"] if v["name"] == "http-credentials")
     assert credentials["secretName"] == "no" and credentials["items"][0]["key"] == "123"
@@ -347,6 +348,60 @@ def repository_ha_contracts(helm, reject):
     return docs
 
 
+def monitoring_contracts(helm, reject):
+    defaults = render(helm)
+    assert not any(doc["kind"] == "PodMonitor" or
+                   doc["metadata"]["name"].endswith("-dashboard") for doc in defaults)
+    config = {"enabled": True, "labels": {"team": "platform"}, "annotations": {"folder": "Git"}}
+    values = {"grafana": {"dashboards": dict(config, namespace="monitoring")},
+              "monitoring": {"podMonitor": config},
+              "maintenance": {"enabled": True}}
+    docs = render(helm, values)
+    assert resource(docs, "Service") == resource(defaults, "Service")
+    monitor = resource(docs, "PodMonitor")
+    assert monitor["metadata"]["namespace"] == "git-test"
+    selector = monitor["spec"]["selector"]
+    assert selector["matchLabels"] == {"app.kubernetes.io/instance": "contract"}
+    assert selector["matchExpressions"] == [{"key": "app.kubernetes.io/component", "operator": "In",
+                                             "values": ["serving", "maintenance"]}]
+    endpoint, = monitor["spec"]["podMetricsEndpoints"]
+    assert (endpoint["port"], endpoint["path"], endpoint["scheme"]) == ("health", "/metrics", "http")
+    namespace, release, component = endpoint["relabelings"]
+    assert namespace == {"targetLabel": "git_rs_namespace", "replacement": "git-test"}
+    assert release == {"targetLabel": "git_rs_release", "replacement": "contract"}
+    assert component == {"targetLabel": "git_rs_component",
+                         "sourceLabels": ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]}
+    for name in ("contract-git-rs", "contract-git-rs-maintenance"):
+        pod = resource(docs, "Deployment", name)["spec"]["template"]
+        container = pod["spec"]["containers"][0]
+        assert {"name": "health", "containerPort": 8081} in container["ports"]
+
+    def dashboard(resources):
+        cm, = [d for d in resources if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-dashboard")]
+        assert cm["metadata"]["labels"]["grafana_dashboard"] == "1"
+        (key, data), = cm["data"].items()
+        board = json.loads(data)
+        assert key == board["uid"] + ".json" and len(board["uid"]) <= 40
+        return cm, board
+
+    cm, board = dashboard(docs)
+    assert cm["metadata"]["namespace"] == "monitoring"
+    for obj in (cm, monitor):
+        assert obj["metadata"]["labels"]["team"] == "platform"
+        assert obj["metadata"]["annotations"] == {"folder": "Git"}
+    assert len({p["id"] for p in board["panels"]}) == len(board["panels"]) >= 10
+    queries = [target["expr"] for panel in board["panels"] for target in panel["targets"]]
+    assert all('git_rs_namespace="git-test",git_rs_release="contract"' in q for q in queries)
+    assert any("git_rs_maintenance_leader{" in q for q in queries)
+    assert any("git_rs_request_duration_seconds_bucket{" in q for q in queries)
+    other = render(helm, {"grafana": {"dashboards": {"enabled": True}}}, release="another")
+    other_cm, other_board = dashboard(other)
+    assert other_cm["metadata"]["namespace"] == "git-test" and other_board["uid"] != board["uid"]
+    assert not any(obj["kind"] == "PodMonitor" for obj in other)
+    reject({"grafana": {"dashboards": {"namespace": "invalid/ns"}}}, error="namespace")
+    reject({"monitoring": {"podMonitor": {"labels": {"bad": 1}}}}, error="labels")
+
+
 def maintenance_contracts(helm):
     documents = render(helm, {"maintenance": {"enabled": True}})
     serving = resource(documents, "Deployment", "contract-git-rs")
@@ -360,7 +415,7 @@ def maintenance_contracts(helm):
                    for key, value in serving["spec"]["selector"]["matchLabels"].items())
     assert worker["spec"]["replicas"] == 2
     pod = worker_pod["spec"]
-    assert pod["serviceAccountName"] != serving_pod["spec"]["serviceAccountName"]
+    assert pod["serviceAccountName"] == resource(documents, "ServiceAccount")["metadata"]["name"]
     assert pod["automountServiceAccountToken"] is False
     assert pod["terminationGracePeriodSeconds"] == 110
     assert pod["securityContext"]["runAsUser"] == 10001
@@ -379,42 +434,34 @@ def maintenance_contracts(helm):
     assert backend["readinessProbe"]["httpGet"]["path"] == "/readyz"
     env = {item["name"]: item for item in backend["env"]}
     assert env["GIT_RS_POD_UID"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.uid"
-    assert env["GIT_RS_LEADER_LEASE_NAMESPACE"]["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.namespace"
-    assert env["GIT_RS_LEADER_LEASE_NAME"]["value"] == "contract-git-rs-source"
+    assert "KUBERNETES_SERVICE_HOST" not in env
+    assert {key for key in env if key.startswith("GIT_RS_LEADER_")} == {
+        "GIT_RS_LEADER_PG_FENCE_LEASE_SECONDS", "GIT_RS_LEADER_PG_FENCE_HEARTBEAT_SECONDS",
+        "GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS"}
     assert env["GIT_RS_MAINTENANCE_CONCURRENCY"]["value"] == "1"
     assert env["GIT_RS_MAINTENANCE_SHUTDOWN_SECONDS"]["value"] == "90"
     assert env["PGTARGETSESSIONATTRS"]["value"] == "read-write"
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
     assert volumes["scratch"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "2Gi"}
     assert not any("persistentVolumeClaim" in volume for volume in pod["volumes"])
-    projection = volumes["identity"]["projected"]
-    assert projection["defaultMode"] == 0o440
-    assert projection["sources"] == [
-        {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
-        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-        {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}},
-    ]
-    lease = resource(documents, "Lease")
-    assert lease["metadata"]["name"] == "contract-git-rs-source"
-    assert lease["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert lease["spec"] == {}, "chart upgrades must never declare controller-owned live Lease fields"
-    role = resource(documents, "Role")
-    assert role["rules"] == [{"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
-                              "resourceNames": [lease["metadata"]["name"]], "verbs": ["get", "patch"]}]
-    binding = resource(documents, "RoleBinding")
-    assert binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": role["metadata"]["name"]}
-    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": pod["serviceAccountName"], "namespace": "git-test"}]
-    assert not any(doc["kind"] in {"ClusterRole", "ClusterRoleBinding", "Secret"} for doc in documents)
-    configured = render(helm, {"maintenance": {"enabled": True, "leaseName": "existing.source",
-        "tokenAudience": "api.example.invalid", "serviceAccount": {"create": False, "name": "source-worker"},
-        "scratch": {"medium": "", "sizeLimit": "3Gi"}}})
+    assert not any("projected" in volume for volume in pod["volumes"])
+    assert not any(m["mountPath"].startswith("/var/run/secrets/kubernetes.io/") for m in backend["volumeMounts"])
+    assert not any(doc["kind"] in {"Lease", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Secret"}
+                   for doc in documents)
+    configured = render(helm, {"serviceAccount": {"create": False, "name": "existing"},
+        "maintenance": {"enabled": True, "pgFenceLeaseSeconds": 28, "heartbeatSeconds": 6,
+                        "expirySafetySeconds": 3, "jobLeaseSeconds": 25,
+                        "scratch": {"medium": "", "sizeLimit": "3Gi"}}})
     configured_pod = resource(configured, "Deployment", "contract-git-rs-maintenance")["spec"]["template"]["spec"]
-    assert configured_pod["serviceAccountName"] == "source-worker"
-    assert not any(doc["kind"] == "ServiceAccount" and doc["metadata"]["name"] == "source-worker" for doc in configured)
+    assert configured_pod["serviceAccountName"] == "existing"
+    assert not any(doc["kind"] == "ServiceAccount" for doc in configured)
     volumes = {volume["name"]: volume for volume in configured_pod["volumes"]}
     assert volumes["scratch"]["emptyDir"] == {"sizeLimit": "3Gi"}
-    assert volumes["identity"]["projected"]["sources"][0]["serviceAccountToken"]["audience"] == "api.example.invalid"
-    assert resource(configured, "Role")["rules"][0]["resourceNames"] == ["existing.source"]
+    env = {item["name"]: item.get("value") for item in configured_pod["containers"][0]["env"]}
+    assert env["GIT_RS_LEADER_PG_FENCE_LEASE_SECONDS"] == "28"
+    assert env["GIT_RS_LEADER_PG_FENCE_HEARTBEAT_SECONDS"] == "6"
+    assert env["GIT_RS_LEADER_EXPIRY_SAFETY_SECONDS"] == "3"
+    assert env["GIT_RS_MAINTENANCE_JOB_LEASE_SECONDS"] == "25"
 
 
 def validate_operator_schemas(profiles):
@@ -522,10 +569,26 @@ def main():
         assert resource(partial, "Deployment")["spec"]["strategy"]["rollingUpdate"] == {limit: 0}
     assert "AuthorizedKeysFile none" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
     assert "AuthorizedKeysCommandUser git-rs" in resource(defaults, "ConfigMap")["data"]["sshd_config"]
-    assert resource(defaults, "Job")["metadata"]["annotations"]["helm.sh/hook"] == "post-install,post-upgrade"
-    migration = resource(render(args.helm, {"migration": {"podAnnotations": {"sidecar.istio.io/inject": "false"}}}), "Job")
-    assert migration["spec"]["template"]["metadata"]["annotations"] == {"sidecar.istio.io/inject": "false"}
-    assert migration["spec"]["template"]["spec"]["containers"][0]["args"] == ["migrate"]
+    migration = resource(defaults, "Job")
+    assert not {"helm.sh/hook", "argocd.argoproj.io/hook"} & migration["metadata"].get("annotations", {}).keys()
+    job_name = migration["metadata"]["name"]
+    assert re.fullmatch(r"contract-git-rs-migrate-[0-9a-f]{12}", job_name)
+    assert resource(no_argo, "Job") == migration, "unrelated changes must not repeat migrations"
+    assert backend["readinessProbe"]["httpGet"]["path"] == "/readyz"
+    migration_pod = migration["spec"]["template"]["spec"]
+    assert not migration_pod["automountServiceAccountToken"]
+    migrate, = migration_pod["containers"]
+    assert migrate["args"] == ["migrate"] and migrate["image"] == backend["image"]
+    assert migrate["env"] == [v for v in backend["env"] if v["name"].startswith("PG")]
+    assert migrate["volumeMounts"] == [{"name": "pg-ca", "mountPath": "/etc/git-rs/pg-ca", "readOnly": True}]
+    assert migration_pod["volumes"] == [v for v in pod["volumes"] if v["name"] == "pg-ca"]
+    annotated = resource(render(args.helm, {"migration": {"podAnnotations": {"sidecar.istio.io/inject": "false"}}}), "Job")
+    assert annotated["spec"]["template"]["metadata"]["annotations"] == {"sidecar.istio.io/inject": "false"}
+    assert annotated["metadata"]["name"] != job_name, "cannot patch an immutable Job template"
+    upgraded = render(args.helm, {"image": {"digest": "sha256:" + "f" * 64}})
+    upgrade_job = resource(upgraded, "Job")
+    assert upgrade_job["metadata"]["name"] != job_name
+    assert upgrade_job["spec"]["template"]["spec"]["containers"][0]["image"].endswith("@sha256:" + "f" * 64)
     assert backend["image"] == f"ghcr.io/borislitv/git-rs:{manifest['package']['version']}"
     assert pg["spec"]["imageName"].endswith("@sha256:605c6e45e733ce0e908505e9ac3c441637d6794d330ec0e9d8d6f631b6918b1e")
 
@@ -536,6 +599,10 @@ def main():
     pod = resource(external, "Deployment")["spec"]["template"]["spec"]
     env = {item["name"]: item for item in pod["containers"][0]["env"]}
     assert env["PGHOST"]["value"] == "postgres.example.invalid"
+    external_job = resource(external, "Job")
+    assert external_job["metadata"]["name"] != job_name
+    assert external_job["spec"]["template"]["spec"]["containers"][0]["env"] == [
+        v for v in pod["containers"][0]["env"] if v["name"].startswith("PG")]
     assert env["GIT_RS_S3_BUCKET"]["value"] == "git-rs-packs"
     assert env["GIT_RS_S3_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "git-rs-s3"
     assert next(v for v in pod["volumes"] if v["name"] == "pg-ca")["secret"]["secretName"] == "git-rs-postgresql-ca"
@@ -621,6 +688,7 @@ def main():
         rejected += 1
 
     access_contracts(args.helm, reject)
+    monitoring_contracts(args.helm, reject)
     maintenance_contracts(args.helm)
     repository_ha = repository_ha_contracts(args.helm, reject)
 
@@ -651,17 +719,17 @@ def main():
         ({"cpu": {"concurrency": 0}}, "concurrency"),
         ({"cpu": {"concurrency": 5}}, "concurrency"),
         ({"cpu": {"concurrency": 2, "waiters": 3}}, "at most four"),
-        ({"maintenance": {"enabled": True, "renewGraceSeconds": 12}}, "lease margins"),
-        ({"maintenance": {"enabled": True, "leaseSeconds": 27}}, "lease margins"),
+        ({"maintenance": {"enabled": True, "expirySafetySeconds": 5}}, "PG/job leases"),
         ({"maintenance": {"enabled": True, "pgFenceLeaseSeconds": 17}}, "PG/job leases"),
         ({"maintenance": {"enabled": True, "jobLeaseSeconds": 17}}, "PG/job leases"),
         ({"maintenance": {"enabled": True, "terminationGracePeriodSeconds": 95}}, "terminationGracePeriodSeconds"),
-        ({"maintenance": {"enabled": True, "serviceAccount": {"create": False}}}, "maintenance.serviceAccount.name"),
-        ({"maintenance": {"enabled": True, "serviceAccount": {"name": "contract-git-rs"}}}, "distinct from serving"),
         ({"maintenance": {"sourceConcurrency": 2}}, "sourceConcurrency"),
-        ({"maintenance": {"leaseName": "bad..name"}}, "leaseName"),
-        ({"maintenance": {"leaseName": "a" * 64}}, "leaseName"),
-        ({"maintenance": {"serviceAccount": {"name": "bad/name"}}}, "name"),
+        ({"maintenance": {"leaseName": "source"}}, "leaseName"),
+        ({"maintenance": {"leaseSeconds": 30}}, "leaseSeconds"),
+        ({"maintenance": {"renewGraceSeconds": 15}}, "renewGraceSeconds"),
+        ({"maintenance": {"serviceAccount": {"name": "worker"}}}, "serviceAccount"),
+        ({"maintenance": {"tokenAudience": "api"}}, "tokenAudience"),
+        ({"maintenance": {"useApiServiceDns": True}}, "useApiServiceDns"),
         ({"maintenance": {"scratch": {"medium": "PersistentVolume"}}}, "medium"),
         ({"maintenance": {"scanBudgetMillis": 1001}}, "scanBudgetMillis"),
         ({"debugTimings": "true"}, "debugTimings"),

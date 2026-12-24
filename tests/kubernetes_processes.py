@@ -33,7 +33,7 @@ class ProcessInventory:
         self.output = os.fdopen(descriptor, "w")
         self.containers = {}
         self.serving = {}
-        self.completed_hooks = set()
+        self.completed_migrations = set()
 
     def expect_serving(self, pods, *, ssh):
         # Capture both sides of the cold restart independently of watch timing.
@@ -59,7 +59,7 @@ class ProcessInventory:
                 row = self.containers.get(identity)
                 assert row and row["pod_uid"] == uid and row["container"] == name and row["role"] == "runtime", \
                     "serving container missing from watch"
-        assert len(self.completed_hooks) >= migrations, "missing successful migration hook identities"
+        assert len(self.completed_migrations) >= migrations, "missing successful migration Job identities"
 
     def record(self, pod):
         spec, status = pod["spec"], pod.get("status", {})
@@ -94,8 +94,9 @@ class ProcessInventory:
                     self.output.flush()
                 if row["name"] == "migrate" and row.get("state", {}).get("terminated", {}).get("exitCode") == 0:
                     for owner in pod["metadata"].get("ownerReferences", []):
-                        if owner["kind"] == "Job" and owner["name"] == "backend-migrate" and owner.get("controller"):
-                            self.completed_hooks.add(owner["uid"])
+                        if (owner["kind"] == "Job" and owner.get("controller")
+                                and re.fullmatch(r"backend-migrate-[0-9a-f]{12}", owner["name"])):
+                            self.completed_migrations.add(owner["uid"])
 
     def close(self):
         if not self.output.closed:

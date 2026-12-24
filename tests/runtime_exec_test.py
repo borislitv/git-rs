@@ -159,12 +159,12 @@ class ExecEvidenceContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing exec"):
             self.inspect("istio")
         self.rows[4] = "E\t2\t12\t/usr/local/bin/git-rs\tgit-rs"
-        del self.rows[-3:-1]  # Istio disables the upgrade hook: no cgroup or exec.
+        del self.rows[-3:-1]  # Istio has no second migration Job: no cgroup or exec.
         path.write_text("".join(json.dumps(row) + "\n" for row in records[:-1]))
         self.assertEqual(self.inspect("istio")["status"], "passed")
         with self.assertRaisesRegex(ValueError, "pod coverage missing"):
             self.inspect("kubernetes")
-        del self.rows[-3:-1]  # Drop the install hook as well.
+        del self.rows[-3:-1]  # Drop the initial migration Job as well.
         path.write_text("".join(json.dumps(row) + "\n" for row in records[:-2]))
         with self.assertRaisesRegex(ValueError, "pod coverage missing"):
             self.inspect("istio")

@@ -69,6 +69,14 @@ pub trait RefSnapshot {
 pub trait PriorClosure {
     fn identity(&self) -> &crate::SnapshotIdentity;
     fn contains(&self, id: &oid) -> Result<bool>;
+
+    /// Called after verifying a blob or a tree with no local children,
+    /// including any filename-dependent context.
+    /// A positive answer exempts this proven leaf from the visited set;
+    /// it never prunes descendants or proves anything about other objects.
+    fn contains_leaf(&self, id: &oid) -> Result<bool> {
+        self.contains(id)
+    }
 }
 
 /// The provider owns/borrows the source hold and immutable old+incoming objects.
@@ -86,8 +94,19 @@ pub struct ValidatedReceive<P> {
     commands: CommandBatch,
     fast_forward: ChargedVec<bool>,
     warnings: ChargedVec<Warning>,
+    targets: Option<TargetProofs>,
     incoming_objects: usize,
     _snapshot: SnapshotSession<P>,
+}
+
+/// One result per command, in the original order. Only ordinary receive
+/// records per-target proofs; bootstrap validates its pack as a unit.
+pub struct TargetProofs(ChargedVec<bool>);
+
+impl TargetProofs {
+    pub fn warning_free(&self) -> &[bool] {
+        self.0.as_slice()
+    }
 }
 
 impl<P> ValidatedReceive<P> {
@@ -99,6 +118,9 @@ impl<P> ValidatedReceive<P> {
     }
     pub fn warnings(&self) -> &[Warning] {
         self.warnings.as_slice()
+    }
+    pub fn into_target_proofs(self) -> Option<TargetProofs> {
+        self.targets
     }
     pub fn incoming_objects(&self) -> usize {
         self.incoming_objects
@@ -205,6 +227,7 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
         for id in roots.as_slice() {
             work.closure(*id, None, prior)?;
         }
+        let mut targets = ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
         for command in commands.commands() {
             if !command.new().is_null() {
                 let kind = command
@@ -213,6 +236,10 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
                     .then_some(gix_object::Kind::Commit);
                 work.closure(command.new(), kind, prior)?;
             }
+            targets.push(
+                !command.new().is_null() && work.warning_free(&command.new()),
+                &snapshot.control,
+            )?;
         }
         let mut fast_forward =
             ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
@@ -237,6 +264,7 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
             commands,
             fast_forward,
             warnings: work.finish(),
+            targets: Some(TargetProofs(targets)),
             incoming_objects: count,
             _snapshot: self.snapshot,
         })
@@ -301,6 +329,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
             commands,
             fast_forward,
             warnings: work.finish(),
+            targets: None,
             incoming_objects: count,
             _snapshot: self.snapshot,
         })

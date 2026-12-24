@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Real elected source-worker faults over prebuilt Git-free containers.
 
-The external supervisor owns Kubernetes 1.37, aggregate limits and independent
-cleanup. This client owns only synthetic repositories and a named-Lease account.
+The external supervisor owns aggregate limits and independent cleanup. Workers
+contend for the PostgreSQL fence in a disposable source database.
 """
 import argparse
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
+import random
+import re
 import subprocess
 import sys
 import time
@@ -17,7 +19,7 @@ from urllib.parse import quote
 from xml.etree import ElementTree
 
 from failures import CommitGateway, FaultGateway
-from integration import Fixture, ROOT, command, raw_push
+from integration import Fixture, ROOT, command, metric_value, raw_push
 
 
 def until(check, description, seconds=90):
@@ -31,14 +33,18 @@ def until(check, description, seconds=90):
 
 
 def worker(f, name, **overrides):
-    environment = {**f.env, **f.lease_fixture.environment,
-                   "GIT_RS_POD_UID": "fixture-" + uuid.uuid4().hex, **overrides}
-    log = (f.base / (name + ".log")).open("xb")
+    environment = {**f.env, "GIT_RS_POD_UID": "fixture-" + uuid.uuid4().hex, **overrides}
+    path = f.base / (name + ".log")
+    log = path.open("xb")
     f.logs.append(log)
-    process = f.runtime.start(["maintenance", "--scratch", str(f.server / name),
-                               "--health", "127.0.0.1:0"], environment, log,
-                              service_account=f.lease_fixture.account)
-    f.processes.append(process)
+    process = f.spawn(["maintenance", "--scratch", str(f.server / name),
+                       "--health", "127.0.0.1:0"], env=environment, log=log)
+
+    def listening():
+        assert process.poll() is None, path.read_text()
+        return re.search(r"health 127.0.0.1:(\d+)", path.read_text())
+
+    f.health_ports[name] = int(until(listening, "maintenance health listener", 20).group(1))
     return process, environment["GIT_RS_POD_UID"]
 
 
@@ -46,11 +52,56 @@ def stop(process):
     if process.poll() is None:
         process.terminate()
     try:
-        process.wait(timeout=35)
+        assert process.wait(timeout=35) == 0, "maintenance worker did not exit gracefully"
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
         raise AssertionError("elected worker did not drain within the fixture stop bound")
+
+
+def live_leader(f, pod):
+    row = f.sql("SELECT fence,owner_identity,campaign_id FROM git_rs.maintenance_leadership "
+                "WHERE name='source' AND lease_until>clock_timestamp()")
+    if row:
+        fence, owner, campaign = row.split("|")
+        uid, _, instance = owner.partition("/")
+        assert instance and campaign, "PostgreSQL owner must identify a specific process and campaign"
+        if uid == pod:
+            return int(fence), owner, campaign
+
+
+def leadership_lifecycle(f):
+    """An unconfirmed renewal must revoke local authority even if PostgreSQL committed it."""
+    with closing(CommitGateway(int(f.env["PGPORT"]))) as proxy:
+        process, pod = worker(f, "uncertain-renewal", PGPORT=str(proxy.server_address[1]),
+                              GIT_RS_MAINTENANCE_SCAN_SECONDS="1")
+        try:
+            until(lambda: f.health("uncertain-renewal", "/leaderz")[0] == 200, "first local authority", 20)
+            initial = live_leader(f, pod)
+            assert initial
+            proxy.arm("after", operation=b"SELECT maintenance_renew(")
+            assert proxy.dropped.wait(15), "renewal COMMIT was not intercepted"
+            until(lambda: f.health("uncertain-renewal", "/leaderz")[0] == 503
+                  and f.health("uncertain-renewal", "/readyz")[0] == 200,
+                  "lost authority followed by healthy standby", 12)
+            assert live_leader(f, pod) == initial, "local loss must precede committed PostgreSQL expiry"
+        finally:
+            stop(process)
+
+    # A restarted process in the very same pod must not inherit its authority.
+    process, _ = worker(f, "restarted", GIT_RS_POD_UID=pod, GIT_RS_MAINTENANCE_SCAN_SECONDS="1")
+    try:
+        until(lambda: f.health("restarted", "/leaderz")[0] == 200, "same-pod restart takeover", 40)
+        fence, owner, campaign = live_leader(f, pod)
+        assert fence > initial[0] and owner != initial[1] and campaign != initial[2]
+    finally:
+        stop(process)
+    # No repositories or jobs exist yet. Idle shutdown must actually release
+    # the row, not just wait out its TTL, and the fence must never be reset.
+    assert f.sql("SELECT fence FROM git_rs.maintenance_leadership WHERE name='source' "
+                 "AND owner_identity IS NULL AND campaign_id IS NULL AND lease_until IS NULL") == str(fence)
+    f.results["maintenance_leadership"] = {"unknown_renewal_revoked": True, "restart_fence": fence,
+                                           "idle_shutdown_released": True}
 
 
 def catalog_objects(f, label, slug="maintenance/source"):
@@ -141,22 +192,13 @@ def multipart_faults(f):
         foreign_upload = ElementTree.fromstring(initiated).findtext("{*}UploadId")
         assert foreign_upload
 
-        def dispatch(name):
-            environment = {**f.env, **f.lease_fixture.environment,
-                "GIT_RS_POD_UID": "fixture-" + uuid.uuid4().hex,
-                "GIT_RS_S3_ENDPOINT": gateway.endpoint}
-            result = f.runtime.execute(["maintenance", "--scratch", str(f.server / name),
-                "--health", "127.0.0.1:0", "--once", "--wait", "30"], environment,
-                timeout=90, service_account=f.lease_fixture.account)
-            (f.base / (name + ".log")).write_bytes(result.stdout + result.stderr)
-
         output_keys = []
         unknown_uploads = set()
         for generation, mode in enumerate(("unknown-multipart-init", "multipart-complete-error", "unknown-idx-complete"), 1):
             until(lambda: f.sql(f"SELECT available_at<=clock_timestamp() FROM git_rs.maintenance_jobs WHERE id='{job}'") == "t",
                   "actual multipart retry backoff", 30)
             gateway.arm(mode)
-            dispatch("multipart-fault-" + str(generation))
+            f.maintenance_once("multipart-fault-" + str(generation), GIT_RS_S3_ENDPOINT=gateway.endpoint)
             assert gateway.reached.is_set(), (mode, "actual multipart boundary was not reached")
             state = f.sql(f"SELECT state,attempts,claim_generation,error_code FROM git_rs.maintenance_jobs WHERE id='{job}'")
             assert state == f"retry|{generation}|{generation}|worker_failed", (mode, state)
@@ -175,7 +217,7 @@ def multipart_faults(f):
         gateway.reset()
         until(lambda: f.sql(f"SELECT available_at<=clock_timestamp() FROM git_rs.maintenance_jobs WHERE id='{job}'") == "t",
               "final multipart retry backoff", 30)
-        dispatch("multipart-recovery")
+        f.maintenance_once("multipart-recovery", GIT_RS_S3_ENDPOINT=gateway.endpoint)
         assert f.sql(f"SELECT state,attempts,claim_generation FROM git_rs.maintenance_jobs WHERE id='{job}'") == "succeeded|4|4"
         assert f.sql(f"SELECT count(*) FROM git_rs.maintenance_operations WHERE job_id='{job}'") == "1"
         assert f.sql(f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'") == "2"
@@ -222,8 +264,120 @@ def multipart_faults(f):
                 raise BaseExceptionGroup("Multipart fixture cleanup failed", failures)
 
 
+def partial_swap(f):
+    """Keep the original large pack byte-for-byte, including through a cold clone."""
+    slug = "maintenance/tiers"
+    f.cli("create", slug, "alice")
+    source = f.base / "tiers"
+    f.git(f.base, "init", "--initial-branch=main", source)
+    _, port = f.start("tiers-publisher")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    (source / "cold").write_bytes(random.Random(99).randbytes(5 << 20))
+    (source / "shared").write_text("duplicate across selected and retained packs\n")
+    f.git(source, "add", ".")
+    f.git(source, "commit", "-qm", "Cold base")
+    f.git(source, "push", url, "main")
+    repo = f.sql(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+    cold = f"SELECT pack_key,idx_key,pack_digest,idx_digest FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size>4194304"
+    initial = f.sql(cold)
+    assert initial and len(initial.splitlines()) == 1
+    for ordinal in range(7):
+        (source / "hot").write_text(f"small update {ordinal}\n")
+        f.git(source, "add", ".")
+        f.git(source, "commit", "-qm", f"Update {ordinal}")
+        f.git(source, "push", url, "main")
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    hidden = command(["git", "-C", source, "hash-object", "-w", "--stdin"], env=f.env,
+                     data=b"unreachable object in a selected pack\n").stdout.strip()
+    shared = f.git(source, "rev-parse", "HEAD:shared").stdout.strip()
+    pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env,
+                   data=hidden + b"\n" + shared + b"\n").stdout
+    assert b"ok refs/heads/carrier" in raw_push(port, tip, [b"refs/heads/carrier"], pack=pack, slug=slug)
+    count = f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'"
+    assert f.sql(count) == "9"
+    before = f.git(source, "ls-remote", url).stdout
+    f.stop("tiers-publisher")
+    f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE repo_id='{repo}' AND kind='compact' "
+          f"AND payload=convert_to((SELECT generation::text FROM git_rs.repositories WHERE id='{repo}'),'UTF8')")
+    process, _ = worker(f, "tier-worker")
+    try:
+        until(lambda: f.sql(count) == "2", "partial compaction")
+    finally:
+        stop(process)
+    assert f.sql(cold) == initial
+    assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id='{repo}'") == "2"
+    assert f.sql(f"SELECT count(*) FROM git_rs.retired_objects WHERE repo_id='{repo}' AND reason='compaction'") == "16"
+    assert f.sql(f"SET search_path=git_rs,pg_catalog; SELECT count(*) FROM git_rs.receive_tips t JOIN git_rs.receive_tip_catalog c USING(repo_id) "
+                 f"JOIN git_rs.repositories r ON r.id=t.repo_id WHERE r.id='{repo}' AND r.storage_epoch=c.storage_epoch "
+                 f"AND c.manifest=git_rs.maintenance_catalog_manifest(r.id)") == "8"
+    hot = f.sql(f"SELECT pack_key,idx_key FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size<=4194304")
+    pack_key, idx_key = hot.split("|")
+    for key, suffix in ((pack_key, "pack"), (idx_key, "idx")):
+        (source / f"retained.{suffix}").write_bytes(f.s3("GET", key).stdout)
+    inventory = f.git(source, "verify-pack", "-v", source / "retained.idx").stdout
+    assert hidden in inventory and shared not in inventory
+    _, port = f.start("tiers-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    assert f.git(source, "ls-remote", url).stdout == before
+    mirror = f.base / "tiers-mirror.git"
+    f.git(source, "clone", "--mirror", url, mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    f.git(source, "commit", "--allow-empty", "-qm", "After swap")
+    f.git(source, "push", url, "main")
+    f.stop("tiers-reader")
+    f.results["partial_swap_cold_pack_and_unreachable_object"] = True
+
+
+def duplicate_groups(f):
+    """Two tiers covered by the same cold pack both produce the empty pack."""
+    slug = "maintenance/duplicates"
+    f.cli("create", slug, "alice")
+    repo = f.sql(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+    source = f.base / "duplicates"
+    f.git(f.base, "init", "-b", "main", source)
+    for i in range(16):
+        (source / f"file-{i}").write_bytes(random.Random(i).randbytes(64 if i < 8 else 600 << 10))
+    f.git(source, "add", ".")
+    f.git(source, "commit", "-qm", "Cold base")
+    _, port = f.start("duplicates-publisher")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    f.git(source, "push", url, "main")
+    cold = f"SELECT pack_key FROM git_rs.packs WHERE repo_id='{repo}' AND pack_size>4194304"
+    original = f.sql(cold)
+    assert original
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    for i in range(16):
+        blob = f.git(source, "rev-parse", f"HEAD:file-{i}").stdout
+        pack = command(["git", "-C", source, "pack-objects", "--stdout"], env=f.env, data=blob).stdout
+        name = f"refs/heads/copy-{i}".encode()
+        assert b"ok " + name in raw_push(port, tip, [name], pack=pack, slug=slug)
+    before = f.git(source, "ls-remote", url).stdout
+    f.stop("duplicates-publisher")
+    count = f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'"
+    assert f.sql(count) == "17"
+    f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE repo_id='{repo}' AND kind='compact' "
+          f"AND payload=convert_to((SELECT generation::text FROM git_rs.repositories WHERE id='{repo}'),'UTF8')")
+    process, _ = worker(f, "duplicates-worker")
+    try:
+        until(lambda: int(f.sql(count)) <= 3, "two compactions of duplicate groups")
+    finally:
+        stop(process)
+    assert f.sql(cold) == original
+    assert f.sql(count + " AND pack_size=32") == "1"
+    assert f.sql(f"SELECT count(*) FROM git_rs.staged_objects WHERE repo_id='{repo}'") == "0"
+    _, port = f.start("duplicates-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    assert f.git(source, "ls-remote", url).stdout == before
+    mirror = f.base / "duplicates-mirror.git"
+    f.git(source, "clone", "--mirror", url, mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    f.stop("duplicates-reader")
+    f.results["duplicate_compaction_groups"] = True
+
+
 def exercise(f):
     f.cli("migrate")
+    leadership_lifecycle(f)
     slug = "maintenance/source"
     f.cli("create", slug, "alice")
     source = f.base / "source"
@@ -258,6 +412,8 @@ def exercise(f):
         # final scanner write costs more than the soft processing budget.
         f.cli("create", "maintenance/scan-tail", "alice")
         first = f.sql("SELECT id FROM git_rs.repositories ORDER BY id LIMIT 1")
+        until(lambda: f.sql("SELECT next_scan_at<=clock_timestamp() FROM git_rs.maintenance_scanner "
+                            "WHERE name='source'") == "t", "next source scan due", 5)
         f.sql("CREATE FUNCTION git_rs.delay_cursor() RETURNS trigger LANGUAGE plpgsql AS $$ "
               "BEGIN PERFORM pg_sleep(0.03); RETURN NEW; END $$; "
               "CREATE TRIGGER delay_cursor BEFORE UPDATE ON git_rs.maintenance_scanner "
@@ -273,7 +429,8 @@ def exercise(f):
         assert proxy.dropped.is_set(), "leadership acquisition COMMIT response was not intercepted"
         state = f.sql("SELECT claim_generation,leader_fence FROM git_rs.maintenance_jobs WHERE id='" + job + "'").split("|")
         generation, fence = map(int, state)
-        assert generation == 1
+        assert generation == 1 and live_leader(f, old_pod)[0] == fence
+        assert f.health("old-worker", "/leaderz")[0] == 200
         assert int(f.sql("SELECT confirmations FROM git_rs.maintenance_leadership WHERE name='source'")) >= 1
         assert f.sql("SELECT count(*) FROM git_rs.maintenance_jobs WHERE state='running'") == "1"
         old.state()  # Validate the exact immutable ID and owner before freezing.
@@ -284,11 +441,9 @@ def exercise(f):
         gateway.reset()
         successor, new_pod = worker(f, "successor-worker", GIT_RS_S3_ENDPOINT=gateway.endpoint)
 
-        def taken_over():
-            row = f.sql("SELECT fence,coalesce(owner_identity,'') FROM git_rs.maintenance_leadership WHERE name='source'").split("|")
-            return int(row[0]) > fence and row[1].startswith(new_pod + "/")
-
-        until(taken_over, "both Kubernetes and PostgreSQL takeover gates")
+        successor_fence, successor_owner, _ = until(lambda: live_leader(f, new_pod), "PostgreSQL takeover")
+        assert successor_fence > fence
+        until(lambda: f.health("successor-worker", "/leaderz")[0] == 200, "successor local authority")
         assert f.sql("SELECT count(*) FROM git_rs.maintenance_operations WHERE job_id='" + job + "' AND leader_fence=" + str(fence)) == "0"
         old.state()
         command(["docker", "unpause", old.identifier])
@@ -296,8 +451,11 @@ def exercise(f):
         gateway.reset()
         until(lambda: f.sql("SELECT state FROM git_rs.maintenance_jobs WHERE id='" + job + "'") == "succeeded",
               "successor compaction confirmation")
-        assert f.sql("SELECT count(*) FROM git_rs.maintenance_operations WHERE job_id='" + job + "'") == "1"
-        assert f.sql("SELECT count(*) FROM git_rs.maintenance_operations WHERE job_id='" + job + "' AND leader_fence=" + str(fence)) == "0"
+        until(lambda: f.health("old-worker", "/leaderz")[0] == 503
+              and f.health("old-worker", "/readyz")[0] == 200
+              and metric_value(f.health("old-worker", "/metrics")[1], "git_rs_maintenance_active_jobs") == 0,
+              "expired worker drained and returned to standby")
+        assert f.sql(f"SELECT leader_fence FROM git_rs.maintenance_operations WHERE job_id='{job}'") == str(successor_fence)
         assert int(f.sql("SELECT claim_generation FROM git_rs.maintenance_jobs WHERE id='" + job + "'")) > generation
         assert f.sql("SELECT count(*) FROM git_rs.packs WHERE repo_id=(SELECT id FROM git_rs.repositories WHERE slug='maintenance/source')") == "1"
         assert catalog_objects(f, "after-compaction") == physical, "compaction must preserve every physical catalog object"
@@ -308,7 +466,7 @@ def exercise(f):
         assert f.cli("history", slug, "alice", "--ref", "refs/heads/main").stdout == f.git(source, "rev-list", "--topo-order", "main").stdout
         f.cli("grant", slug, "alice", "bob", "reader", "refs/")
         assert f.cli("cleanup", slug, "bob", ok=False).returncode
-        holder = f.sql("SELECT fence,owner_identity FROM git_rs.maintenance_leadership WHERE name='source'")
+        holder = f"{successor_fence}|{successor_owner}"
         requested = f.cli("cleanup", slug, "alice").stdout.decode().rstrip("\n").split("\t")
         assert len(requested) == 3 and requested[1] == "queued"
         until(lambda: f.sql("SELECT state FROM git_rs.maintenance_jobs WHERE id='" + requested[0] + "'") == "succeeded",
@@ -362,6 +520,8 @@ def exercise(f):
     assert set(f.sql(jobs).splitlines()) == before | {receipt[0]}, "lost or duplicated durable receipt"
     f.results["requester_wait_does_not_cancel_durable_job"] = True
     multipart_faults(f)
+    partial_swap(f)
+    duplicate_groups(f)
 
 
 def main():
@@ -370,7 +530,6 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/git-rs")
     parser.add_argument("--runtime-image", default=os.environ.get("GIT_RS_TEST_RUNTIME_IMAGE"))
     parser.add_argument("--revision", default=os.environ.get("GIT_RS_TEST_REVISION"))
-    parser.add_argument("--cluster-container", required=True)
     parser.add_argument("--fixture-dir", type=Path)
     args = parser.parse_args()
     assert args.runtime_image and args.revision and args.provision
@@ -385,7 +544,6 @@ def main():
     with context as directory:
         fixture = Fixture(Path(directory), args.binary, runtime_image=args.runtime_image, revision=args.revision)
         try:
-            fixture.configure_maintenance(args.cluster_container)
             fixture.setup(True)
             exercise(fixture)
             fixture.results["status"] = "passed"

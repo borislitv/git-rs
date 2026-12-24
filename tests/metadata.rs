@@ -64,11 +64,11 @@ fn snapshot_stage_metrics_distinguish_committed_lease_catalog_and_failed_authori
 #[test]
 #[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
 fn readiness_requires_writable_transactions_on_the_primary() {
-    use git_rs::health::WRITABLE_PRIMARY_SQL;
-    let query = format!("BEGIN READ ONLY; {WRITABLE_PRIMARY_SQL} COMMIT;");
-    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+    metadata::migrate().unwrap();
+    let query = format!("BEGIN READ ONLY; {}; COMMIT;", metadata::SOURCE_READY_SQL);
+    assert!(metadata::source_initialized().unwrap());
     assert_eq!(metadata::sql(&query).unwrap().trim(), "f");
-    assert_eq!(metadata::sql(WRITABLE_PRIMARY_SQL).unwrap().trim(), "t");
+    assert!(metadata::source_initialized().unwrap());
 }
 
 #[test]
@@ -567,15 +567,55 @@ fn large_pack_catalog_remains_readable() {
     });
 }
 
+#[test]
+#[ignore = "requires disposable PostgreSQL with ICU, CREATEDB and PG* variables; run serially"]
+fn physical_pack_order_survives_numeric_collation() {
+    if !isolated_database(
+        "physical_pack_order_survives_numeric_collation",
+        "LOCALE_PROVIDER icu ICU_LOCALE 'en-u-kn-true'",
+    ) {
+        return;
+    }
+    process::Operation::new(120).enter(|| {
+        let (slug, initial, lease) = catalog_fixture(0);
+        let repo = metadata::text(&initial.id);
+        // The full copy must still precede the delta when an OID occurs in both.
+        // Only the journal digest uses C order (10b... before 2a...).
+        metadata::sql(&format!(
+            "INSERT INTO packs SELECT {repo}::uuid,{repo}::uuid,h,k||'.pack',k||'.idx', \
+             repeat('a',64),repeat('b',64),1024,1100,0 FROM (VALUES \
+             ('2'||repeat('a',39),'full'),('10'||repeat('b',38),'delta')) p(h,k);"
+        ))
+        .unwrap();
+        drop(lease);
+        let (serving, hold) = metadata::leased_snapshot(&slug, "alice", false).unwrap();
+        drop(hold);
+        let hold = Barrier::acquire(&initial.id, false).unwrap();
+        let maintenance = metadata::held_snapshot(&initial.id, &hold).unwrap();
+        for snapshot in [&serving, &maintenance] {
+            assert_eq!(snapshot.packs.len(), 2);
+            assert_eq!(snapshot.packs[0].pack_key, "full.pack");
+            assert_eq!(snapshot.packs[1].pack_key, "delta.pack");
+        }
+    });
+}
+
 // Schema migration fixtures need a genuinely fresh database, not a temporarily
 // disabled shared trigger. Child processes also isolate the process-global pool.
 fn isolated_metadata_database(test: &str) -> bool {
+    isolated_database(test, "")
+}
+
+fn isolated_database(test: &str, locale: &str) -> bool {
     const CHILD: &str = "GIT_RS_TEST_ISOLATED_METADATA";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return true;
     }
     let database = format!("metadata_{}", git_rs::scratch::identifier().unwrap());
-    metadata::sql(&format!("CREATE DATABASE {database} TEMPLATE template0;")).unwrap();
+    metadata::sql(&format!(
+        "CREATE DATABASE {database} TEMPLATE template0 {locale};"
+    ))
+    .unwrap();
     struct Database(String);
     impl Drop for Database {
         fn drop(&mut self) {
@@ -1467,7 +1507,7 @@ fn failed_late_catalog_query_never_returns_a_partial_snapshot() {
         }
     }
     let mut locker = Locker(
-        Command::new("/usr/bin/psql")
+        Command::new("psql")
             .args(["-X", "-qAt", "-v", "ON_ERROR_STOP=1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

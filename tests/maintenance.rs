@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! Real PostgreSQL contracts for the public source-queue SQL boundary. These are
-//! separate from Kubernetes candidacy qualification and never reset its fence.
+//! Real PostgreSQL contracts for source leadership, fencing and the durable queue.
 
 use git_rs::{
     Result,
@@ -109,6 +108,8 @@ fn leadership_fence_is_monotonic_and_expired_campaigns_never_revive() -> Result<
         let next = Leader::acquire()?;
         assert_eq!(next.fence, leader.fence + 1);
         rejected(&format!("SELECT maintenance_assert_leader({});", leader.args()));
+        rejected(&format!("SELECT maintenance_release({});", leader.args()));
+        metadata::sql(&format!("SELECT maintenance_assert_leader({});", next.args()))?;
         Ok(())
     })
 }
@@ -121,6 +122,8 @@ fn one_live_job_tuple_reclaims_with_a_fresh_token_and_rejects_old_work() -> Resu
         let job = leader.enqueue("retire_gc", 2)?;
         let first = git_rs::scratch::identifier()?;
         assert_eq!(leader.claim(&first)?, format!("{job}\t1\t1"));
+        metadata::sql(&format!("SELECT maintenance_release({});", leader.args()))?;
+        metadata::sql(&format!("SELECT maintenance_assert_job({});", leader.job_args(&job, &first, 1)))?;
         assert!(leader.claim(&git_rs::scratch::identifier()?)?.is_empty(), "one leader cannot authorize overlapping live jobs");
         rejected(&format!("SELECT maintenance_assert_job({},{}::uuid,{}::uuid,NULL);", leader.args(), text(&job), text(&first)));
         metadata::sql(&format!("UPDATE maintenance_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id={}::uuid;", text(&job)))?;
@@ -293,6 +296,24 @@ fn maintenance_carries_only_exact_bootstrap_proofs_and_confirms_the_whole_catalo
         let partial = format!("sha256({prefix}||int8send(1::bigint)||maintenance_manifest_entry({}))", entry(7));
         let full = format!("sha256({prefix}||int8send(2::bigint)||maintenance_manifest_entry({})||maintenance_manifest_entry({}))", entry(1), entry(7));
         let swap = |output: &str| format!("SELECT * FROM maintenance_swap({tuple},{hold},7,2,{input},{output},{});", entry(7));
+        let group = |selection: &[u8], output: &str| {
+            let hashes = selection.iter().map(|n| format!("repeat('{n}',40)")).collect::<Vec<_>>().join(",");
+            format!("SELECT * FROM maintenance_swap_group({tuple},{hold},7,2,{input},{output},{},ARRAY[{hashes}]::text[],true);", entry(7))
+        };
+        // These attempts must leave the same live job, both intents, and the
+        // bootstrap proof intact. The legacy call below must still succeed.
+        for selection in [
+            &[2][..],
+            &[2, 2],
+            &[2, 9],
+            &[1, 2, 3, 4, 5, 6],
+        ] {
+            rejected(&group(selection, &full));
+        }
+        let unverified = format!("sha256({prefix}||int8send(3::bigint)||maintenance_manifest_entry({})||maintenance_manifest_entry({})||maintenance_manifest_entry({}))", entry(1), entry(6), entry(7));
+        rejected(&group(&[2, 3, 4, 5], &unverified));
+        rejected(&group(&[2, 3, 4, 5, 6], &partial));
+        assert_eq!(metadata::sql("SELECT count(*) FROM full_object_packs;")?.trim(), "0");
         rejected(&swap(&partial));
         assert_eq!(markers()?.trim(), "p1\t2");
         assert_eq!(metadata::sql(&format!(

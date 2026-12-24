@@ -401,7 +401,7 @@ impl<'a> Store<'a> {
         let result = self.replay(id, None, wire, budget, control)?.render(
             session,
             BlameRequest {
-                commit: &gix::ObjectId::from(id),
+                commit: &gix_hash::ObjectId::from(id),
                 path: self.path,
             },
         )?;
@@ -486,7 +486,7 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
     };
     let render = || -> Result<super::Bytes> {
         let request = BlameRequest {
-            commit: &gix::ObjectId::from(id),
+            commit: &gix_hash::ObjectId::from(id),
             path: query.path(),
         };
         // Only perform physical attribution after authenticating the base. The

@@ -16,7 +16,7 @@ use git_rs_core::{
     VerifiedObjectProvider,
     receive::{CommandBatch, CommandLimits, IncomingObjects, ReceiveLimits},
 };
-use gix::odb::pack as vendor;
+use gix_pack as vendor;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -33,10 +33,10 @@ mod pack;
 #[path = "../src/receive/transport.rs"]
 mod transport;
 
-fn vendor_check(control: &Control) -> gix::error::Result {
+fn vendor_check(control: &Control) -> gix_error::Result {
     control
         .check()
-        .map_err(|error| gix::error::Error::from_boxed(Box::new(error)))
+        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
 }
 fn control() -> Control {
     Control::new(Instant::now() + Duration::from_secs(10))
@@ -50,22 +50,22 @@ fn limits() -> ReadLimits {
         ..ReadLimits::default()
     }
 }
-fn object_id(kind: gix::objs::Kind, bytes: &[u8]) -> gix::ObjectId {
-    let mut hash = gix::hash::hasher(gix::hash::Kind::Sha1);
-    hash.update(&gix::objs::encode::loose_header(kind, bytes.len() as u64));
+fn object_id(kind: gix_object::Kind, bytes: &[u8]) -> gix_hash::ObjectId {
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
+    hash.update(&gix_object::encode::loose_header(kind, bytes.len() as u64));
     hash.update(bytes);
     hash.try_finalize().unwrap()
 }
 fn append(pack: &mut Vec<u8>, header: vendor::data::entry::Header, bytes: &[u8]) {
     header.write_to(bytes.len() as u64, &mut *pack).unwrap();
     let mut encoder =
-        gix::zlib::stream::deflate::Write::new(Vec::new(), gix::zlib::Compression::DEFAULT);
+        gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
     encoder.write_all(bytes).unwrap();
     encoder.flush().unwrap();
     pack.extend_from_slice(&encoder.into_inner());
 }
 fn seal(mut pack: Vec<u8>) -> Vec<u8> {
-    let mut hash = gix::hash::hasher(gix::hash::Kind::Sha1);
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
     hash.update(&pack);
     pack.extend_from_slice(hash.try_finalize().unwrap().as_slice());
     pack
@@ -179,7 +179,7 @@ fn packed_bootstrap_bounds_workspace_not_sum_of_intermediate_results() -> Result
     )?;
     assert_eq!(reported, COUNT as u64);
     assert_eq!(pack.statistics().1, (COUNT * SIZE) as u64);
-    let tip = object_id(gix::objs::Kind::Blob, &last);
+    let tip = object_id(gix_object::Kind::Blob, &last);
     assert_eq!(
         (&pack)
             .object(&tip, &control, &capacity, read)?
@@ -469,7 +469,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
         offsets.push(bytes.len());
         let body = vec![fill; SIZE];
         append(&mut bytes, vendor::data::entry::Header::Blob, &body);
-        ids.push(object_id(gix::objs::Kind::Blob, &body));
+        ids.push(object_id(gix_object::Kind::Blob, &body));
     }
     for suffix in [0xfe, 0xff] {
         for (fill, &offset) in offsets.iter().enumerate() {
@@ -487,7 +487,7 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
             );
             let mut body = vec![fill as u8; SIZE];
             body[SIZE - 1] = suffix;
-            ids.push(object_id(gix::objs::Kind::Blob, &body));
+            ids.push(object_id(gix_object::Kind::Blob, &body));
         }
     }
     let bytes = seal(bytes);
@@ -608,7 +608,11 @@ fn packed_forest_visits_far_siblings_and_preserves_ordinal_and_bounds() -> Resul
     );
     Ok(())
 }
-fn commands(rows: &[(gix::ObjectId, &[u8])], caps: &[u8], budget: &CapacityBudget) -> CommandBatch {
+fn commands(
+    rows: &[(gix_hash::ObjectId, &[u8])],
+    caps: &[u8],
+    budget: &CapacityBudget,
+) -> CommandBatch {
     let mut input = Vec::new();
     for (index, (id, name)) in rows.iter().enumerate() {
         let mut command = format!("{} {} ", "0".repeat(40), id).into_bytes();
@@ -631,13 +635,13 @@ fn commands(rows: &[(gix::ObjectId, &[u8])], caps: &[u8], budget: &CapacityBudge
 
 #[derive(Default)]
 struct Old {
-    objects: BTreeMap<gix::ObjectId, (gix::objs::Kind, Vec<u8>)>,
+    objects: BTreeMap<gix_hash::ObjectId, (gix_object::Kind, Vec<u8>)>,
 }
 fn identity() -> SnapshotIdentity {
     SnapshotIdentity {
         source: b"fixture".to_vec(),
         generation: b"one".to_vec(),
-        object_hash: gix::hash::Kind::Sha1,
+        object_hash: gix_hash::Kind::Sha1,
     }
 }
 struct Provider {
@@ -648,19 +652,19 @@ impl VerifiedObjectProvider for Provider {
     fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }
-    fn header(&self, id: &gix::hash::oid, _: &Control) -> Result<Option<gix::objs::Header>> {
+    fn header(&self, id: &gix_hash::oid, _: &Control) -> Result<Option<gix_object::Header>> {
         Ok(self
             .old
             .objects
             .get(&id.to_owned())
-            .map(|(kind, bytes)| gix::objs::Header {
+            .map(|(kind, bytes)| gix_object::Header {
                 kind: *kind,
                 size: bytes.len() as u64,
             }))
     }
     fn object(
         &self,
-        id: &gix::hash::oid,
+        id: &gix_hash::oid,
         _: &Control,
         budget: &CapacityBudget,
         _: ReadLimits,
@@ -692,7 +696,7 @@ fn old_session(old: Old, budget: &CapacityBudget, control: &Control) -> Snapshot
 }
 struct NoRefs;
 impl git_rs_core::receive::RefSnapshot for NoRefs {
-    fn ref_oid(&self, _: &[u8]) -> Option<gix::ObjectId> {
+    fn ref_oid(&self, _: &[u8]) -> Option<gix_hash::ObjectId> {
         None
     }
 }
@@ -709,10 +713,10 @@ fn admitted_normalization_enumerates_physical_duplicates_and_keeps_its_charges()
         let budget = budget::Budget::new(capacity.clone()).unwrap();
         let prepared = vendor::Bundle::prepare_stream_admitted(
             &mut bytes.as_slice(),
-            gix::hash::Kind::Sha1,
+            gix_hash::Kind::Sha1,
             pack::options(limits()),
             &budget,
-            gix::zlib::Workspace::ZLIB_RS_0_6_8,
+            gix_zlib::Workspace::ZLIB_RS_0_6_8,
             &|_, _| Ok(None),
             &|| Ok(()),
         )
@@ -745,22 +749,22 @@ fn admitted_normalization_enumerates_physical_duplicates_and_keeps_its_charges()
 
 #[test]
 fn normalized_thin_forward_and_ofs_entries_have_exact_payloads() {
-    let abc = object_id(gix::objs::Kind::Blob, b"abc");
-    let abcd = object_id(gix::objs::Kind::Blob, b"abcd");
+    let abc = object_id(gix_object::Kind::Blob, b"abc");
+    let abcd = object_id(gix_object::Kind::Blob, b"abcd");
     for variant in ["thin", "forward", "ofs"] {
         let capacity = CapacityBudget::new(32 * 1024 * 1024);
         let budget = budget::Budget::new(capacity.clone()).unwrap();
         let bytes = delta_fixture(variant);
         let prepared = vendor::Bundle::prepare_stream_admitted(
             &mut bytes.as_slice(),
-            gix::hash::Kind::Sha1,
+            gix_hash::Kind::Sha1,
             pack::options(limits()),
             &budget,
-            gix::zlib::Workspace::ZLIB_RS_0_6_8,
+            gix_zlib::Workspace::ZLIB_RS_0_6_8,
             &|id, out| {
                 if variant == "thin" && id == abc.as_ref() {
-                    out[..3].copy_from_slice(b"abc");
-                    Ok(Some((gix::objs::Kind::Blob, 3)))
+                    out.extend_from_slice(b"abc")?;
+                    Ok(Some(gix_object::Kind::Blob))
                 } else {
                     Ok(None)
                 }
@@ -804,7 +808,7 @@ fn delta_fixture(variant: &str) -> Vec<u8> {
         append(
             &mut bytes,
             vendor::data::entry::Header::RefDelta {
-                base_id: object_id(gix::objs::Kind::Blob, b"abc"),
+                base_id: object_id(gix_object::Kind::Blob, b"abc"),
             },
             b"\x03\x04\x90\x03\x01d",
         );
@@ -836,8 +840,8 @@ fn native_strict_indexes_match_normalized_thin_forward_and_ofs_manifests() {
         );
         output.stdout
     }
-    let abc = object_id(gix::objs::Kind::Blob, b"abc");
-    let abcd = object_id(gix::objs::Kind::Blob, b"abcd");
+    let abc = object_id(gix_object::Kind::Blob, b"abc");
+    let abcd = object_id(gix_object::Kind::Blob, b"abcd");
     for variant in ["thin", "forward", "ofs"] {
         let files = Files::new();
         git(&files.root, &["init", "--bare", "--quiet"]);
@@ -846,14 +850,14 @@ fn native_strict_indexes_match_normalized_thin_forward_and_ofs_manifests() {
         let bytes = delta_fixture(variant);
         let prepared = vendor::Bundle::prepare_stream_admitted(
             &mut bytes.as_slice(),
-            gix::hash::Kind::Sha1,
+            gix_hash::Kind::Sha1,
             pack::options(limits()),
             &budget,
-            gix::zlib::Workspace::ZLIB_RS_0_6_8,
+            gix_zlib::Workspace::ZLIB_RS_0_6_8,
             &|id, out| {
                 if variant == "thin" && id == abc.as_ref() {
-                    out[..3].copy_from_slice(b"abc");
-                    Ok(Some((gix::objs::Kind::Blob, 3)))
+                    out.extend_from_slice(b"abc")?;
+                    Ok(Some(gix_object::Kind::Blob))
                 } else {
                     Ok(None)
                 }
@@ -915,10 +919,10 @@ fn combined_provider_rejects_unreachable_semantics_and_the_second_missing_tip() 
         let bytes = seal(bytes);
         let prepared = vendor::Bundle::prepare_stream_admitted(
             &mut bytes.as_slice(),
-            gix::hash::Kind::Sha1,
+            gix_hash::Kind::Sha1,
             pack::options(limits()),
             &budget,
-            gix::zlib::Workspace::ZLIB_RS_0_6_8,
+            gix_zlib::Workspace::ZLIB_RS_0_6_8,
             &|_, _| Ok(None),
             &|| Ok(()),
         )
@@ -933,9 +937,9 @@ fn combined_provider_rejects_unreachable_semantics_and_the_second_missing_tip() 
         };
         let session =
             SnapshotSession::open(combined, &identity, check, capacity.clone(), limits()).unwrap();
-        let abc = object_id(gix::objs::Kind::Blob, b"abc");
-        let missing = object_id(gix::objs::Kind::Blob, b"not physically present");
-        let rows: Vec<(gix::ObjectId, &[u8])> = if malformed {
+        let abc = object_id(gix_object::Kind::Blob, b"abc");
+        let missing = object_id(gix_object::Kind::Blob, b"not physically present");
+        let rows: Vec<(gix_hash::ObjectId, &[u8])> = if malformed {
             vec![(abc, b"refs/tags/one")]
         } else {
             vec![(abc, b"refs/tags/one"), (missing, b"refs/tags/two")]
@@ -963,18 +967,18 @@ fn combined_provider_accepts_the_complete_old_and_incoming_target_batch() {
     let bytes = seal(bytes);
     let prepared = vendor::Bundle::prepare_stream_admitted(
         &mut bytes.as_slice(),
-        gix::hash::Kind::Sha1,
+        gix_hash::Kind::Sha1,
         pack::options(limits()),
         &budget,
-        gix::zlib::Workspace::ZLIB_RS_0_6_8,
+        gix_zlib::Workspace::ZLIB_RS_0_6_8,
         &|_, _| Ok(None),
         &|| Ok(()),
     )
     .unwrap();
     let normalized = pack::Normalized::open(&prepared).unwrap();
-    let stored = object_id(gix::objs::Kind::Blob, b"stored");
+    let stored = object_id(gix_object::Kind::Blob, b"stored");
     let mut objects = BTreeMap::new();
-    objects.insert(stored, (gix::objs::Kind::Blob, b"stored".to_vec()));
+    objects.insert(stored, (gix_object::Kind::Blob, b"stored".to_vec()));
     let old = old_session(Old { objects }, &capacity, &check);
     let identity = identity();
     let combined = pack::Combined {
@@ -988,7 +992,7 @@ fn combined_provider_accepts_the_complete_old_and_incoming_target_batch() {
         &[
             (stored, b"refs/tags/stored"),
             (
-                object_id(gix::objs::Kind::Blob, b"abc"),
+                object_id(gix_object::Kind::Blob, b"abc"),
                 b"refs/tags/incoming",
             ),
         ],
@@ -1015,7 +1019,7 @@ fn combined_provider_accepts_the_complete_old_and_incoming_target_batch() {
 #[test]
 fn application_projection_retains_every_ordered_command_and_byte_until_drop() {
     let capacity = CapacityBudget::new(8 * 1024 * 1024);
-    let target = object_id(gix::objs::Kind::Blob, b"abc");
+    let target = object_id(gix_object::Kind::Blob, b"abc");
     let batch = commands(
         &[(target, b"refs/tags/z"), (target, b"refs/tags/\xff")],
         b"report-status",
@@ -1047,7 +1051,7 @@ fn application_projection_retains_every_ordered_command_and_byte_until_drop() {
 #[test]
 fn status_is_whole_batch_ordered_and_sideband_contains_the_nested_flush() {
     let capacity = CapacityBudget::new(8 * 1024 * 1024);
-    let id = object_id(gix::objs::Kind::Blob, b"abc");
+    let id = object_id(gix_object::Kind::Blob, b"abc");
     let names: &[&[u8]] = &[b"refs/tags/z", b"refs/tags/\xff"];
     let updates: Vec<_> = names
         .iter()
@@ -1307,8 +1311,8 @@ struct SshEvidence {
 }
 struct FixtureRefs(bool);
 impl git_rs_core::receive::RefSnapshot for FixtureRefs {
-    fn ref_oid(&self, name: &[u8]) -> Option<gix::ObjectId> {
-        (self.0 && name == b"refs/tags/one").then(|| object_id(gix::objs::Kind::Blob, b"abc"))
+    fn ref_oid(&self, name: &[u8]) -> Option<gix_hash::ObjectId> {
+        (self.0 && name == b"refs/tags/one").then(|| object_id(gix_object::Kind::Blob, b"abc"))
     }
 }
 impl CpuIoJob for OwnedSshFixture {

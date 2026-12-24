@@ -791,7 +791,6 @@ def main():
     parser.add_argument("--runtime-image", default=os.environ.get("GIT_RS_TEST_RUNTIME_IMAGE"))
     parser.add_argument("--runtime-fixture-image", default=os.environ.get("GIT_RS_TEST_RUNTIME_FIXTURE_IMAGE"))
     parser.add_argument("--revision", default=os.environ.get("GIT_RS_TEST_REVISION"))
-    parser.add_argument("--cluster-container", required=True)
     parser.add_argument("--fixture-dir", type=Path)
     args = parser.parse_args()
     require(args.provision and args.runtime_image and args.runtime_fixture_image and args.revision, "prebuilt supervised matrix inputs required")
@@ -808,7 +807,6 @@ def main():
                     runtime_fixture_image=args.runtime_fixture_image, revision=args.revision)
         f.results["config_sha256"] = hashlib.sha256(args.config.read_bytes()).hexdigest()
         try:
-            f.configure_maintenance(args.cluster_container)
             f.setup(True)
             Matrix(f, config).run()
         finally:

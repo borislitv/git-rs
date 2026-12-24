@@ -236,6 +236,28 @@ fn zero() -> ObjectId {
 }
 
 #[test]
+fn an_existing_tag_target_needs_one_verified_read_and_still_checks_type() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"target".to_vec());
+    for (name, valid) in [
+        (b"refs/tags/one".as_slice(), true),
+        (b"refs/heads/one".as_slice(), false),
+    ] {
+        let session = f.session(
+            std::slice::from_ref(&blob),
+            ReceiveLimits {
+                max_object_reads: 1,
+                ..ReceiveLimits::default()
+            },
+        );
+        let batch = f.batch(&command_bytes(&[(zero(), blob.id, name)], b""));
+        let result = session.run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[]));
+        assert_eq!(result.is_ok(), valid);
+    }
+    assert_eq!(f.budget.used(), 0);
+}
+
+#[test]
 fn a_deep_fast_forward_requires_exact_prior_closure_under_the_same_limits() {
     let tree = physical(Kind::Tree, []);
     let mut old = vec![tree.clone(), commit(tree.id, &[], 1)];
@@ -1008,6 +1030,35 @@ fn gitlinks_are_external_but_blob_edges_and_branch_targets_are_not() {
 }
 
 #[test]
+fn receive_rejects_repeated_or_continued_tag_fields_but_not_message_lines() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"payload".to_vec());
+    for (field, valid) in [
+        ("", true),
+        (" continuation\n", false),
+        ("tagger B <b@example.invalid> 2 +0000\n", false),
+        ("extension value\n", false),
+    ] {
+        let tag = physical(
+            Kind::Tag,
+            format!(
+                "object {}\ntype blob\ntag release\ntagger A <a@example.invalid> 1 +0000\n{field}\n continuation\nextension value\n",
+                blob.id
+            )
+            .into_bytes(),
+        );
+        let batch = f.batch(&command_bytes(
+            &[(zero(), tag.id, b"refs/tags/release")],
+            b"",
+        ));
+        let result = f
+            .session(&[blob.clone(), tag.clone()], ReceiveLimits::default())
+            .run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[tag]));
+        assert_eq!(result.is_ok(), valid, "extra header: {field:?}");
+    }
+}
+
+#[test]
 fn opaque_messages_folded_extensions_and_optional_tagger_do_not_scan_as_headers() {
     let f = Fixture::new();
     let tree = physical(Kind::Tree, Vec::new());
@@ -1028,6 +1079,48 @@ fn opaque_messages_folded_extensions_and_optional_tagger_do_not_scan_as_headers(
         .unwrap();
     assert_eq!(result.warnings().len(), 1);
     assert_eq!(result.warnings()[0].kind, WarningKind::MissingTagger);
+    assert_eq!(result.into_target_proofs().unwrap().warning_free(), [false]);
+}
+
+#[test]
+fn target_warnings_follow_shared_descendants_and_filename_context() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"[submodule \"x\"\npath = sub\n".to_vec());
+    let ordinary = gitmodules_tree(blob.id, b"file");
+    let config = gitmodules_tree(blob.id, b".gitmodules");
+    let other_config = gitmodules_tree(blob.id, b".GITMODULES");
+    let clean = commit(ordinary.id, &[], 1);
+    let warned = commit(config.id, &[clean.id], 2);
+    let descendant = commit(ordinary.id, &[warned.id], 3);
+    let batch = f.batch(&command_bytes(
+        &[
+            (zero(), warned.id, b"refs/heads/old"),
+            (zero(), clean.id, b"refs/heads/main"),
+            (zero(), descendant.id, b"refs/heads/child"),
+            (zero(), other_config.id, b"refs/tags/also-config"),
+            (zero(), blob.id, b"refs/tags/raw"),
+        ],
+        b"atomic",
+    ));
+    let objects = [
+        blob,
+        config,
+        ordinary,
+        clean,
+        warned,
+        other_config,
+        descendant,
+    ];
+    let result = f
+        .session(&objects, ReceiveLimits::default())
+        .run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&objects))
+        .unwrap();
+    assert_eq!(result.warnings().len(), 1);
+    assert_eq!(result.warnings()[0].kind, WarningKind::GitmodulesParse);
+    assert_eq!(
+        result.into_target_proofs().unwrap().warning_free(),
+        [false, true, false, false, true]
+    );
 }
 
 #[test]

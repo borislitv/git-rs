@@ -70,8 +70,8 @@ impl WorkSet {
 
     pub(crate) fn object(
         &self,
-        id: gix::ObjectId,
-        kind: gix::objs::Kind,
+        id: gix_hash::ObjectId,
+        kind: gix_object::Kind,
         limits: ReadLimits,
         control: &Control,
     ) -> Result<Option<Object>> {
@@ -548,13 +548,13 @@ mod tests {
         let limits = resources.read_limits(&BlameOptions::default());
         let budget = CapacityBudget::new(8 * 1024 * 1024);
         let control = Control::new(Instant::now() + Duration::from_secs(5));
-        let id = gix::ObjectId::from_hex(b"ce013625030ba8dba906f756967f9e9ca394464a").unwrap();
+        let id = gix_hash::ObjectId::from_hex(b"ce013625030ba8dba906f756967f9e9ca394464a").unwrap();
         let mut batch = BatchSnapshot::new(budget.clone()).unwrap();
         batch
             .insert(
                 UnitKey::Object {
                     oid: id,
-                    kind: gix::objs::Kind::Blob,
+                    kind: gix_object::Kind::Blob,
                 },
                 b"hello\n",
                 &control,
@@ -564,7 +564,7 @@ mod tests {
             .attach(resources, limits, &budget)
             .unwrap();
         let object = work
-            .object(id, gix::objs::Kind::Blob, limits, &control)
+            .object(id, gix_object::Kind::Blob, limits, &control)
             .unwrap()
             .unwrap();
         assert_eq!(object.data.as_slice(), b"hello\n");
@@ -582,7 +582,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(
-                work.object(id, gix::objs::Kind::Blob, tighter, &control)
+                work.object(id, gix_object::Kind::Blob, tighter, &control)
                     .unwrap()
                     .is_none(),
                 "field {field} cannot be proven from decoded bytes"
@@ -624,8 +624,8 @@ mod tests {
             options: options.options,
         };
         let key = MappingKey {
-            before: gix::ObjectId::from([1; 20]),
-            after: gix::ObjectId::from([2; 20]),
+            before: gix_hash::ObjectId::from([1; 20]),
+            after: gix_hash::ObjectId::from([2; 20]),
             algorithm: Algorithm::Myers,
             tuning: 0,
             producer: options.producer,

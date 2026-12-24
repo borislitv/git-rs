@@ -146,18 +146,18 @@ def certificate(base):
 
 
 def install_application(app, helm, values, values_path):
-    # Exercise the real bootstrap hook before admitting the second mesh replica.
+    # Complete the migration Job before admitting the second mesh replica.
     # The final two-replica dataplane and all negative controls are unchanged.
     assert values["replicaCount"] == 2
     values["replicaCount"] = 1
     values_path.write_text(yaml.safe_dump(values))
     command([*helm, "install", "smoke", ROOT / "charts/git-rs", "-n", APP,
-             "-f", values_path, "--wait", "--timeout", "120s"])
-    version = app.kubectl("exec", "deployment/postgres", "--", "psql", "-X", "-qAt", "-U", "git_rs",
+             "-f", values_path, "--wait", "--wait-for-jobs", "--timeout", "120s"])
+    schema = app.kubectl("exec", "deployment/postgres", "--", "psql", "-X", "-qAt", "-U", "git_rs",
                          "-d", "git_rs", "-v", "ON_ERROR_STOP=1", "-c",
-                         "SELECT version FROM git_rs.schema_version").stdout.strip()
-    assert version == b"3", "bootstrap schema before enabling both mesh replicas"
-    app.kubectl("wait", "--for=delete", "pod", "-l", "job-name=backend-migrate", "--timeout=60s")
+                         "SELECT version, to_regclass('git_rs.receive_tip_catalog') IS NOT NULL "
+                         "AND to_regclass('git_rs.full_object_catalog') IS NOT NULL FROM git_rs.schema_version").stdout.strip()
+    assert schema == b"3|t", "bootstrap schema before enabling both mesh replicas"
     values["replicaCount"] = 2
     values["migration"]["enabled"] = False
     values_path.write_text(yaml.safe_dump(values))

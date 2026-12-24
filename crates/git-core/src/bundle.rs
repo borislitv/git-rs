@@ -5,7 +5,6 @@ use crate::{
     CapacityBuffer, MAX_REF_BYTES, MAX_REFS, SnapshotSession, VerifiedObjectProvider,
     objects::{Result, invalid},
     storage::ChargedVec,
-    write_pack::PackWriteLimits,
 };
 use gix_hash::ObjectId;
 use std::io::{Read, Write};
@@ -123,12 +122,12 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             self.control.check()?;
             output.write_all(chunk)?;
         }
-        let pack = self.write_pack(&selection, output, PackWriteLimits::default())?;
+        let pack = self.write_transfer(&selection, output)?;
         Ok(BundleManifest {
             header,
             pack_hash: pack.pack_hash,
             pack_bytes: pack.pack_bytes,
-            object_count: u32::try_from(pack.object_count())?,
+            object_count: u32::try_from(selection.len())?,
             control: self.control.clone(),
         })
     }

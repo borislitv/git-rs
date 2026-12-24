@@ -43,6 +43,7 @@ pub mod wire;
 /// Error/queue-discard cleanup may run Barrier's existing separate five-second
 /// metadata-only Drop under the actual work permit; acquisition never runs there.
 struct Source {
+    tips: std::collections::BTreeSet<Oid>,
     held: Arc<HeldSource>,
     store: Store,
     cache: Arc<crate::cache::Cache>,
@@ -83,12 +84,25 @@ impl<'cpu> ReceiveSession<'cpu> {
             auth::principal(principal)?;
             operation.check()?;
             io.control().check()?;
-            let held =
-                HeldSource::acquire(slug, principal, true, operation.clone(), admitted.budget())?;
+            let (held, tips) =
+                metrics::measure(Metric::Phase(Phase::Snapshot), || -> Result<_> {
+                    let capacity = admitted.budget().reservation(SOURCE_METADATA_BYTES)?;
+                    let (snapshot, lease, tips) = metadata::receive_snapshot(slug, principal)?;
+                    let held = HeldSource::held(
+                        snapshot,
+                        lease,
+                        principal,
+                        false,
+                        operation.clone(),
+                        capacity,
+                    )?;
+                    Ok((held, tips))
+                })?;
             let operation_id = crate::scratch::identifier()?;
             operation.check()?;
             io.control().check()?;
             Ok(Source {
+                tips,
                 held,
                 store: engine.store.clone(),
                 cache: engine.cache.clone(),
@@ -295,15 +309,15 @@ fn noop(
 struct ValidatedPack {
     pack: Option<PackBytes>,
     fast_forward: Vec<bool>,
-    closed_entries: Option<usize>,
+    evidence: metadata::ReceiveEvidence,
     _capacity: CapacityReservation,
 }
 
 enum PackBytes {
     Normalized {
         hash: String,
-        pack: gix::odb::pack::memory::OwnedBuffer<u8>,
-        index: gix::odb::pack::memory::OwnedBuffer<u8>,
+        pack: gix_pack::memory::OwnedBuffer<u8>,
+        index: gix_pack::memory::OwnedBuffer<u8>,
     },
     Bootstrap {
         hash: String,
@@ -486,7 +500,7 @@ impl CommandProjection {
     }
 }
 
-fn oid(id: gix::ObjectId) -> Result<Oid> {
+fn oid(id: gix_hash::ObjectId) -> Result<Oid> {
     Ok(Oid(id
         .as_slice()
         .try_into()
@@ -494,14 +508,31 @@ fn oid(id: gix::ObjectId) -> Result<Oid> {
 }
 
 impl RefSnapshot for Snapshot {
-    fn ref_oid(&self, name: &[u8]) -> Option<gix::ObjectId> {
-        self.refs.get(name).map(|oid| gix::ObjectId::from(oid.0))
+    fn ref_oid(&self, name: &[u8]) -> Option<gix_hash::ObjectId> {
+        self.refs
+            .get(name)
+            .map(|oid| gix_hash::ObjectId::from(oid.0))
     }
 }
 
 struct ReceiveHistory<'a> {
     old: &'a SnapshotSession<RangePackSet<RangeStore>>,
     packs: std::collections::BTreeSet<usize>,
+    tips: &'a std::collections::BTreeSet<Oid>,
+}
+
+impl ReceiveHistory<'_> {
+    fn proven_target(&self, id: &gix_hash::oid) -> Result<bool> {
+        Ok(!self.tips.is_empty() && self.tips.contains(&oid(id.to_owned())?))
+    }
+
+    fn in_bootstrap(&self, id: &gix_hash::oid) -> Result<bool> {
+        if self.packs.is_empty() {
+            return Ok(false);
+        }
+        self.old
+            .in_authenticated_packs(id, self.packs.iter().copied())
+    }
 }
 
 impl PriorClosure for ReceiveHistory<'_> {
@@ -509,12 +540,22 @@ impl PriorClosure for ReceiveHistory<'_> {
         self.old.identity()
     }
 
-    fn contains(&self, id: &gix::hash::oid) -> Result<bool> {
-        if self.packs.is_empty() {
-            return Ok(false);
+    fn contains(&self, id: &gix_hash::oid) -> Result<bool> {
+        if self.proven_target(id)? {
+            // The combined provider might have served an incoming duplicate.
+            // Require the boundary to exist in the held, authenticated source.
+            return self.old.in_authenticated_pack(id, |_| true);
         }
-        self.old
-            .in_authenticated_packs(id, self.packs.iter().copied())
+        self.in_bootstrap(id)
+    }
+
+    fn contains_leaf(&self, id: &gix_hash::oid) -> Result<bool> {
+        // The walk has verified the leaf bytes, type and filename context.
+        // Exempt a proven leaf from the new-object count only if the held
+        // index also contains it (the bytes may be an incoming duplicate).
+        // There are no descendants to skip, so no whole-pack scan is needed.
+        Ok(self.in_bootstrap(id)?
+            || (self.proven_target(id)? && self.old.pack_location(id)?.is_some()))
     }
 }
 
@@ -545,27 +586,15 @@ fn validate(
         limits,
     )?;
     let budget = Arc::new(budget::Budget::new(capacity.clone())?);
-    let resolve = |id: &gix::hash::oid, out: &mut [u8]| {
+    let resolve = |id: &gix_hash::oid, out: &mut gix_pack::data::decode::entry::BaseOutput<'_>| {
         let Some(object) = old
             .verified_object(id)
-            .map_err(gix::error::Error::from_boxed)?
+            .map_err(gix_error::Error::from_boxed)?
         else {
             return Ok(None);
         };
-        if object.as_slice().len() > out.len() {
-            return Err(gix::error::allocation_limit(
-                "external receive base exceeds decoder capacity",
-            )
-            .into());
-        }
-        for (destination, source) in out
-            .chunks_mut(32 * 1024)
-            .zip(object.as_slice().chunks(32 * 1024))
-        {
-            vendor_check(control)?;
-            destination[..source.len()].copy_from_slice(source);
-        }
-        Ok(Some((object.header().kind, object.as_slice().len())))
+        out.extend_from_slice(object.as_slice())?;
+        Ok(Some(object.header().kind))
     };
     let outcome = metrics::measure(Metric::Phase(Phase::ReceivePackPrepare), || {
         pack::prepare(
@@ -592,13 +621,26 @@ fn validate(
         capacity.clone(),
         limits,
     )?;
-    let history = ReceiveHistory {
-        old: &old,
-        packs: metadata::receive_closed_packs(&session.snapshot)?,
+    // Both transports have checked their delete-only framing. There are no
+    // incoming objects or new roots, but normal validation and SQL CAS apply.
+    let delete_only = commands.delete_only();
+    let history = if delete_only {
+        None
+    } else {
+        Some(ReceiveHistory {
+            old: &old,
+            packs: metadata::receive_closed_packs(&session.snapshot)?,
+            tips: &session.tips,
+        })
     };
     let validated = metrics::measure(Metric::Phase(Phase::Graph), || {
         git_rs_core::receive::ReceiveSession::new(snapshot, ReceiveLimits::default())?
-            .run_with_prior_closure(commands, &session.snapshot, &mut entries, Some(&history))
+            .run_with_prior_closure(
+                commands,
+                &session.snapshot,
+                &mut entries,
+                history.as_ref().map(|prior| prior as &dyn PriorClosure),
+            )
     })?;
     validated.check()?;
     projection.check(validated.commands(), control)?;
@@ -609,7 +651,9 @@ fn validate(
     fast_forward.extend_from_slice(validated.fast_forward());
     let incoming = validated.incoming_objects();
     validated.check()?;
-    drop(validated);
+    let targets = validated
+        .into_target_proofs()
+        .ok_or_else(|| invalid("missing receive target evidence"))?;
     drop(normalized);
     let pack = if incoming == 0 {
         None
@@ -622,19 +666,27 @@ fn validate(
             index: outcome.index.into_owned(budget.clone())?,
         })
     };
+    let evidence = if delete_only {
+        metadata::ReceiveEvidence::None
+    } else {
+        ff_capacity.resize(fast_forward.capacity() + std::mem::size_of_val(&targets))?;
+        metadata::ReceiveEvidence::Normalized {
+            targets: Box::new(targets),
+        }
+    };
     control.check()?;
     Ok(ValidatedPack {
         pack,
         fast_forward,
-        closed_entries: None,
+        evidence,
         _capacity: ff_capacity,
     })
 }
 
-fn vendor_check(control: &Control) -> gix::error::Result {
+fn vendor_check(control: &Control) -> gix_error::Result {
     control
         .check()
-        .map_err(|error| gix::error::Error::from_boxed(Box::new(error)))
+        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
 }
 
 /// A confirmed success and a rejected/unknown publication are disjoint. A later
@@ -728,7 +780,7 @@ pub fn publish(prepared: Completed<Prepared>, store: &Store) -> Receipt {
                 prepared.commands.updates(),
                 &files.fast_forward,
                 &packs,
-                files.closed_entries,
+                &files.evidence,
             )
         })?;
         stage.complete();

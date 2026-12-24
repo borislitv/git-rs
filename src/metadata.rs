@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 #[path = "metadata_warm.rs"]
 pub(crate) mod warm;
 
-// Bump when the semantics needed to reuse a whole bootstrap closure change.
+// Bump when the semantics of bootstrap or ordinary receive closure change.
 const RECEIVE_CLOSURE_VALIDATOR: u32 = 1;
 
 #[derive(Clone, Debug)]
@@ -221,10 +221,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
     if sql("SELECT to_regnamespace('git_rs') IS NULL;")?.trim() == "t" {
         migrate()?;
     }
-    source_initialized()?;
-    if sql("SELECT to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL;")?.trim() != "t" {
-        return Err(invalid("run git-rs migrate before configuring repository discovery"));
-    }
+    require_repository_warmer()?;
     // Sharing the application login is explicit and needs no grants. Discovery
     // still requires repository access for the configured Git principal.
     let Some(role) = role else {
@@ -257,9 +254,68 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
     Ok(())
 }
 
-pub fn source_initialized() -> Result<()> {
-    if sql("SELECT version FROM git_rs.schema_version WHERE to_regclass('git_rs.warm_repositories') IS NOT NULL;")?.trim() != "3" {
-        return Err(invalid("source schema is not initialized for repository warming"));
+// Layout 3 predates receive proofs and partial compaction. Check the singleton
+// and exact catalog names/signatures, never scan repository data or execute a
+// mutating function to determine readiness. Warming and derived storage are
+// independent of the ability to serve and maintain the source.
+pub const SOURCE_READY_SQL: &str = "
+    SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean
+       AND (SELECT count(*)=1 AND min(version)=3 FROM git_rs.schema_version)
+       AND NOT EXISTS (
+           SELECT FROM unnest(ARRAY[
+               'repositories','repository_leases','permissions','refs','packs',
+               'operations','ref_updates','staged_objects','retired_objects',
+               'maintenance_leadership','maintenance_jobs','maintenance_job_results',
+               'maintenance_operations','maintenance_scanner','maintenance_upload_scans',
+               'receive_closed_packs','receive_closed_catalog','receive_tip_catalog','receive_tips',
+               'full_object_packs','full_object_catalog',
+               'self_contained_delta_packs','self_contained_delta_catalog'
+           ]) AS required(name) WHERE to_regclass('git_rs.' || name) IS NULL
+       )
+       AND NOT EXISTS (
+           SELECT FROM unnest(ARRAY[
+               'ref_write_levels(uuid,text,bytea[])',
+               'publish(uuid,uuid,text,bytea,bigint,uuid,bytea[],bytea[],bytea[],boolean[])',
+               'receive_prepare_tips(uuid,bigint)',
+               'receive_record_tips(uuid,uuid,bigint,integer,boolean[])',
+               'receive_carry_tips(uuid,bigint,bytea,bytea)',
+               'record_full_pack(uuid,uuid,text)',
+               'maintenance_manifest_entry(text,text,text,text,text,bigint,bigint)',
+               'maintenance_catalog_manifest(uuid)',
+               'maintenance_swap_group(text,uuid,bigint,uuid,uuid,bigint,uuid,bigint,bigint,bytea,bytea,text,text,text,text,text,bigint,bigint,text[],boolean)',
+               'maintenance_inspect(text,uuid,bigint,uuid,uuid,bigint,uuid,bigint,bigint,bytea,integer)',
+               'maintenance_confirm(uuid,uuid,bigint,bigint,bigint,bigint,bytea,bytea)',
+               'maintenance_enqueue(uuid,text,text,bytea,integer,integer)',
+               'maintenance_scan(text,uuid,bigint,integer,integer,integer)',
+               'maintenance_acquire(text,uuid,integer)',
+               'maintenance_renew(text,uuid,bigint,integer)',
+               'maintenance_release(text,uuid,bigint)',
+               'maintenance_assert_leader(text,uuid,bigint)',
+               'maintenance_claim(text,uuid,bigint,uuid,integer)',
+               'maintenance_assert_job(text,uuid,bigint,uuid,uuid,bigint)',
+               'maintenance_heartbeat(text,uuid,bigint,uuid,uuid,bigint,integer)',
+               'maintenance_finish(text,uuid,bigint,uuid,uuid,bigint,text,text,text,integer)',
+               'maintenance_confirm_finish(uuid,uuid,bigint,bigint,text,text,text)',
+               'maintenance_leadership_identity()','maintenance_protect_key()',
+               'maintenance_retirement()','maintenance_compact_enqueue()','maintenance_journal_identity()'
+           ]) AS required(signature) WHERE to_regprocedure('git_rs.' || signature) IS NULL
+       )";
+
+pub fn source_initialized() -> Result<bool> {
+    Ok(sql(SOURCE_READY_SQL)?.trim() == "t")
+}
+
+pub fn require_repository_warmer() -> Result<()> {
+    const DISCOVERY_SQL: &str = "
+        SELECT to_regclass('git_rs.warm_repositories') IS NOT NULL
+           AND to_regclass('git_rs.warm_progress') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL";
+    if !source_initialized()? || sql(DISCOVERY_SQL)?.trim() != "t" {
+        return Err(invalid(
+            "run git-rs migrate on the writable primary before configuring repository discovery",
+        ));
     }
     Ok(())
 }
@@ -290,21 +346,52 @@ pub fn snapshot(slug: &str, principal: &str, write: bool) -> Result<Snapshot> {
     auth::principal(principal)?;
     read_snapshot(
         &[(
-            &snapshot_query(slug, principal, write, None),
+            &snapshot_query(slug, principal, write, None, false),
             Some(Stage::CatalogRead),
         )],
         None,
         &mut None,
+        None,
     )?
     .ok_or_else(|| invalid("repository unavailable"))
 }
 
-fn snapshot_query(slug: &str, principal: &str, write: bool, lease: Option<&str>) -> String {
+fn snapshot_query(
+    slug: &str,
+    principal: &str,
+    write: bool,
+    lease: Option<&str>,
+    receive: bool,
+) -> String {
     let guard = lease.map(|id| format!(" AND EXISTS(SELECT 1 FROM repository_leases WHERE id={}::uuid AND repo_id=r.id AND NOT exclusive AND expires_at > clock_timestamp())", text(id))).unwrap_or_default();
     let authorized = authorized_repository(slug, principal, write);
     let repo = format!("(SELECT id FROM repositories r WHERE {authorized}{guard})");
+    let mut contents = snapshot_contents(&repo);
+    if receive {
+        // A concurrent append can legitimately advance both generation and
+        // manifest while the client is still sending its pack. Capture the
+        // proof rows with their exact source, before releasing the snapshot.
+        contents.push_str(&format!(
+            "SELECT 'tip',encode(c.manifest,'hex'),encode(t.oid,'hex') FROM receive_tips t \
+             JOIN repositories r ON r.id=t.repo_id AND t.generation<=r.generation \
+             JOIN receive_tip_catalog c ON c.repo_id=t.repo_id AND c.storage_epoch=r.storage_epoch \
+             JOIN operations o ON o.id=t.operation_id AND o.repo_id=t.repo_id AND o.generation=t.generation \
+             JOIN ref_updates u ON u.operation_id=o.id AND u.ordinal=t.ordinal AND u.new_oid=t.oid \
+             WHERE t.repo_id={repo} AND t.validator={RECEIVE_CLOSURE_VALIDATOR} \
+             ORDER BY t.generation DESC,t.oid LIMIT {};",
+            git_rs_core::MAX_REFS + 4096
+        ));
+    }
     format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash; COMMIT;"
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE {authorized}{guard}; {contents} COMMIT;"
+    )
+}
+
+// Lookup takes the first physical copy of an object. Preserve the database's
+// original order for serving and use that same order to plan replacements.
+fn snapshot_contents(repo: &str) -> String {
+    format!(
+        "SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash;"
     )
 }
 
@@ -321,6 +408,7 @@ fn read_snapshot(
     queries: &[(&str, Option<Stage>)],
     lease_id: Option<&str>,
     lease: &mut Option<Barrier>,
+    mut tips: Option<&mut BTreeSet<Oid>>,
 ) -> Result<Option<Snapshot>> {
     // Charge encoded row bytes plus conservative per-entry allocation overhead
     // (owned strings, Vec growth, BTree nodes). Reserve fixed header/root space.
@@ -338,6 +426,7 @@ fn read_snapshot(
     }
     let mut allocated = 4096usize;
     let mut snapshot = None;
+    let mut manifest = None;
     snapshot_rows(queries, |line| {
         if let Some(repo) = line.strip_prefix("lease\t") {
             let id = lease_id.ok_or_else(|| invalid("unexpected repository lease"))?;
@@ -376,6 +465,23 @@ fn read_snapshot(
             return Err(invalid("repository unavailable"));
         };
         match fields.as_slice() {
+            ["tip", digest, oid] => {
+                let tips = tips
+                    .as_deref_mut()
+                    .ok_or_else(|| invalid("unexpected receive tip"))?;
+                // Optional evidence comes last. An unusually small metadata
+                // allowance can force a bounded walk, never an unchecked hit.
+                let next = allocated.saturating_add(line.len() + 128);
+                if next <= limit && !snapshot.packs.is_empty() {
+                    if manifest.is_none() {
+                        manifest = Some(catalog_manifest(&snapshot.packs)?);
+                    }
+                    if manifest.as_deref() == Some(*digest) {
+                        allocated = next;
+                        tips.insert(Oid::parse(oid.as_bytes())?);
+                    }
+                }
+            }
             ["ref", name, oid] => {
                 snapshot
                     .refs
@@ -411,7 +517,17 @@ fn read_snapshot(
 /// large snapshot. A streamed hold is cleaned up if the later read/COMMIT fails.
 pub fn leased_snapshot(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
     auth::principal(principal)?;
-    acquire_lease(slug, principal, write)
+    acquire_lease(slug, principal, write, None)
+}
+
+pub(crate) fn receive_snapshot(
+    slug: &str,
+    principal: &str,
+) -> Result<(Snapshot, Barrier, BTreeSet<Oid>)> {
+    auth::principal(principal)?;
+    let mut tips = BTreeSet::new();
+    let (snapshot, lease) = acquire_lease(slug, principal, true, Some(&mut tips))?;
+    Ok((snapshot, lease, tips))
 }
 
 pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
@@ -423,25 +539,32 @@ pub(crate) fn anonymous_allowed(slug: &str) -> Result<bool> {
 }
 
 pub(crate) fn anonymous_snapshot(slug: &str) -> Result<(Snapshot, Barrier)> {
-    acquire_lease(slug, crate::access::ANONYMOUS, false)
+    acquire_lease(slug, crate::access::ANONYMOUS, false, None)
 }
 
-fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, Barrier)> {
+fn acquire_lease(
+    slug: &str,
+    principal: &str,
+    write: bool,
+    mut tips: Option<&mut BTreeSet<Oid>>,
+) -> Result<(Snapshot, Barrier)> {
     auth::repository(slug)?;
     let remaining = process::remaining()?;
     let lifetime = lease_seconds(remaining)?;
     let deadline = Instant::now() + remaining.min(Duration::from_secs(5));
     let id = scratch::identifier()?;
     let authorized = authorized_repository(slug, principal, write);
+    // Direct clients can bypass /readyz. Check the same source contract in
+    // the lease transaction, after authentication and without another round trip.
     let query = format!(
-        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
+        "BEGIN; DO $body$ DECLARE repo uuid; BEGIN SELECT r.id INTO STRICT repo FROM repositories r WHERE {authorized} AND ({SOURCE_READY_SQL}) FOR UPDATE; DELETE FROM repository_leases WHERE repo_id=repo AND expires_at <= clock_timestamp(); END $body$; INSERT INTO repository_leases SELECT {}::uuid,r.id,false,clock_timestamp()+interval '{lifetime} seconds' FROM repositories r WHERE r.slug={} AND NOT EXISTS(SELECT 1 FROM repository_leases WHERE repo_id=r.id AND exclusive); SELECT 'lease',repo_id FROM repository_leases WHERE id={}::uuid; COMMIT;",
         text(&id),
         text(slug),
         text(&id)
     );
     // A separate protocol message confirms/flushes the lease before a later
     // catalog read can block. Both messages use the same checked-out connection.
-    let catalog = snapshot_query(slug, principal, write, Some(&id));
+    let catalog = snapshot_query(slug, principal, write, Some(&id), tips.is_some());
     loop {
         let mut lease = None;
         let snapshot = read_snapshot(
@@ -451,6 +574,7 @@ fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, 
             ],
             Some(&id),
             &mut lease,
+            tips.as_deref_mut(),
         )?;
         if let Some(lease) = lease {
             let snapshot = snapshot.ok_or_else(|| invalid("repository unavailable"))?;
@@ -470,16 +594,17 @@ fn acquire_lease(slug: &str, principal: &str, write: bool) -> Result<(Snapshot, 
 
 /// A maintenance caller already owns the fenced job and this committed source
 /// hold. Do not manufacture an ACL principal or a new, unfenced serving route.
-pub(crate) fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> {
+pub fn held_snapshot(repo_id: &str, lease: &Barrier) -> Result<Snapshot> {
     let repo = format!(
         "(SELECT r.id FROM repositories r WHERE r.id={}::uuid AND EXISTS(SELECT 1 FROM repository_leases l WHERE l.id={}::uuid AND l.repo_id=r.id AND NOT l.exclusive AND l.expires_at>clock_timestamp()))",
         text(repo_id),
-        text(&lease.id)
+        text(lease.ordinary_id(repo_id)?)
     );
     let query = format!(
-        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; SELECT 'ref',encode(name,'hex'),encode(oid,'hex') FROM refs WHERE repo_id={repo} ORDER BY name; SELECT 'pack',native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size FROM packs WHERE repo_id={repo} ORDER BY native_hash COLLATE \"C\"; COMMIT;"
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 'repo',r.id,r.generation,encode(r.default_ref,'hex'),r.storage_epoch FROM repositories r WHERE r.id={repo}; {} COMMIT;",
+        snapshot_contents(&repo)
     );
-    read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None)?
+    read_snapshot(&[(&query, Some(Stage::CatalogRead))], None, &mut None, None)?
         .ok_or_else(|| invalid("held maintenance source unavailable"))
 }
 
@@ -501,12 +626,22 @@ pub fn publish(
         commands,
         fast_forward,
         packs,
-        None,
+        &ReceiveEvidence::None,
     )
 }
 
-/// Only receive supplies the entry count, after the exact self-contained pack's
-/// physical inventory and complete typed closure both succeeded.
+/// Only the receive validator supplies evidence. An ordinary pack contains
+/// full entries, but its typed closure can span multiple immutable packs.
+pub(crate) enum ReceiveEvidence {
+    None,
+    Normalized {
+        targets: Box<git_rs_core::receive::TargetProofs>,
+    },
+    Bootstrap {
+        entries: usize,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_receive(
     snapshot: &Snapshot,
@@ -516,9 +651,9 @@ pub(crate) fn publish_receive(
     commands: &[Update],
     fast_forward: &[bool],
     packs: &[Pack],
-    closed_entries: Option<usize>,
+    evidence: &ReceiveEvidence,
 ) -> Result<u64> {
-    if closed_entries.is_some() && packs.len() != 1 {
+    if matches!(evidence, ReceiveEvidence::Bootstrap { .. }) && packs.len() != 1 {
         return Err(invalid(
             "receive closure requires exactly one validated pack",
         ));
@@ -559,20 +694,32 @@ pub(crate) fn publish_receive(
         &mut transaction,
         commands.iter().map(|c| c.new.0.as_slice()),
     )?;
-    transaction.push_str(",ARRAY[");
-    for (index, value) in fast_forward.iter().enumerate() {
-        if index != 0 {
-            transaction.push(',');
-        }
-        transaction.push_str(if *value { "true" } else { "false" });
-    }
-    transaction.push_str("]::boolean[]);");
+    transaction.push(',');
+    append_bool_array(&mut transaction, fast_forward);
+    transaction.push_str(");");
     let call_end = transaction.len();
+    if matches!(evidence, ReceiveEvidence::Normalized { .. }) {
+        write!(
+            transaction,
+            "SELECT receive_prepare_tips({}::uuid,{});",
+            text(&snapshot.id),
+            snapshot.storage_epoch
+        )?;
+    }
     for pack in packs {
         transaction.push_str(&format!(
             "INSERT INTO packs(repo_id,operation_id,native_hash,pack_key,idx_key,pack_digest,idx_digest,pack_size,idx_size,generation) VALUES({}::uuid,{}::uuid,{},{},{},{},{},{},{},(SELECT generation FROM repositories WHERE id={}::uuid)) ON CONFLICT(repo_id,native_hash) DO NOTHING;",
              text(&snapshot.id), text(operation), text(&pack.hash), text(&pack.pack_key), text(&pack.idx_key), text(&pack.pack_digest), text(&pack.idx_digest), pack.pack_size, pack.idx_size, text(&snapshot.id)));
-        if let Some(entries) = closed_entries {
+        if matches!(evidence, ReceiveEvidence::Normalized { .. }) {
+            write!(
+                transaction,
+                "SELECT record_full_pack({}::uuid,{}::uuid,{});",
+                text(&snapshot.id),
+                text(operation),
+                text(&pack.pack_key)
+            )?;
+        }
+        if let ReceiveEvidence::Bootstrap { entries } = evidence {
             // Never certify a different catalog row that won a native-hash
             // conflict, even if this request fully validated its own input.
             write!(
@@ -597,6 +744,20 @@ pub(crate) fn publish_receive(
                 pack.idx_size,
             )?;
         }
+    }
+    if let ReceiveEvidence::Normalized { targets } = evidence {
+        if targets.warning_free().len() != commands.len() {
+            return Err(invalid("receive target evidence length mismatch"));
+        }
+        write!(
+            transaction,
+            "SELECT receive_record_tips({}::uuid,{}::uuid,{},{RECEIVE_CLOSURE_VALIDATOR},",
+            text(&snapshot.id),
+            text(operation),
+            snapshot.storage_epoch
+        )?;
+        append_bool_array(&mut transaction, targets.warning_free());
+        transaction.push_str(");");
     }
     transaction.push_str(&format!(
         "DELETE FROM staged_objects s USING packs p WHERE s.repo_id=p.repo_id AND s.repo_id={}::uuid AND (s.object_key=p.pack_key OR s.object_key=p.idx_key); \
@@ -624,6 +785,34 @@ pub(crate) fn publish_receive(
             Ok(confirmed.trim().parse()?)
         }
     }
+}
+
+/// Match maintenance_catalog_manifest's bytewise order without changing
+/// the physical ordinals used for reads and duplicate selection.
+pub(crate) fn catalog_manifest<'a>(packs: impl IntoIterator<Item = &'a Pack>) -> Result<String> {
+    let mut packs: Vec<_> = packs.into_iter().collect();
+    packs.sort_unstable_by_key(|p| &p.hash);
+    if packs.windows(2).any(|pair| pair[0].hash == pair[1].hash) {
+        return Err(invalid("duplicate native hash in catalog manifest"));
+    }
+    let mut hash = openssl::sha::Sha256::new();
+    hash.update(b"git-rs/catalog/v1\0");
+    hash.update(&(packs.len() as u64).to_be_bytes());
+    for pack in packs {
+        for field in [
+            &pack.hash,
+            &pack.pack_key,
+            &pack.idx_key,
+            &pack.pack_digest,
+            &pack.idx_digest,
+        ] {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(&pack.pack_size.to_be_bytes());
+        hash.update(&pack.idx_size.to_be_bytes());
+    }
+    Ok(hex(&hash.finish()))
 }
 
 /// The marker and exact current pack/operation tuple must match; identity is
@@ -665,6 +854,17 @@ pub(crate) fn receive_closed_packs(snapshot: &Snapshot) -> Result<BTreeSet<usize
         }
     }
     Ok(complete)
+}
+
+fn append_bool_array(output: &mut String, values: &[bool]) {
+    output.push_str("ARRAY[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        output.push_str(if *value { "true" } else { "false" });
+    }
+    output.push_str("]::boolean[]");
 }
 
 fn append_bytes(output: &mut String, value: &[u8]) -> std::fmt::Result {

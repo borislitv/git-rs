@@ -84,10 +84,10 @@ pub(super) fn run_http(
         let CommandSection::Commands(batch) = &section else {
             return Err(invalid("unexpected input after HTTP no-op"));
         };
-        const HEADER: usize = gix::odb::pack::data::header::SIZE;
+        const HEADER: usize = gix_pack::data::header::SIZE;
         let mut header = [0; HEADER];
         body.read_exact(&mut header)?;
-        let (_, count) = gix::odb::pack::data::header::decode(&header)?;
+        let (_, count) = gix_pack::data::header::decode(&header)?;
         if count as usize > profile.limits().1.max_incoming_objects {
             return Err(invalid("large receive pack count exceeds profile"));
         }
@@ -299,7 +299,11 @@ fn validate(
     }
     // Reuse must not erase historical semantic warnings. Packs from earlier
     // releases or packs that produced warnings remain on the bounded walk.
-    let closed_entries = validated.warnings().is_empty().then_some(count);
+    let evidence = if validated.warnings().is_empty() {
+        crate::metadata::ReceiveEvidence::Bootstrap { entries: count }
+    } else {
+        crate::metadata::ReceiveEvidence::None
+    };
     let mut ff_capacity = capacity.reservation(validated.fast_forward().len())?;
     let mut fast_forward = Vec::new();
     fast_forward.try_reserve_exact(validated.fast_forward().len())?;
@@ -336,7 +340,7 @@ fn validate(
             index,
         }),
         fast_forward,
-        closed_entries,
+        evidence,
         _capacity: ff_capacity,
     })
 }

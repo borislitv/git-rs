@@ -261,10 +261,15 @@ def exercise(f, helper, gateway, commit_gateway, cache_outage):
     status, report = post(port, gzip.compress(commands(b"refs/heads/gzip") + pack_objects([])),
                           {"Content-Encoding": "gzip"})
     assert status == 200 and b"ok refs/heads/gzip" in report, (status, report)
+    evidence = ("SELECT xmin::text FROM git_rs.receive_tip_catalog WHERE repo_id="
+                "(SELECT id FROM git_rs.repositories WHERE slug='team/project')")
+    catalog_version = f.sql(evidence)
+    assert catalog_version
     delete = pkt(tip + b" " + zero + b" refs/heads/gzip\0report-status side-band-64k") + b"0000"
     status, report = post(port, delete)
     assert status == 200 and b"ok refs/heads/gzip" in report, (status, report)
     assert f.sql("SELECT count(*) FROM git_rs.packs") == counts
+    assert f.sql(evidence) == catalog_version, "a pure deletion must not rewrite the catalog proof"
     f.results["gzip_and_packless_delete"] = True
     # A no-report delete has no pkt-line result. The HTTP status must still
     # distinguish a confirmed commit from both SQL failure and stale old OID.
@@ -768,6 +773,8 @@ def bootstrap_publication(f, commit_gateway, gateway):
     assert f.sql("SELECT count(*) FROM git_rs.packs") == "2"
     assert f.sql("SELECT count(*) FROM git_rs.receive_closed_packs") == "1"
     assert closure() == "4|t", "ordinary push must not create or invalidate the bootstrap proof"
+    assert f.sql("SELECT encode(oid,'hex') FROM git_rs.receive_tips") == tip.decode()
+    assert f.sql("SELECT count(*) FROM git_rs.full_object_catalog") == "1"
     f.stop("closure-baseline")
     f.results["bootstrap_closure_commit_rollback_confirmation_and_restart"] = True
     f.results["multipart_bootstrap_pack_readback_and_failed_upload_intents"] = True
@@ -1007,6 +1014,352 @@ def streaming_bootstrap(f, gateway):
         f.stop("staging")
 
 
+def repeated_blob_target(f, gateway):
+    """Reusing a blob target must not add a whole-pack history scan."""
+    slug = "team/blob-target"
+    f.cli("create", slug, "alice")
+    source = f.base / "blob-target"
+    f.git(f.base, "init", "-b", "main", source)
+    (source / "noise").write_bytes(random.Random(451).randbytes(9 << 20))
+    (source / "target").write_text("tag target\n")
+    f.git(source, "add", ".")
+    f.git(source, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",links/vendor")
+    f.git(source, "commit", "-qm", "Initial")
+    _, port = f.start("blob-writer")
+    f.git(source, "push", f"http://127.0.0.1:{port}/{slug}.git", "main")
+    for path, kind in (("target", "blob"), ("links", "gitlink_tree")):
+        oid = f.git(source, "rev-parse", "HEAD:" + path).stdout.strip()
+        reads = []
+        for suffix in ("first", "second"):
+            name = f"refs/tags/{path}-{suffix}".encode()
+            gateway.arm("observe")
+            try:
+                assert b"ok " + name in raw_push(port, oid, [name], slug=slug)
+                reads.append(gateway.pack_gets)
+            finally:
+                gateway.reset()
+        assert 0 < reads[0] == reads[1], (kind, reads)
+        f.results[f"uncached_{kind}_target_reads"] = reads
+    f.stop("blob-writer")
+
+
+def concurrent_push(f, port, peer, slug, body, name, oid, pack=None):
+    """Wait for the first snapshot to finish, then commit a tag from a second process."""
+    def snapshots():
+        status, metrics = f.health("incremental-cold", "/metrics")
+        assert status == 200
+        return metric_value(metrics, 'git_rs_phase_duration_seconds_count{phase="snapshot"}')
+
+    before = snapshots()
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
+        conn.putrequest("POST", f"/{slug}.git/git-receive-pack")
+        conn.putheader("Content-Type", "application/x-git-receive-pack-request")
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders()
+        conn.send(body[:-1])
+        wait_for(lambda: snapshots() > before, "first receive snapshot")
+        assert b"ok " + name in raw_push(peer, oid, [name], pack=pack, slug=slug)
+        conn.send(body[-1:])
+        response = conn.getresponse()
+        result = response.read()
+        assert response.status == 200, result
+        return result
+
+
+def overlapping_receive(f, source, port, peer, slug, repo):
+    """Keep the original main proof while another writer appends a different pack."""
+    parent = f.git(source, "rev-parse", "main").stdout.strip()
+    tip = f.git(source, "commit-tree", "main^{tree}", "-p", "main", "-m", "Concurrent update").stdout.strip()
+    f.git(source, "update-ref", "refs/heads/main", tip.decode(), parent.decode())
+    commit = f.git(source, "cat-file", "commit", "main").stdout
+    # A historical tag without a tagger emits a warning. Only the tag is
+    # ineligible for a proof, even though it points to the new commit.
+    tag = b"object " + tip + b"\ntype commit\ntag old\n\n"
+    tag_id = hashlib.sha1(b"tag %d\0" % len(tag) + tag).hexdigest().encode()
+    body = (pkt(parent + b" " + tip + b" refs/heads/main\0report-status side-band-64k atomic")
+            + pkt(b"0" * 40 + b" " + tag_id + b" refs/tags/old") + b"0000" + pack_objects([(1, commit), (4, tag)]))
+    payload = b"independent tag"
+    blob = hashlib.sha1(b"blob %d\0" % len(payload) + payload).hexdigest().encode()
+    result = concurrent_push(f, port, peer, slug, body, b"refs/tags/parallel", blob, pack_objects([(3, payload)]))
+    assert b"ok refs/heads/main" in result and b"ok refs/tags/old" in result, result
+    for oid, count in ((tip, "1"), (blob, "1"), (tag_id, "0")):
+        assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo} "
+                     f"AND oid=decode('{oid.decode()}','hex')") == count
+
+
+def incremental_history(f):
+    """Cross the baseline graph bound through ordinary, independently checked pushes."""
+    slug = "team/incremental"
+    f.cli("create", slug, "alice")
+    source = f.base / "incremental-source"
+    f.git(f.base, "init", "-b", "main", source)
+    stream = bytearray()
+    for i in range(34_000):
+        blob = f"synthetic {i:06d}\n".encode()
+        stream.extend(b"commit refs/heads/main\n"
+                      b"committer Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                      b"data 7\nfixture\nM 100644 inline file\n")
+        stream.extend(f"data {len(blob)}\n".encode() + blob + b"\n\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    repo = "(SELECT id FROM git_rs.repositories WHERE slug='team/incremental')"
+    assert len(f.git(source, "rev-list", "--objects", "HEAD").stdout.splitlines()) == 102_000
+    _, port = f.start("incremental-writer")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    for delta in (23_000, 12_000, 1):
+        f.git(source, "push", url, f"HEAD~{delta}:refs/heads/main")
+    assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id={repo}") == "3"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "3"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_closed_catalog WHERE repo_id={repo}") == "0"
+    f.stop("incremental-writer")
+    _, port = f.start("incremental-cold")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    # One new commit still crosses 100,000 objects without a valid proof.
+    # Invalidate the whole set, check atomic failure, then restore exact bytes.
+    before = f.git(source, "ls-remote", "--refs", url).stdout
+    saved = f.sql(f"SELECT encode(manifest,'hex') FROM git_rs.receive_tip_catalog WHERE repo_id={repo}")
+    f.sql(f"UPDATE git_rs.receive_tip_catalog SET manifest=decode(repeat('00',32),'hex') WHERE repo_id={repo}")
+    failed = f.git(source, "push", url, "main", ok=False)
+    assert failed.returncode and f.git(source, "ls-remote", "--refs", url).stdout == before
+    assert f.sql(f"SELECT count(*) FROM git_rs.operations WHERE repo_id={repo}") == "3"
+    f.sql(f"UPDATE git_rs.receive_tip_catalog SET manifest=decode('{saved}','hex') WHERE repo_id={repo}")
+    # Fill the entire historical window with unrelated targets. They must
+    # neither displace the active branch nor hide the stale-proof failure.
+    labels = bytearray(b"commit refs/heads/labels\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                       b"data 6\nlabels\n")
+    for i in range(4096):
+        labels.extend(f"M 100644 inline v{i:04d}\ndata 8\ntag {i:04d}\n".encode())
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(labels) + b"\n")
+    tags = bytearray()
+    for row in f.git(source, "ls-tree", "labels").stdout.splitlines():
+        _, _, oid, tag = row.split()
+        tags.extend(b"create refs/tags/" + tag + b" " + oid + b"\n")
+    command(["git", "-C", source, "update-ref", "--stdin"], env=f.env, data=bytes(tags))
+    f.git(source, "push", "--quiet", "--atomic", url, "refs/tags/*:refs/tags/*")
+    assert f.sql(f"SELECT count(*) FROM git_rs.refs WHERE repo_id={repo}") == "4097"
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_tips WHERE repo_id={repo}") == "4097"
+    # A lightweight tag refreshes the only proof for the old main. Even
+    # with an unchanged catalog, the first writer needs its original row.
+    _, peer = f.start("incremental-peer")
+    parent = f.git(source, "rev-parse", "main^").stdout.strip()
+    tip = f.git(source, "rev-parse", "main").stdout.strip()
+    pack = command(["git", "-C", source, "pack-objects", "--revs", "--stdout"],
+                   env=f.env, data=tip + b"\n^" + parent + b"\n").stdout
+    body = pkt(parent + b" " + tip + b" refs/heads/main\0report-status side-band-64k") + b"0000" + pack
+    result = concurrent_push(f, port, peer, slug, body, b"refs/tags/alias", parent)
+    assert b"ok refs/heads/main" in result, result
+    assert f.sql(f"SELECT count(*) FROM git_rs.packs WHERE repo_id={repo}") == "5"
+    assert f.git(source, "ls-remote", url, "refs/tags/alias").stdout == parent + b"\trefs/tags/alias\n"
+    overlapping_receive(f, source, port, peer, slug, repo)
+    f.stop("incremental-peer")
+    f.git(source, "commit", "--allow-empty", "-qm", "After the mixed push")
+    f.git(source, "push", url, "main")
+    f.stop("incremental-cold")
+    _, port = f.start("incremental-reader")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    restored = f.base / "incremental-restored.git"
+    f.git(source, "clone", "--mirror", url, restored)
+    f.git(restored, "fsck", "--strict", "--full")
+    assert f.git(restored, "rev-parse", "HEAD").stdout == f.git(source, "rev-parse", "HEAD").stdout
+    f.stop("incremental-reader")
+    f.results["ordinary_receive_over_baseline"] = True
+
+
+def proven_blob_boundary(f):
+    """A verified tag target should not consume another graph slot on a fast-forward."""
+    slug = "team/proven-blob"
+    f.cli("create", slug, "alice")
+    source = f.base / "blob-boundary"
+    f.git(f.base, "init", "-b", "main", source)
+    header = (b"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+              b"data 6\nleaves\n")
+    # 99,499 blobs + 498 subtrees + root and commit. Two new files
+    # raise the next walk to 100,001 objects, excluding the proven parent.
+    stream = bytearray(header)
+    for i in range(99_499):
+        stream.extend(f"M 100644 inline d{i // 200:03d}/f{i:05d}\ndata 5\n{i:05d}\n".encode())
+    stream.extend(b"\n" + header + b"M 100644 inline a\ndata 1\na\nM 100644 inline b\ndata 1\nb\n\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    assert f.git(source, "rev-list", "--objects", "HEAD^").stdout.count(b"\n") == 99_999
+    _, port = f.start("blob-boundary")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    f.git(source, "-c", "pack.window=0", "push", url, "HEAD^:refs/heads/main")
+    before = f.git(source, "ls-remote", "--refs", url).stdout
+    assert f.git(source, "push", url, "main", ok=False).returncode
+    assert f.git(source, "ls-remote", "--refs", url).stdout == before
+    f.git(source, "tag", "held", "HEAD^:d000/f00000")
+    f.git(source, "push", url, "refs/tags/held")
+    f.git(source, "push", url, "main")
+    tip = f.git(source, "rev-parse", "main").stdout.strip()
+    assert f.git(source, "ls-remote", "--heads", url, "main").stdout == tip + b"\trefs/heads/main\n"
+    f.stop("blob-boundary")
+    f.results["proven_blob_at_graph_limit"] = True
+
+
+def compact_truncated(f, slug, label, layout, *, duplicate=None):
+    """Eight independent pushes must compact without touching the rewritten pack."""
+    repo, generation = f.sql(f"SELECT id,generation FROM git_rs.repositories WHERE slug='{slug}'").split("|")
+    cold = ("SELECT p.pack_key,p.idx_key,p.pack_digest,p.idx_digest FROM git_rs.packs p "
+            f"JOIN git_rs.{layout} l USING(repo_id,pack_key,native_hash) "
+            f"WHERE p.repo_id='{repo}' AND p.generation={generation}")
+    original = f.sql(cold)
+    assert original and len(original.splitlines()) == 1, original
+    for table in ("receive_closed_catalog", "receive_tips"):
+        assert f.sql(f"SELECT count(*) FROM git_rs.{table} WHERE repo_id='{repo}'") == "0"
+    count = f"SELECT count(*) FROM git_rs.packs WHERE repo_id='{repo}'"
+    assert f.sql(count) == "1"
+    hot = f.base / (label + "-hot")
+    f.git(f.base, "init", "-b", "hot", hot)
+    _, port = f.start(label + "-writer")
+    url = f"http://127.0.0.1:{port}/{slug}.git"
+    if duplicate is not None:
+        oid, data = duplicate
+        (hot / "copy").write_bytes(data)
+        f.git(hot, "add", "copy")
+    for i in range(8):
+        if duplicate is None:
+            (hot / "hot").write_text(f"small independent change {i}\n")
+        else:
+            # Keep all eight inputs comparable in size despite the duplicate.
+            (hot / "hot").write_bytes(random.Random(i).randbytes(len(data)))
+        f.git(hot, "add", "hot")
+        f.git(hot, "commit", "-qm", f"hot {i}")
+        f.git(hot, "push", url, "hot")
+        if i == 0 and duplicate is not None:
+            idx = f.sql(f"SELECT idx_key FROM git_rs.packs WHERE repo_id='{repo}' AND generation>{generation}")
+            entries = command(["git", "show-index"], env=f.env, data=f.s3("GET", idx).stdout).stdout
+            assert oid in {row.split()[1] for row in entries.splitlines()}
+    advertised = f.git(hot, "ls-remote", "--refs", url).stdout
+    f.stop(label + "-writer")
+    assert f.sql(count) == "9"
+    # Dispatch the current generation, not an earlier trigger or a GC job.
+    job = f.sql(f"UPDATE git_rs.maintenance_jobs SET priority=100 WHERE repo_id='{repo}' "
+                "AND kind='compact' AND state='queued' AND payload=convert_to("
+                f"(SELECT generation::text FROM git_rs.repositories WHERE id='{repo}'),'UTF8') RETURNING id")
+    assert job and len(job.splitlines()) == 1, job
+    f.cli("maintenance", "--scratch", f.server / (label + "-worker"), "--health", "127.0.0.1:0",
+          "--once", "--wait", "30", env=dict(f.env, GIT_RS_POD_UID="fixture-" + uuid.uuid4().hex))
+    assert f.sql(f"SELECT state FROM git_rs.maintenance_jobs WHERE id='{job}'") == "succeeded"
+    assert f.sql(count) == "2" and f.sql(cold) == original
+    assert f.sql(f"SELECT count(*) FROM git_rs.retired_objects WHERE repo_id='{repo}' AND reason='compaction'") == "16"
+    _, port = f.start(label + "-cold")
+    mirror = f.base / (label + "-cold.git")
+    f.git(f.base, "clone", "--mirror", f"http://127.0.0.1:{port}/{slug}.git", mirror)
+    f.stop(label + "-cold")
+    f.git(mirror, "fsck", "--strict", "--full")
+    assert f.git(mirror, "for-each-ref", "--format=%(objectname)%09%(refname)").stdout == advertised
+    assert f.git(mirror, "rev-parse", "hot").stdout == f.git(hot, "rev-parse", "hot").stdout
+    return mirror
+
+
+def delta_truncate(f, commit_gateway):
+    slug = "team/delta-truncate"
+    f.cli("create", slug, "alice")
+    source = f.base / "delta-source"
+    f.git(f.base, "init", "-b", "main", source)
+    f.git(source, "commit", "--allow-empty", "-qm", "discarded")
+    payload = random.Random(971).randbytes(8192)
+    for i in range(2):
+        (source / "file").write_bytes(payload + bytes([i]))
+        f.git(source, "add", "file")
+        f.git(source, "commit", "-qm", f"version {i}")
+    f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"] = "multipart-bootstrap-v1"
+    try:
+        _, port = f.start("delta-bootstrap")
+    finally:
+        del f.env["GIT_RS_RECEIVE_RESOURCE_PROFILE"]
+    f.git(source, "-c", "pack.threads=1", "push", f"http://127.0.0.1:{port}/{slug}.git", "main")
+    f.stop("delta-bootstrap")
+    repo = f.sql(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'")
+    packs = f"SELECT pack_key,idx_key FROM git_rs.packs WHERE repo_id='{repo}'"
+    original = f.sql(packs)
+    truncate = ("truncate", slug, "alice", "--keep", "2", "--backup")
+    marker = b"INSERT INTO self_contained_delta_packs"
+    commit_gateway.arm("before", operation=marker)
+    assert f.cli(*truncate, f.server / "delta-rejected.bundle", ok=False).returncode
+    assert commit_gateway.dropped.wait(2) and f.sql(packs) == original
+    assert f.sql(f"SELECT count(*) FROM git_rs.receive_closed_catalog WHERE repo_id='{repo}'") == "1"
+    commit_gateway.arm("after", operation=marker)
+    backup = f.server / "delta-original.bundle"
+    f.cli(*truncate, backup)
+    assert commit_gateway.dropped.wait(2)
+    restored = f.base / "delta-restored.git"
+    f.git(f.base, "clone", "--mirror", backup, restored)
+    f.git(restored, "fsck", "--strict", "--full")
+    assert f.git(restored, "rev-parse", "main").stdout == f.git(source, "rev-parse", "main").stdout
+    assert f.sql(f"SELECT count(*) FROM git_rs.full_object_catalog WHERE repo_id='{repo}'") == "0"
+    pack, idx = f.sql(packs).split("|")
+    (source / "rewrite.pack").write_bytes(f.s3("GET", pack).stdout)
+    (source / "rewrite.idx").write_bytes(f.s3("GET", idx).stdout)
+    entries = f.git(f.base, "verify-pack", "-v", source / "rewrite.idx").stdout.splitlines()
+    deltas = [row.split()[0] for row in entries if len(row.split()) == 7 and row.split()[1] == b"blob"]
+    assert deltas, entries
+    assert f.sql("BEGIN; UPDATE git_rs.self_contained_delta_packs SET entry_digest=decode(repeat('00',32),'hex') "
+                 f"WHERE pack_key='{pack}'; SELECT count(*) FROM git_rs.self_contained_delta_catalog "
+                 f"WHERE repo_id='{repo}'; ROLLBACK;") == "0"
+    data = f.git(source, "cat-file", "blob", deltas[0].decode()).stdout
+    mirror = compact_truncated(f, slug, "delta-trim", "self_contained_delta_catalog", duplicate=(deltas[0], data))
+    for rev in ("main", "main^"):
+        assert f.git(mirror, "rev-parse", rev + "^{tree}").stdout == f.git(source, "rev-parse", rev + "^{tree}").stdout
+    f.results["self_contained_delta_truncate_partial_swap"] = True
+
+
+def large_incremental_export(f):
+    """Full fetch and backup must still work beyond a million distinct objects."""
+    slug = "team/incremental-export"
+    f.cli("create", slug, "alice")
+    source = f.base / "export-source"
+    f.git(f.base, "init", "-b", "main", source)
+    # The disposable root and its empty tree replace two blobs in the first
+    # batch. Truncating this parent still leaves over one million objects.
+    stream = bytearray(b"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                       b"data 4\nroot\n\n")
+    # Each ordinary batch has 49,749 blobs in 249 subtrees plus a root tree
+    # and commit. The last, tiny fast-forward crosses the old reader limit.
+    for batch in range(21):
+        stream.extend(b"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 1577836800 +0000\n"
+                      b"data 6\nexport\ndeleteall\n")
+        blobs = 49_747 if batch == 0 else 49_749 if batch < 20 else 1
+        for i in range(blobs):
+            prefix = f"d{i // 200:03d}/" if batch < 20 else ""
+            stream.extend(f"M 100644 inline {prefix}file-{i:05d}\ndata 9\n{batch:02d}-{i:06d}\n".encode())
+        stream.extend(b"\n")
+    command(["git", "-C", source, "fast-import", "--quiet"], env=f.env, data=bytes(stream))
+    del stream
+    count = f.git(source, "rev-list", "--objects", "--no-object-names", "HEAD").stdout.count(b"\n")
+    assert count == 1_000_003
+    _, port = f.start("export-publisher")
+    for depth in reversed(range(21)):
+        f.git(source, "-c", "pack.window=0", "push", f"http://127.0.0.1:{port}/{slug}.git",
+              f"HEAD~{depth}:refs/heads/main")
+    f.stop("export-publisher")
+    _, port = f.start("export-reader")
+    tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+    mirror = f.base / "export-mirror.git"
+    f.git(source, "clone", "--mirror", f"http://127.0.0.1:{port}/{slug}.git", mirror)
+    f.git(mirror, "fsck", "--strict", "--full")
+    assert f.git(mirror, "rev-parse", "HEAD").stdout.strip() == tip
+    f.stop("export-reader")
+    bundle = f.server / "incremental.bundle"
+    f.cli("backup", slug, "alice", "--output", bundle)
+    recovered = f.base / "export-recovered.git"
+    f.git(f.base, "init", "--bare", recovered)
+    f.git(recovered, "bundle", "verify", bundle)
+    f.git(recovered, "fetch", bundle, "refs/heads/main:refs/heads/main")
+    f.git(recovered, "fsck", "--strict", "--full")
+    assert f.git(recovered, "rev-parse", "refs/heads/main").stdout.strip() == tip
+    f.results["incremental_export_objects"] = count
+    original = f.server / "large-original.bundle"
+    f.cli("truncate", slug, "alice", "--keep", "21", "--backup", original)
+    f.git(source, "bundle", "verify", original)
+    assert tip + b" refs/heads/main" in f.git(source, "bundle", "list-heads", original).stdout.splitlines()
+    trimmed = compact_truncated(f, slug, "large-trim", "full_object_catalog")
+    assert f.git(trimmed, "rev-parse", "main").stdout.strip() != tip
+    assert f.git(trimmed, "rev-parse", "main^{tree}").stdout == f.git(source, "rev-parse", "main^{tree}").stdout
+    remaining = f.git(trimmed, "rev-list", "--objects", "--no-object-names", "main").stdout.count(b"\n")
+    assert remaining == count - 2 > 1_000_000
+    f.results["large_truncate_partial_swap_objects"] = remaining
+
+
 def large_bootstrap(f, helper):
     """Real upload of a native repack above the baseline object-count limit."""
     f.cli("create", "team/bootstrap", "alice")
@@ -1112,25 +1465,39 @@ def run(args):
                 self.request.shutdown(socket.SHUT_RDWR)
         class CacheOutage(OwnedGateway, socketserver.TCPServer):
             connections = 0
+        direct = f.env
         gateway = commit_gateway = cache_outage = None
         try:
-            gateway = FaultGateway(f.env["GIT_RS_S3_ENDPOINT"])
-            commit_gateway = CommitGateway(int(f.env["PGPORT"]))
+            gateway = FaultGateway(direct["GIT_RS_S3_ENDPOINT"])
+            commit_gateway = CommitGateway(int(direct["PGPORT"]))
             cache_outage = CacheOutage(("127.0.0.1", 0), CacheUnavailable)
-            f.env["GIT_RS_S3_ENDPOINT"] = gateway.endpoint
-            f.env["PGPORT"] = str(commit_gateway.server_address[1])
+            f.env = dict(direct, GIT_RS_S3_ENDPOINT=gateway.endpoint, PGPORT=str(commit_gateway.server_address[1]))
             bootstrap_publication(f, commit_gateway, gateway)
             streaming_bootstrap(f, gateway)
             staging_failures(f, gateway)
+            regular = f.env.copy()
             f.env.update(GIT_RS_CACHE_NAMESPACE=str(uuid.uuid4()), GIT_RS_CACHE_OWNER=str(uuid.uuid4()),
                          GIT_RS_CACHE_PGPORT=str(cache_outage.server_address[1]))
             helper = str(args.receive_fixture_binary.resolve()) if args.receive_fixture_binary else None
             exercise(f, helper, gateway, commit_gateway, cache_outage)
-            if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
-                large_bootstrap(f, helper)
-            f.results["status"] = "passed"
+            f.env = regular
+            f.env["GIT_RS_CACHE_BYTES"] = "0"
+            repeated_blob_target(f, gateway)
+            f.env["GIT_RS_CACHE_BYTES"] = str(64 << 20)
+            incremental_history(f)
+            delta_truncate(f, commit_gateway)
         finally:
+            f.env = direct
             close_gateways(cache_outage, commit_gateway, gateway)
+        # Large transfers need no fault injection. A million-entry Git index
+        # exceeds the fault gateway's deliberately bounded 16 MiB response.
+        if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
+            f.env["GIT_RS_CACHE_BYTES"] = str(64 << 20)
+            large_bootstrap(f, helper)
+            proven_blob_boundary(f)
+            f.env["GIT_RS_CACHE_BYTES"] = str(256 << 20)
+            large_incremental_export(f)
+        f.results["status"] = "passed"
     except Exception as error:
         f.results["error"] = repr(error)
         raise

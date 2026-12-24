@@ -19,6 +19,19 @@ const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const SOURCE_METADATA_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
+// A SHA-1 index needs at least 24 bytes per physical entry (v1: offset
+// and OID; v2 adds a CRC). No complete export can have more distinct
+// objects than the catalog. Keep the existing floor for smaller snapshots.
+// The count is a ceiling, not a reservation: the job still charges every
+// live allocation, limits edges/output separately and checks its deadline.
+fn export_limits(index_bytes: u64) -> ReadLimits {
+    ReadLimits {
+        max_graph_objects: (index_bytes.min(MAX_INDEX_BYTES) / 24).max(1_000_000) as usize,
+        max_graph_edges: 10_000_000,
+        ..ReadLimits::default()
+    }
+}
+
 pub(crate) struct Source {
     pub snapshot: metadata::Snapshot,
     lease: metadata::Barrier,
@@ -42,6 +55,11 @@ pub(crate) enum Reader<'a> {
 }
 
 impl Source {
+    pub(crate) fn export_limits(&self) -> ReadLimits {
+        // held_by bounds each index and the pack count before constructing Source.
+        export_limits(self.snapshot.packs.iter().map(|p| p.idx_size).sum())
+    }
+
     pub(crate) fn acquire_warm(
         target: metadata::warm::Target<'_>,
         operation: Arc<process::Operation>,
@@ -236,7 +254,7 @@ impl Source {
         SnapshotIdentity {
             source: self.snapshot.id.as_bytes().to_vec(),
             generation,
-            object_hash: gix::hash::Kind::Sha1,
+            object_hash: gix_hash::Kind::Sha1,
         }
     }
 }
@@ -459,8 +477,8 @@ impl PackSource for RangeStore {
     fn pack_size(&self, pack: usize) -> Result<u64> {
         Ok(self.pack(pack)?.pack_size)
     }
-    fn pack_hash(&self, pack: usize) -> Result<gix::ObjectId> {
-        Ok(gix::ObjectId::from(
+    fn pack_hash(&self, pack: usize) -> Result<gix_hash::ObjectId> {
+        Ok(gix_hash::ObjectId::from(
             crate::protocol::Oid::parse(self.pack(pack)?.hash.as_bytes())?.0,
         ))
     }
@@ -627,7 +645,16 @@ impl PackSource for RangeStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexUsage, MAX_INDEX_BYTES, MAX_PACKS};
+    use super::{IndexUsage, MAX_INDEX_BYTES, MAX_PACKS, export_limits};
+
+    #[test]
+    fn export_covers_all_indexed_objects_with_a_finite_catalog_ceiling() {
+        assert_eq!(export_limits(0).max_graph_objects, 1_000_000);
+        assert_eq!(export_limits(24_000_024).max_graph_objects, 1_000_001);
+        assert_eq!(export_limits(28_001_072).max_graph_objects, 1_166_711);
+        assert_eq!(export_limits(u64::MAX).max_graph_objects, 5_592_405);
+        assert_eq!(export_limits(u64::MAX).max_graph_edges, 10_000_000);
+    }
 
     #[test]
     fn index_retry_at_the_limit_does_not_spend_another_catalog_slot() {

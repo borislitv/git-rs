@@ -15,7 +15,7 @@ use crate::{
     receive_io::{ReceiveInput, StreamOutput},
 };
 use git_rs_core::{
-    CapacityBudget, CapacityBuffer, Control, ReadLimits, SnapshotSession,
+    CapacityBudget, CapacityBuffer, Control, SnapshotSession,
     upload::{UploadSession, Version},
 };
 use std::{
@@ -171,11 +171,7 @@ impl Upload {
         } = self;
         let prepare = || -> Result<_> {
             control.check()?;
-            let limits = ReadLimits {
-                max_graph_objects: 1_000_000,
-                max_graph_edges: 10_000_000,
-                ..ReadLimits::default()
-            };
+            let limits = source.export_limits();
             let provider = RangeStore::open(
                 source.clone(),
                 store,
@@ -197,7 +193,7 @@ impl Upload {
                     .snapshot
                     .refs
                     .iter()
-                    .map(|(name, id)| (name.as_slice(), gix::ObjectId::from(id.0))),
+                    .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
                 &source.snapshot.default_ref,
                 version,
             )

@@ -1,12 +1,9 @@
 //! Census of exact byte paths. Gitoxide compares trees without fetching blobs.
 use crate::{Result, invalid};
 use git_rs_core::{Control, SnapshotSession, VerifiedObjectProvider, objects::VerifiedObject};
-use gix::{
-    ObjectId,
-    bstr::BStr,
-    diff::tree,
-    objs::{Kind, TreeRefIter, commit::ref_iter::Token},
-};
+use gix_diff::tree;
+use gix_hash::ObjectId;
+use gix_object::{Kind, TreeRefIter, bstr::BStr, commit::ref_iter::Token};
 use std::collections::BTreeSet;
 
 // Separate limits for two physical Git tree buffers, the breadth-first diff
@@ -37,7 +34,7 @@ pub(super) fn commit<P: VerifiedObjectProvider>(
     id: ObjectId,
 ) -> Result<(ObjectId, Vec<ObjectId>)> {
     let data = object(s, &id, Kind::Commit)?;
-    let mut iter = gix::objs::CommitRefIter::from_bytes(data.as_slice(), id.kind());
+    let mut iter = gix_object::CommitRefIter::from_bytes(data.as_slice(), id.kind());
     let Some(Ok(Token::Tree { id: root })) = iter.next() else {
         return Err(invalid("missing commit tree"));
     };
@@ -174,7 +171,7 @@ impl tree::Visit for Paths<'_> {
         self.tracker.pop_path_component();
     }
     fn visit(&mut self, change: tree::visit::Change) -> tree::visit::Action {
-        let is_file = |mode: gix::objs::tree::EntryMode| mode.is_blob() || mode.is_link();
+        let is_file = |mode: gix_object::tree::EntryMode| mode.is_blob() || mode.is_link();
         if is_file(change.entry_mode())
             || matches!(change, tree::visit::Change::Modification { previous_entry_mode, .. } if is_file(previous_entry_mode))
         {
@@ -213,7 +210,7 @@ pub(super) fn changed<P: VerifiedObjectProvider>(
         other_bytes: 0,
         control,
     };
-    gix::diff::tree(
+    gix_diff::tree(
         TreeRefIter::from_bytes(
             before.as_ref().map_or(&[], |o| o.as_slice()),
             after.id().kind(),
