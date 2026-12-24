@@ -1465,13 +1465,13 @@ def run(args):
                 self.request.shutdown(socket.SHUT_RDWR)
         class CacheOutage(OwnedGateway, socketserver.TCPServer):
             connections = 0
+        direct = f.env
         gateway = commit_gateway = cache_outage = None
         try:
-            gateway = FaultGateway(f.env["GIT_RS_S3_ENDPOINT"])
-            commit_gateway = CommitGateway(int(f.env["PGPORT"]))
+            gateway = FaultGateway(direct["GIT_RS_S3_ENDPOINT"])
+            commit_gateway = CommitGateway(int(direct["PGPORT"]))
             cache_outage = CacheOutage(("127.0.0.1", 0), CacheUnavailable)
-            f.env["GIT_RS_S3_ENDPOINT"] = gateway.endpoint
-            f.env["PGPORT"] = str(commit_gateway.server_address[1])
+            f.env = dict(direct, GIT_RS_S3_ENDPOINT=gateway.endpoint, PGPORT=str(commit_gateway.server_address[1]))
             bootstrap_publication(f, commit_gateway, gateway)
             streaming_bootstrap(f, gateway)
             staging_failures(f, gateway)
@@ -1486,14 +1486,18 @@ def run(args):
             f.env["GIT_RS_CACHE_BYTES"] = str(64 << 20)
             incremental_history(f)
             delta_truncate(f, commit_gateway)
-            if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
-                large_bootstrap(f, helper)
-                proven_blob_boundary(f)
-                f.env["GIT_RS_CACHE_BYTES"] = str(256 << 20)
-                large_incremental_export(f)
-            f.results["status"] = "passed"
         finally:
+            f.env = direct
             close_gateways(cache_outage, commit_gateway, gateway)
+        # Large transfers need no fault injection. A million-entry Git index
+        # exceeds the fault gateway's deliberately bounded 16 MiB response.
+        if os.environ.get("GIT_RS_TEST_LARGE_RECEIVE") == "1":
+            f.env["GIT_RS_CACHE_BYTES"] = str(64 << 20)
+            large_bootstrap(f, helper)
+            proven_blob_boundary(f)
+            f.env["GIT_RS_CACHE_BYTES"] = str(256 << 20)
+            large_incremental_export(f)
+        f.results["status"] = "passed"
     except Exception as error:
         f.results["error"] = repr(error)
         raise
