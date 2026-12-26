@@ -796,7 +796,11 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-Upgrade in two operations:
+Upgrading a fully migrated 0.1.11 installation to 0.1.12 does not change the
+schema, maintenance election or cache format. Roll out the new image and verify
+readiness, a native clone and a fetch.
+
+For installations older than 0.1.11, upgrade in two operations:
 
 1. Drain incompatible processes, including old maintenance workers. Run `git-rs migrate`
    even for layout 3 before restarting an existing installation. Keep `maintenance.enabled=false`

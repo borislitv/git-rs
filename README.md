@@ -76,6 +76,10 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.12** reduces CPU work when clones and backups read scattered entries
+from large packs. The complete pack and each reused range are still verified.
+No schema change from 0.1.11.
+
 **0.1.11** lets ordinary pushes reuse previously validated tips. Maintenance
 can compact groups of similar-sized packs and leave large packs in place.
 Full clones and backups can stream larger histories within the catalog and
@@ -142,17 +146,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-Use the **0.1.11** release with this revision's examples:
+Use the **0.1.12** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.11` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.12` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.11
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.12
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.12
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,

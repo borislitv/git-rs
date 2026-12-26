@@ -1435,6 +1435,76 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
 }
 
 #[test]
+fn transfer_checks_crossing_entries_and_the_final_partial_range() -> CoreResult<()> {
+    use git_rs_core::pack::ranges::RangePackSet;
+    use git_rs_core::{SnapshotIdentity, SnapshotSession};
+    use std::cell::Cell;
+
+    let dir = Directory::new();
+    // A small first entry, a multi-range body, then a short final entry.
+    let large: Vec<_> = (0..65_536u64)
+        .flat_map(|n| n.wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes())
+        .collect();
+    let entries = [
+        (blob(b"hello"), full_hello()),
+        (blob(&large), compressed_full_blob(&large)),
+        (blob(b"last"), full_blob(b"last")),
+    ];
+    let idx = dir.write("crossing", &entries);
+    let pack = std::fs::read(idx.with_extension("pack"))?;
+    let index = std::fs::read(idx)?;
+    let identity = SnapshotIdentity {
+        source: b"crossing".to_vec(),
+        generation: b"one".to_vec(),
+        object_hash: gix_hash::Kind::Sha1,
+    };
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let budget = CapacityBudget::new(8 << 20);
+    for corrupt in [None, Some(pack.len() / 2), Some(pack.len() - 24)] {
+        let scanned = Cell::new(false);
+        let source = SlicePack {
+            pack: &pack,
+            index: &index,
+            after_read: |offset, bytes: &mut [u8], _: &Control| {
+                let start = offset as usize;
+                if scanned.get() {
+                    if let Some(at) = corrupt
+                        && (start..start + bytes.len()).contains(&at)
+                    {
+                        bytes[at - start] ^= 1;
+                    }
+                } else if start + bytes.len() == pack.len() && start == 0 {
+                    scanned.set(true);
+                }
+            },
+        };
+        let limits = ReadLimits::default();
+        let provider = RangePackSet::new(
+            source,
+            identity.clone(),
+            budget.clone(),
+            limits,
+            acceleration(),
+            &control,
+        )?;
+        let session =
+            SnapshotSession::open(provider, &identity, control.clone(), budget.clone(), limits)?;
+        let selected = session.select_objects(entries.iter().rev().map(|e| e.0), None, &[])?;
+        let mut output = Vec::new();
+        let result = session.write_pack(&selected, &mut output, Default::default());
+        if let Some(at) = corrupt {
+            assert!(matches!(result, Err(e) if e.to_string().contains("range changed")));
+            assert!(output.len() < at);
+        } else {
+            result?;
+            assert_eq!(output, pack);
+        }
+    }
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()> {
     use git_rs_core::pack::ranges::{PackSource, RangePackSet, SharedIndex};
     use git_rs_core::{CapacityBuffer, SnapshotIdentity, VerifiedObjectProvider};
