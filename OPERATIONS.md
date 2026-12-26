@@ -114,12 +114,14 @@ the push slot; a second push cannot take the read slot. Saturation can still
 reject requests. Without a declared limit the existing shared admission applies.
 Neither bootstrap profile adds a worker.
 
-Up to two concurrent HTTP or SSH fetches can wait for a busy shared reader
-for at most 30 seconds, within their original operation deadlines. This includes
-ref discovery. They hold transport slots, not CPU jobs, repository leases or
+On ordinary listeners, up to two concurrent HTTP or SSH fetches can wait for
+a busy shared reader for at most 30 seconds within their original deadlines.
+This includes ref discovery. They hold transport slots, not CPU jobs, leases or
 body buffers. No fetch borrows the reserved push worker. There is no FIFO
 guarantee. An admitted HTTP connection that exhausts this waiting capacity
 receives 503 before the upload starts; the four-connection limit still applies.
+Both dedicated bootstrap profiles reject competing fetches immediately while
+the exclusive slot is occupied.
 
 At startup the reserved configuration must fit 4 GiB for the large reader,
 1 GiB for receive, `GIT_RS_CACHE_BYTES` and `GIT_RS_CACHE_MEMORY_BYTES` (each

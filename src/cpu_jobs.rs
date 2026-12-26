@@ -246,9 +246,14 @@ impl CpuJobs {
                 queue_capacity: total + usize::from(reserve),
             })?,
             admission: process::Admission::new(total),
-            // One active large reader plus two waiting transports leaves room
-            // for a push on the four-connection listener. No extra CPU jobs.
-            upload_waiters: process::Admission::new(2),
+            // Exclusive bootstrap must reject competing reads immediately.
+            // Otherwise a large reader and two waiters leave room for a push
+            // on the four-connection listener without adding CPU jobs.
+            upload_waiters: process::Admission::new(if receive_profile.is_bootstrap() {
+                0
+            } else {
+                2
+            }),
             receive_reserve: reserve.then(|| process::Admission::new(1)),
             blame_job_bytes: bytes,
             receive_profile,
@@ -515,6 +520,27 @@ mod tests {
         assert_eq!(cpu.admitted(), 0);
         assert_eq!(jobs.waiters(), 0);
         assert!(Operation::current().is_none());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn exclusive_bootstrap_rejects_fetch_without_waiting_for_the_owner() {
+        use crate::receive::ResourceProfile::{LargeBootstrapV1, MultipartBootstrapV1};
+
+        for profile in [LargeBootstrapV1, MultipartBootstrapV1] {
+            let cpu = CpuJobs::with_profiles(1, 0, Default::default(), profile, None).unwrap();
+            let owner = cpu
+                .try_admit_receive(Operation::new(5), true)
+                .unwrap()
+                .unwrap();
+            let (socket, _client) = UnixStream::pair().unwrap();
+            let discover = || cpu.admit_upload(Operation::new(1), &socket).unwrap();
+            // The owner cannot leave until discovery has returned. Waiting
+            // would expire the operation instead of returning busy.
+            assert!(discover().is_none());
+            drop(owner);
+            assert!(discover().is_some());
+        }
     }
 
     #[cfg(target_pointer_width = "64")]

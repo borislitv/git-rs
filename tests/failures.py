@@ -667,12 +667,23 @@ def reserved_receive(f, gateway):
             (source / "file").write_text(transport + "\n")
             f.git(source, "commit", "-am", transport)
             gateway.arm("pause-first-get")
-            with paused_request(lambda: f.git(source, "-c", "protocol.version=0", "ls-remote", url),
-                                gateway.reached, gateway.reset) as read:
-                assert f.git(source, "ls-remote", url, ok=False).returncode, "read occupied the push reserve"
-                f.git(source, "push", remote, "main", env=env)
-            assert old + b"\trefs/heads/main\n" in read.result().stdout
-            assert f.git(source, "rev-parse", "HEAD").stdout.strip() in f.git(source, "ls-remote", url).stdout
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                with paused_request(lambda: f.git(source, "-c", "protocol.version=0", "ls-remote", url),
+                                    gateway.reached, gateway.reset) as read:
+                    # Keep the second discovery in flight, not blocking the push
+                    # that must succeed while the first reader owns its snapshot.
+                    waiting = pool.submit(f.git, source, "-c", "protocol.version=0", "ls-remote", url)
+                    wait_for(lambda: waiting.done() or metric_value(f.health("reserved", "/metrics")[1],
+                                                                   "git_rs_active_requests") == 2,
+                             "concurrent discovery")
+                    assert not waiting.done(), "second reader did not wait for the read slot"
+                    assert f.sql("SELECT count(*) FROM git_rs.repository_leases WHERE repo_id="
+                                 "(SELECT id FROM git_rs.repositories WHERE slug='team/reserved')") == "1"
+                    f.git(source, "push", remote, "main", env=env)
+                    assert not waiting.done(), "reader escaped while its slot was occupied"
+                assert old + b"\trefs/heads/main\n" in read.result().stdout
+                tip = f.git(source, "rev-parse", "HEAD").stdout.strip()
+                assert tip + b"\trefs/heads/main\n" in waiting.result().stdout
         # A single SSH upload owns the snapshot from advertisement through
         # pack delivery. Advance main via HTTP while its first GET is paused.
         clone = f.base / "reserved-clone.git"
