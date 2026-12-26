@@ -81,6 +81,24 @@ impl IoControl {
         })
     }
 
+    /// Pause a waiting upload without consuming input. A buffered request or
+    /// a write-half-close is valid: only observe terminal socket events.
+    pub(crate) fn wait_for_admission(&self, peer: &impl AsFd, cutoff: Instant) -> io::Result<()> {
+        self.check()?;
+        let remaining = cutoff.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(remaining.min(self.0.control.remaining()).min(QUANTUM))
+            .map_err(io::Error::other)?;
+        let mut descriptors = [PollFd::new(peer, PollFlags::empty())];
+        match poll(&mut descriptors, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => self.check(),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "upload transport closed during admission",
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn ready(&self, fd: &impl AsFd, events: PollFlags) -> io::Result<()> {
         loop {
             self.check()?;

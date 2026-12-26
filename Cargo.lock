@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "git-rblame"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "flate2",
  "openssl",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "git-rs"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",

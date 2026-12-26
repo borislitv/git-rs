@@ -45,6 +45,19 @@ class ReleaseTests(unittest.TestCase):
         for flag in ("--draft", "--verify-tag", "--prerelease"):
             self.assertIn(flag, create)
 
+    def test_only_missing_new_draft_can_wait_for_inventory_visibility(self):
+        with patch.object(release.time, "sleep"):
+            self.read.side_effect = [REF, "[]", REF, "[]", REF, json.dumps([DRAFT])]
+            with redirect_stdout(StringIO()) as output:
+                release.draft(["--prepare"])
+            self.assertEqual(output.getvalue(), "71\n")
+            self.write.assert_called_once()
+            self.write.reset_mock()
+            self.read.side_effect = [REF, "[]", REF, "[]", REF.replace(SHA, "c" * 40)]
+            with self.assertRaisesRegex(SystemExit, "tag does not resolve"):
+                release.draft(["--prepare"])
+            self.write.assert_called_once()
+
     def test_ambiguous_or_published_never_authorizes_creation_or_publication(self):
         published = DRAFT | {"draft": False, "published_at": "2026-01-01T00:00:00Z"}
         valid = json.dumps([DRAFT])

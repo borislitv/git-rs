@@ -10,7 +10,12 @@ use crate::{
 use git_rs_core::{
     CapacityBudget, Control, CpuExecutor, ExecutorConfig, JobOptions, SubmitError, WaitError,
 };
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{
+    ops::Deref,
+    os::fd::AsFd,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// Baseline/generic live capacity shared by provider, decoder, vendor and serializer.
 /// Explicit blame policies can select a different allowance on this same runtime;
@@ -160,6 +165,7 @@ pub struct CpuJobs {
     // its independent operation, admission and result ownership through cleanup.
     pub(crate) executor: CpuExecutor,
     pub(crate) admission: Arc<process::Admission>,
+    upload_waiters: Arc<process::Admission>,
     receive_reserve: Option<Arc<process::Admission>>,
     blame_job_bytes: usize,
     receive_profile: crate::receive::ResourceProfile,
@@ -240,6 +246,9 @@ impl CpuJobs {
                 queue_capacity: total + usize::from(reserve),
             })?,
             admission: process::Admission::new(total),
+            // One active large reader plus two waiting transports leaves room
+            // for a push on the four-connection listener. No extra CPU jobs.
+            upload_waiters: process::Admission::new(2),
             receive_reserve: reserve.then(|| process::Admission::new(1)),
             blame_job_bytes: bytes,
             receive_profile,
@@ -295,6 +304,36 @@ impl CpuJobs {
         self.try_admit_bytes(operation, JOB_BYTES, &self.admission)
     }
 
+    /// Discovery and fetch share the read lane with blame. Wait on the
+    /// transport thread, before taking a source lease or reading a request body.
+    pub(crate) fn admit_upload(
+        &self,
+        operation: Arc<process::Operation>,
+        peer: &impl AsFd,
+    ) -> Result<Option<CpuAdmission<'_>>> {
+        let io = IoControl::new(operation)?;
+        let permit = if let Some(permit) = self.admission.try_admit() {
+            permit
+        } else {
+            let Some(_waiting) = self.upload_waiters.try_admit() else {
+                return Ok(None);
+            };
+            let cutoff = Instant::now() + Duration::from_secs(30);
+            loop {
+                io.operation().check()?;
+                if Instant::now() >= cutoff {
+                    return Ok(None);
+                }
+                if let Some(permit) = self.admission.try_admit() {
+                    break permit;
+                }
+                io.wait_for_admission(peer, cutoff)?;
+            }
+        };
+        io.operation().check()?;
+        Ok(Some(self.admitted_job(io, permit, JOB_BYTES)))
+    }
+
     pub(crate) fn try_admit_receive(
         &self,
         operation: Arc<process::Operation>,
@@ -319,17 +358,25 @@ impl CpuJobs {
         admission: &Arc<process::Admission>,
     ) -> Result<Option<CpuAdmission<'_>>> {
         let io = IoControl::new(operation)?;
-        let Some(permit) = admission.try_admit() else {
-            return Ok(None);
-        };
-        Ok(Some(CpuAdmission {
+        Ok(admission
+            .try_admit()
+            .map(|permit| self.admitted_job(io, permit, bytes)))
+    }
+
+    fn admitted_job(
+        &self,
+        io: IoControl,
+        permit: process::Permit,
+        bytes: usize,
+    ) -> CpuAdmission<'_> {
+        CpuAdmission {
             cpu: self,
             io,
             budget: CapacityBudget::new(bytes),
             permit: Arc::new(permit),
             #[cfg(test)]
             submitted: None,
-        }))
+        }
     }
 }
 
@@ -468,6 +515,80 @@ mod tests {
         assert_eq!(cpu.admitted(), 0);
         assert_eq!(jobs.waiters(), 0);
         assert!(Operation::current().is_none());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn waiting_fetches_share_one_read_slot_without_borrowing_push_capacity() {
+        let cpu = CpuJobs::with_profiles(
+            1,
+            0,
+            crate::blame::ResourceProfile::LargeV1,
+            Default::default(),
+            Some(5 * super::JOB_BYTES),
+        )
+        .unwrap();
+        let held = cpu.try_run(Operation::new(5), Value).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let fetch = || {
+                let (mut socket, mut client) = UnixStream::pair().unwrap();
+                client.write_all(b"PACK").unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                let op = Operation::new(5);
+                let slot = cpu.admit_upload(op.clone(), &socket).unwrap().unwrap();
+                assert!(Arc::ptr_eq(slot.io_control().operation(), &op));
+                let mut input = [0; 4];
+                socket.read_exact(&mut input).unwrap();
+                assert_eq!(&input, b"PACK");
+                assert_eq!(*slot.run(Value).unwrap().unwrap(), 42);
+            };
+            let first = scope.spawn(fetch);
+            let second = scope.spawn(fetch);
+            until(|| cpu.upload_waiters.active() == 2);
+            assert_eq!(cpu.admitted(), 1);
+            let (socket, _client) = UnixStream::pair().unwrap();
+            let overflow = cpu.admit_upload(Operation::new(5), &socket).unwrap();
+            assert!(overflow.is_none());
+            let push = cpu
+                .try_admit_receive(Operation::new(5), false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(*push.run(Value).unwrap().unwrap(), 42);
+            drop(held);
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(cpu.upload_waiters.active(), 0);
+        assert_eq!(cpu.admitted(), 0);
+    }
+
+    #[test]
+    fn cancelled_expired_and_disconnected_uploads_leave_the_reader_alone() {
+        let cpu = CpuJobs::new(1, 0).unwrap();
+        let held = cpu.try_admit(Operation::new(5)).unwrap().unwrap();
+        let (socket, client) = UnixStream::pair().unwrap();
+        let operation = Operation::new(5);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let op = operation.clone();
+            let wait = scope.spawn(|| {
+                tx.send(cpu.admit_upload(op, &socket).is_err()).unwrap();
+            });
+            until(|| cpu.upload_waiters.active() == 1);
+            operation.cancel();
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            wait.join().unwrap();
+        });
+        let short = Operation::until(Instant::now() + Duration::from_millis(30));
+        assert!(cpu.admit_upload(short.clone(), &socket).is_err());
+        assert!(short.check().is_err());
+        drop(client);
+        let live = Operation::new(5);
+        assert!(cpu.admit_upload(live.clone(), &socket).is_err());
+        live.check().unwrap();
+        assert_eq!(cpu.upload_waiters.active(), 0);
+        assert_eq!(cpu.admitted(), 1);
+        assert_eq!(*held.run(Value).unwrap().unwrap(), 42);
     }
 
     #[test]
