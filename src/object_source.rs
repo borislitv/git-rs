@@ -2,7 +2,9 @@
 //! Serving owns Rust buffers; no bare repository, local index path or tmpfs is
 //! part of this adapter's contract.
 
-use crate::{Result, blob::Store, cache::Cache, invalid, metadata, process};
+use crate::{
+    Result, blob::Store, cache::Cache, capacity_limits::Limits, invalid, metadata, process,
+};
 use git_rs_core::{
     CapacityBudget, CapacityBuffer, CapacityReservation, Control, ReadLimits, SnapshotIdentity,
     pack::{
@@ -15,7 +17,6 @@ use git_rs_core::{
 use std::{cell::Cell, sync::Arc};
 
 pub(crate) const MAX_PACKS: usize = 4096;
-const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const SOURCE_METADATA_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -24,10 +25,12 @@ const BLOCK_BYTES: u64 = 4 * 1024 * 1024;
 // objects than the catalog. Keep the existing floor for smaller snapshots.
 // The count is a ceiling, not a reservation: the job still charges every
 // live allocation, limits edges/output separately and checks its deadline.
-fn export_limits(index_bytes: u64) -> ReadLimits {
+fn export_limits(index_bytes: u64, limits: &Limits) -> ReadLimits {
     ReadLimits {
-        max_graph_objects: (index_bytes.min(MAX_INDEX_BYTES) / 24).max(1_000_000) as usize,
-        max_graph_edges: 10_000_000,
+        max_graph_objects: (index_bytes.min(limits.index_bytes) / 24).max(1_000_000) as usize,
+        max_graph_edges: limits.export_edges,
+        max_object_bytes: limits.object_bytes,
+        max_decode_bytes: limits.decode_bytes,
         ..ReadLimits::default()
     }
 }
@@ -37,6 +40,7 @@ pub(crate) struct Source {
     lease: metadata::Barrier,
     principal: String,
     job: Option<Arc<crate::maintenance::queue::Job>>,
+    limits: Limits,
     strict_generation: bool,
     pub operation: Arc<process::Operation>,
     _metadata: CapacityReservation,
@@ -57,7 +61,16 @@ pub(crate) enum Reader<'a> {
 impl Source {
     pub(crate) fn export_limits(&self) -> ReadLimits {
         // held_by bounds each index and the pack count before constructing Source.
-        export_limits(self.snapshot.packs.iter().map(|p| p.idx_size).sum())
+        export_limits(
+            self.snapshot.packs.iter().map(|p| p.idx_size).sum(),
+            &self.limits,
+        )
+    }
+
+    pub(crate) fn export_pack_limits(&self) -> git_rs_core::write_pack::PackWriteLimits {
+        git_rs_core::write_pack::PackWriteLimits {
+            max_output_bytes: self.limits.export_bytes,
+        }
     }
 
     pub(crate) fn acquire_warm(
@@ -80,13 +93,15 @@ impl Source {
         {
             return Err(invalid("warm source pack is outside the repository"));
         }
-        let source = Self::held(
+        let source = Self::held_by(
             target.snapshot,
             target.lease,
             &target.principal,
             true,
             operation,
             capacity,
+            None,
+            *crate::capacity_limits::get(),
         )?;
         source.check()?;
         Ok(Some(WarmSource {
@@ -108,7 +123,14 @@ impl Source {
             || {
                 let metadata = budget.reservation(SOURCE_METADATA_BYTES)?;
                 let (snapshot, lease) = metadata::leased_snapshot(slug, principal, write)?;
-                Self::held(snapshot, lease, principal, !write, operation, metadata)
+                let limits = if write {
+                    Limits::default()
+                } else {
+                    *crate::capacity_limits::get()
+                };
+                Self::held_by(
+                    snapshot, lease, principal, !write, operation, metadata, None, limits,
+                )
             },
         )
     }
@@ -121,6 +143,16 @@ impl Source {
         operation: Arc<process::Operation>,
         budget: &CapacityBudget,
     ) -> Result<Arc<Self>> {
+        Self::acquire_snapshot_with_limits(slug, reader, operation, budget, Limits::default())
+    }
+
+    pub(crate) fn acquire_snapshot_with_limits(
+        slug: &str,
+        reader: Reader<'_>,
+        operation: Arc<process::Operation>,
+        budget: &CapacityBudget,
+        limits: Limits,
+    ) -> Result<Arc<Self>> {
         crate::metrics::measure(
             crate::metrics::Metric::Phase(crate::metrics::Phase::Snapshot),
             || {
@@ -132,8 +164,31 @@ impl Source {
                         metadata::anonymous_snapshot(slug)?,
                     ),
                 };
-                Self::held(snapshot, lease, principal, false, operation, metadata)
+                Self::held_by(
+                    snapshot, lease, principal, false, operation, metadata, None, limits,
+                )
             },
+        )
+    }
+
+    /// Receive reads existing indexes under the configured catalog bounds.
+    /// Its incoming pack, graph validation and job budget stay independent.
+    pub(crate) fn held_for_receive(
+        snapshot: metadata::Snapshot,
+        lease: metadata::Barrier,
+        principal: &str,
+        operation: Arc<process::Operation>,
+        metadata: CapacityReservation,
+    ) -> Result<Arc<Self>> {
+        Self::held_by(
+            snapshot,
+            lease,
+            principal,
+            false,
+            operation,
+            metadata,
+            None,
+            crate::capacity_limits::catalog(),
         )
     }
 
@@ -153,9 +208,11 @@ impl Source {
             operation,
             metadata,
             None,
+            Limits::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Immutable limits accompany the exact leased snapshot.
     fn held_by(
         snapshot: metadata::Snapshot,
         lease: metadata::Barrier,
@@ -164,6 +221,7 @@ impl Source {
         operation: Arc<process::Operation>,
         metadata: CapacityReservation,
         job: Option<Arc<crate::maintenance::queue::Job>>,
+        limits: Limits,
     ) -> Result<Arc<Self>> {
         // The leased metadata decoder already bounds the complete retained
         // snapshot. Do not impose the former blame-only aggregate-name quota on
@@ -175,7 +233,7 @@ impl Source {
             process::check_operation()?;
             crate::protocol::Oid::parse(pack.hash.as_bytes())?;
             if pack.pack_size < 32
-                || pack.idx_size > MAX_INDEX_BYTES
+                || pack.idx_size > limits.index_bytes
                 || pack.pack_digest.len() != 64
                 || pack.idx_digest.len() != 64
             {
@@ -189,6 +247,7 @@ impl Source {
             principal: principal.to_owned(),
             strict_generation,
             job,
+            limits,
             operation,
             _metadata: metadata,
         }))
@@ -204,7 +263,16 @@ impl Source {
         let lease = metadata::Barrier::acquire(&job.repo, false)?;
         let snapshot = metadata::held_snapshot(&job.repo, &lease)?;
         job.check()?;
-        let source = Self::held_by(snapshot, lease, "", true, operation, capacity, Some(job))?;
+        let source = Self::held_by(
+            snapshot,
+            lease,
+            "",
+            true,
+            operation,
+            capacity,
+            Some(job),
+            Limits::default(),
+        )?;
         source.check()?;
         Ok(source)
     }
@@ -263,13 +331,15 @@ impl Source {
 // retry on the same immutable snapshot must not count that ordinal again.
 // This catalog bound is separate from the budget for actual live buffers.
 struct IndexUsage {
+    limit: u64,
     bytes: Cell<u64>,
     seen: [Cell<u64>; MAX_PACKS.div_ceil(64)],
 }
 
 impl IndexUsage {
-    fn new() -> Self {
+    fn new(limit: u64) -> Self {
         Self {
+            limit,
             bytes: Cell::new(0),
             seen: [const { Cell::new(0) }; MAX_PACKS.div_ceil(64)],
         }
@@ -283,7 +353,7 @@ impl IndexUsage {
         self.bytes
             .get()
             .checked_add(size)
-            .filter(|total| *total <= MAX_INDEX_BYTES)
+            .filter(|total| *total <= self.limit)
             .ok_or_else(|| invalid("source index working-set byte limit exceeded"))
     }
 
@@ -297,19 +367,40 @@ impl IndexUsage {
 pub(crate) struct RangeStore {
     store: Store,
     cache: Arc<Cache>,
+    dense_catalog: bool,
     indexes: IndexUsage,
     // Source holds outlive the provider's loaded indexes and decoded values.
     source: Arc<Source>,
 }
 
 impl RangeStore {
+    fn new(source: Arc<Source>, store: Store, cache: Arc<Cache>) -> Self {
+        // The catalog and cache capacity are immutable for this reader. Do
+        // not scan every pack again for each entry or delta header.
+        let max = cache.dense_limit();
+        let packs = &source.snapshot.packs;
+        let dense_catalog = max > 0
+            && cache.fits_catalog(packs.len())
+            && packs
+                .iter()
+                .try_fold(0u64, |sum, p| sum.checked_add(p.pack_size))
+                .is_some_and(|size| size <= max as u64);
+        Self {
+            store,
+            cache,
+            dense_catalog,
+            indexes: IndexUsage::new(source.limits.index_bytes),
+            source,
+        }
+    }
+
     pub(crate) fn shareable(source: &Source) -> bool {
         source
             .snapshot
             .packs
             .iter()
             .try_fold(0u64, |sum, p| sum.checked_add(p.idx_size))
-            .is_some_and(|n| n <= MAX_INDEX_BYTES)
+            .is_some_and(|n| n <= source.limits.index_bytes)
     }
 
     pub(crate) fn lane(
@@ -321,16 +412,7 @@ impl RangeStore {
     ) -> Result<RangePackSet<Self>> {
         let identity = source.identity();
         source.operation.check()?;
-        shared.lane(
-            Self {
-                source,
-                store,
-                cache,
-                indexes: IndexUsage::new(),
-            },
-            &identity,
-            control,
-        )
+        shared.lane(Self::new(source, store, cache), &identity, control)
     }
 
     pub fn open(
@@ -363,16 +445,13 @@ impl RangeStore {
         control: &Control,
     ) -> Result<RangePackSet<Self>> {
         let identity = source.identity();
-        RangePackSet::new(
-            Self {
-                source,
-                store,
-                cache,
-                indexes: IndexUsage::new(),
-            },
+        let max_index_objects = source.limits.pack_objects;
+        RangePackSet::new_with_index_limit(
+            Self::new(source, store, cache),
             identity,
             budget,
             limits,
+            max_index_objects,
             decoder,
             control,
         )
@@ -386,17 +465,7 @@ impl RangeStore {
         pack: &metadata::Pack,
         control: &Control,
     ) -> Result<Option<Arc<crate::cache::CachedBytes>>> {
-        let max = self.cache.dense_limit();
-        if max == 0
-            || !self.cache.fits_catalog(self.source.snapshot.packs.len())
-            || self
-                .source
-                .snapshot
-                .packs
-                .iter()
-                .try_fold(0u64, |sum, p| sum.checked_add(p.pack_size))
-                .is_none_or(|size| size > max as u64)
-        {
+        if !self.dense_catalog {
             return Ok(None);
         }
         let key = format!(
@@ -645,20 +714,55 @@ impl PackSource for RangeStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexUsage, MAX_INDEX_BYTES, MAX_PACKS, export_limits};
+    use super::{IndexUsage, Limits, MAX_PACKS, export_limits};
 
     #[test]
     fn export_covers_all_indexed_objects_with_a_finite_catalog_ceiling() {
-        assert_eq!(export_limits(0).max_graph_objects, 1_000_000);
-        assert_eq!(export_limits(24_000_024).max_graph_objects, 1_000_001);
-        assert_eq!(export_limits(28_001_072).max_graph_objects, 1_166_711);
-        assert_eq!(export_limits(u64::MAX).max_graph_objects, 5_592_405);
-        assert_eq!(export_limits(u64::MAX).max_graph_edges, 10_000_000);
+        let baseline = Limits::default();
+        let read = |size| export_limits(size, &baseline);
+        assert_eq!(read(0).max_graph_objects, 1_000_000);
+        assert_eq!(read(24_000_024).max_graph_objects, 1_000_001);
+        assert_eq!(read(28_001_072).max_graph_objects, 1_166_711);
+        assert_eq!(read(u64::MAX).max_graph_objects, 5_592_405);
+        assert_eq!(read(u64::MAX).max_graph_edges, 10_000_000);
+    }
+
+    #[test]
+    fn larger_catalog_charges_distinct_indexes_and_caps_the_export_graph() {
+        let limits = Limits {
+            index_bytes: 512 << 20,
+            export_edges: 100_000_000,
+            object_bytes: 256 << 20,
+            decode_bytes: 512 << 20,
+            ..Limits::default()
+        };
+        let usage = IndexUsage::new(limits.index_bytes);
+        let big = 300 << 20;
+        assert!(
+            IndexUsage::new(Limits::default().index_bytes)
+                .next(0, big)
+                .is_err()
+        );
+        usage.record(0, usage.next(0, big).unwrap());
+        assert_eq!(usage.next(0, big).unwrap(), big);
+        let rest = limits.index_bytes - big;
+        assert!(usage.next(1, rest + 1).is_err());
+        let total = usage.next(1, rest).unwrap();
+        let read = export_limits(total, &limits);
+        assert_eq!(read.max_graph_objects, (total / 24) as usize);
+        assert_eq!(
+            export_limits(total + 24, &limits).max_graph_objects,
+            read.max_graph_objects
+        );
+        assert_eq!(read.max_graph_edges, limits.export_edges);
+        assert_eq!(read.max_object_bytes, limits.object_bytes);
+        assert_eq!(read.max_decode_bytes, limits.decode_bytes);
     }
 
     #[test]
     fn index_retry_at_the_limit_does_not_spend_another_catalog_slot() {
-        let usage = IndexUsage::new();
+        let limit = Limits::default().index_bytes;
+        let usage = IndexUsage::new(limit);
         let last = MAX_PACKS - 1;
         let acquire = |ordinal, bytes| {
             let total = usage.next(ordinal, bytes).unwrap();
@@ -668,8 +772,8 @@ mod tests {
         acquire(0, 110 << 20);
         acquire(last, 12 << 20);
         assert_eq!(acquire(last, 12 << 20), 122 << 20);
-        assert_eq!(acquire(64, 6 << 20), MAX_INDEX_BYTES);
-        assert_eq!(acquire(0, 110 << 20), MAX_INDEX_BYTES);
+        assert_eq!(acquire(64, 6 << 20), limit);
+        assert_eq!(acquire(0, 110 << 20), limit);
         assert!(usage.next(63, 1).is_err());
     }
 }

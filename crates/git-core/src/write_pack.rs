@@ -124,7 +124,16 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         objects: &ObjectSelection,
         output: &mut impl Write,
     ) -> Result<WrittenPack> {
-        self.stream_pack(objects, output, PackWriteLimits::default(), None)
+        self.write_transfer_with_limits(objects, output, PackWriteLimits::default())
+    }
+
+    pub(crate) fn write_transfer_with_limits(
+        &self,
+        objects: &ObjectSelection,
+        output: &mut impl Write,
+        limits: PackWriteLimits,
+    ) -> Result<WrittenPack> {
+        self.stream_pack(objects, output, limits, None)
     }
 
     fn stream_pack(

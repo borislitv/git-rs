@@ -124,6 +124,111 @@ DO $$ BEGIN
     END IF;
 END $$;
 
+-- One continuously changing repository, two overdue stable peers and one
+-- new arrival. Use explicit DB timestamps, never a sleep or UUID luck.
+INSERT INTO git_rs.acl_members VALUES ('group:warmers','warm-reader');
+INSERT INTO git_rs.warm_repositories VALUES ('warm_fixture_a','*','warm-reader');
+GRANT EXECUTE ON FUNCTION git_rs.warm_claim(uuid),git_rs.warm_renew(uuid,uuid),
+    git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending() TO warm_fixture_a;
+INSERT INTO git_rs.repositories(id,slug) VALUES
+    ('ac000000-0000-0000-0000-000000000002','warm-stable-one'),
+    ('ac000000-0000-0000-0000-000000000003','warm-stable-two'),
+    ('ac000000-0000-0000-0000-000000000004','warm-new');
+INSERT INTO git_rs.refs
+SELECT id,convert_to('refs/heads/main','UTF8'),decode(repeat('77',20),'hex')
+FROM git_rs.repositories WHERE slug IN ('warm-stable-one','warm-stable-two','warm-new');
+INSERT INTO git_rs.acl_grants(repo_id,principal,role)
+SELECT id,'group:warmers','reader' FROM git_rs.repositories
+WHERE slug IN ('warm-stable-one','warm-stable-two');
+INSERT INTO git_rs.warm_progress(worker,repo_id,observed,principal,due,lease_until)
+SELECT 'warm_fixture_a',id,generation,'warm-reader',
+       statement_timestamp()-CASE slug WHEN 'warm-example' THEN interval '3 minutes'
+                                       WHEN 'warm-stable-one' THEN interval '2 minutes'
+                                       ELSE interval '1 minute' END,'-infinity'
+FROM git_rs.repositories WHERE slug IN ('warm-example','warm-stable-one','warm-stable-two');
+
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+BEGIN
+    IF NOT git_rs.warm_pending() OR
+       git_rs.warm_claim('ac000000-0000-0000-0000-000000000011')
+           IS DISTINCT FROM 'ac000000-0000-0000-0000-000000000001'::uuid THEN
+        RAISE EXCEPTION 'a stable overdue pass was not visible to the scheduler';
+    END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE git_rs.refs SET oid=decode(repeat('88',20),'hex')
+WHERE repo_id='ac000000-0000-0000-0000-000000000001' AND name=convert_to('refs/heads/main','UTF8');
+UPDATE git_rs.repositories SET generation=generation+1 WHERE slug='warm-example';
+INSERT INTO git_rs.acl_grants(repo_id,principal,role)
+VALUES ('ac000000-0000-0000-0000-000000000004','group:warmers','reader');
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE hot CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        peer CONSTANT uuid := 'ac000000-0000-0000-0000-000000000002';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';
+BEGIN
+    IF git_rs.warm_renew(hot,token) OR NOT git_rs.warm_finish(hot,token,3600) THEN
+        RAISE EXCEPTION 'old generation was renewable or could not release its own claim';
+    END IF;
+    IF git_rs.warm_claim(token) IS DISTINCT FROM peer THEN
+        RAISE EXCEPTION 'dirty or unobserved work jumped ahead of the oldest peer';
+    END IF;
+    IF NOT git_rs.warm_finish(peer,token,3600) THEN RAISE EXCEPTION 'first peer lost'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE git_rs.repositories SET generation=generation+1 WHERE slug='warm-example';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE hot CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        peer CONSTANT uuid := 'ac000000-0000-0000-0000-000000000003';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';
+BEGIN
+    IF git_rs.warm_claim(token) IS DISTINCT FROM peer THEN
+        RAISE EXCEPTION 'repeated generation changes starved the second peer';
+    END IF;
+    IF NOT git_rs.warm_finish(peer,token,3600) THEN RAISE EXCEPTION 'second peer lost'; END IF;
+    IF git_rs.warm_claim(token) IS DISTINCT FROM hot THEN
+        RAISE EXCEPTION 'newest generation lost during rotation';
+    END IF;
+    IF NOT git_rs.warm_renew(hot,token) THEN RAISE EXCEPTION 'stale generation delivered'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+-- The new arrival must not disappear behind a fresh stream of dirty pushes.
+UPDATE git_rs.repositories SET generation=generation+1 WHERE slug='warm-example';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE hot CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        peer CONSTANT uuid := 'ac000000-0000-0000-0000-000000000004';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';
+BEGIN
+    IF NOT git_rs.warm_finish(hot,token,1) THEN RAISE EXCEPTION 'cannot yield claim'; END IF;
+    IF git_rs.warm_claim(token) IS DISTINCT FROM peer THEN RAISE EXCEPTION 'new peer starved'; END IF;
+    IF git_rs.warm_claim(token) IS DISTINCT FROM hot THEN
+        RAISE EXCEPTION 'changed repository not scheduled after peers';
+    END IF;
+    IF NOT git_rs.warm_finish(hot,token,3600) THEN RAISE EXCEPTION 'changed generation lost'; END IF;
+    IF git_rs.warm_pending() THEN RAISE EXCEPTION 'the live claim sees itself pending'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE git_rs.warm_progress SET lease_until='-infinity'
+WHERE worker='warm_fixture_a' AND repo_id='ac000000-0000-0000-0000-000000000004';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE repo CONSTANT uuid := 'ac000000-0000-0000-0000-000000000004';
+        lost CONSTANT uuid := 'ac000000-0000-0000-0000-000000000011';
+        replacement CONSTANT uuid := 'ac000000-0000-0000-0000-000000000012';
+BEGIN
+    IF git_rs.warm_claim(replacement) IS DISTINCT FROM repo THEN
+        RAISE EXCEPTION 'interrupted pass did not resume';
+    END IF;
+    IF git_rs.warm_finish(repo,lost,3600) OR git_rs.warm_renew(repo,lost)
+       OR NOT git_rs.warm_finish(repo,replacement,3600) THEN
+        RAISE EXCEPTION 'lost claim modified a replacement turn';
+    END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+
 -- Optional: same disposable instance with cache schema migrated separately.
 -- A contender for the same complete-body key observes Pending; an expired
 -- owner is replaced without requiring a push event or manual job repair.

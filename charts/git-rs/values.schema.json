@@ -59,7 +59,7 @@
         "minCommits":{"type":"integer","minimum":1,"maximum":2000000},
         "intervalSeconds":{"type":"integer","minimum":1,"maximum":3600},
         "segmentEdges":{"type":"integer","minimum":1,"maximum":16384},
-        "initialSegments":{"type":"integer","minimum":1,"maximum":4096},
+        "initialSegments":{"type":"integer","minimum":1,"maximum":65536},
         "initialLanes":{"type":"integer","minimum":1,"maximum":16},
         "rangeMiB":{"type":"integer","minimum":1,"maximum":1024},
         "resources":{"type":"object"}
@@ -113,6 +113,21 @@
     "affinity": {"type": "object"},
     "resources": {"type": "object"},
     "cacheBytes": {"type": "integer", "minimum": 0, "maximum": 1073741824},
+    "capacityLimits": {
+      "type":"object","additionalProperties":false,
+      "properties":{
+        "index_bytes":{"type":"integer","minimum":134217728,"maximum":2147483648},
+        "pack_objects":{"type":"integer","minimum":4000000,"maximum":64000000},
+        "bootstrap_objects":{"type":"integer","minimum":600000,"maximum":64000000},
+        "export_edges":{"type":"integer","minimum":10000000,"maximum":4000000000},
+        "export_bytes":{"type":"integer","minimum":68719476736,"maximum":2199023255552},
+        "upload_job_bytes":{"type":"integer","minimum":1073741824,"maximum":68719476736},
+        "object_bytes":{"type":"integer","minimum":134217728,"maximum":2147483648},
+        "decode_bytes":{"type":"integer","minimum":268435456,"maximum":8589934592},
+        "warm_commits":{"type":"integer","minimum":2000000,"maximum":8000000},
+        "blame_commits":{"type":"integer","minimum":1000000,"maximum":8000000}
+      }
+    },
     "receiveProfile": {"enum": ["baseline-v1", "large-bootstrap-v1", "multipart-bootstrap-v1"]},
     "operationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
     "cpu": {"type": "object", "additionalProperties": false, "properties": {

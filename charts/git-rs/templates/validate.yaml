@@ -23,6 +23,18 @@
 {{- fail "large-v1 serving requires resources.limits.memory" }}
 {{- end }}
 {{- end }}
+{{- with .Values.capacityLimits }}
+{{- $entries := int64 (default 600000 .bootstrap_objects) }}
+{{- if or (gt $entries (int64 (default 4000000 .pack_objects))) (gt (add 1072 (mul 36 $entries)) (int64 (default 134217728 .index_bytes))) }}
+{{- fail "capacityLimits.bootstrap_objects must fit pack_objects and the worst-case index_bytes" }}
+{{- end }}
+{{- if gt (int64 (default 134217728 .object_bytes)) (int64 (default 268435456 .decode_bytes)) }}
+{{- fail "capacityLimits.object_bytes exceeds decode_bytes" }}
+{{- end }}
+{{- if and (gt (int64 .upload_job_bytes) 1073741824) (not (and $.Values.haCache $.Values.haCache.serving (eq $.Values.receiveProfile "baseline-v1"))) }}
+{{- fail "capacityLimits.upload_job_bytes requires large-v1 serving and baseline-v1 receive" }}
+{{- end }}
+{{- end }}
 {{- if ne .Values.receiveProfile "baseline-v1" }}
 {{- if or (not .Values.http.enabled) (ne (int .Values.cpu.concurrency) 1) (ne (int .Values.cpu.waiters) 0) (gt (int64 .Values.cacheBytes) 67108864) }}
 {{- fail (printf "%s requires http.enabled, cpu.concurrency=1, cpu.waiters=0 and cacheBytes <= 67108864" .Values.receiveProfile) }}

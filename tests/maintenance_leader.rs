@@ -104,6 +104,16 @@ fn partial_source_refresh_cannot_admit_direct_clients_or_workers() -> Result<()>
             metadata::sql(&format!("ALTER {kind} unavailable RENAME TO {name};"))?;
             assert!(metadata::source_initialized()?, "{name}");
         }
+        // Simulate the last fixed-size layout 3. Readers must not start
+        // before publication and admission agree on the catalog policy.
+        metadata::sql(
+            "ALTER TABLE receive_closed_packs DROP CONSTRAINT receive_closed_entries_bound,
+             ADD CONSTRAINT receive_closed_packs_entries_check CHECK (entries BETWEEN 1 AND 600000);",
+        )?;
+        assert!(!metadata::source_initialized()?);
+        assert!(metadata::leased_snapshot(slug, "alice", true).is_err());
+        metadata::migrate()?;
+        assert!(metadata::source_initialized()?);
         // The early v3 journal accepted a single all-or-nothing decision.
         // Its old signature must neither admit a new writer nor survive refresh.
         metadata::sql(

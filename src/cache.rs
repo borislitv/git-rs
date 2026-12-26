@@ -115,7 +115,7 @@ impl Cache {
     /// reservation, eviction and private-read fallback still apply.
     pub fn source(capacity: usize, large: bool) -> Self {
         let limit = if large {
-            (capacity / 2).clamp(8 << 20, 128 << 20)
+            (capacity / 2).clamp(8 << 20, crate::capacity_limits::get().index_bytes as usize)
         } else {
             8 << 20
         };

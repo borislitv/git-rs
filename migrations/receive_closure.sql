@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS receive_closed_packs (
     operation_id uuid NOT NULL REFERENCES operations(id),
     storage_epoch bigint NOT NULL CHECK (storage_epoch >= 0),
     validator integer NOT NULL CHECK (validator > 0),
-    entries integer NOT NULL CHECK (entries BETWEEN 1 AND 600000),
+    entries integer NOT NULL CONSTRAINT receive_closed_entries_bound CHECK (entries BETWEEN 1 AND 64000000),
     native_hash text NOT NULL,
     idx_key text NOT NULL,
     pack_digest text NOT NULL,
@@ -16,6 +16,18 @@ CREATE TABLE IF NOT EXISTS receive_closed_packs (
     idx_size bigint NOT NULL
 );
 REVOKE ALL ON receive_closed_packs FROM PUBLIC;
+
+-- Existing layout-3 databases have the original 600k profile as a CHECK.
+-- Keep the physical ceiling here; the configured admission runs before intake.
+DO $upgrade$
+BEGIN
+    IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='git_rs.receive_closed_packs'::regclass
+               AND conname='receive_closed_packs_entries_check') THEN
+        ALTER TABLE receive_closed_packs
+            DROP CONSTRAINT receive_closed_packs_entries_check,
+            ADD CONSTRAINT receive_closed_entries_bound CHECK (entries BETWEEN 1 AND 64000000);
+    END IF;
+END $upgrade$;
 
 -- Serving and maintenance must agree on exactly which immutable publication
 -- the proof belongs to. Callers must also match their held storage epoch.

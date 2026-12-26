@@ -133,7 +133,13 @@ fn acquire(slug: &str, reader: Reader<'_>, admitted: &CpuAdmission<'_>) -> Resul
     }
     let io = admitted.io_control();
     io.control().check()?;
-    let source = Source::acquire_snapshot(slug, reader, io.operation().clone(), admitted.budget())?;
+    let source = Source::acquire_snapshot_with_limits(
+        slug,
+        reader,
+        io.operation().clone(),
+        admitted.budget(),
+        *crate::capacity_limits::get(),
+    )?;
     source.check()?;
     Ok(source)
 }
@@ -198,7 +204,8 @@ impl Upload {
                     .map(|(name, id)| (name.as_slice(), gix_hash::ObjectId::from(id.0))),
                 &source.snapshot.default_ref,
                 version,
-            )
+            )?
+            .with_pack_limits(source.export_pack_limits())
         };
         match mode {
             Mode::Ssh => {

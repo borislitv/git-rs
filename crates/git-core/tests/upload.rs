@@ -3,7 +3,7 @@ use std::{
     io::{self, Cursor, Write},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,7 +24,21 @@ use git_rs_core::{
 struct Source {
     identity: SnapshotIdentity,
     objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    headers: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
+}
+
+fn source() -> Source {
+    Source {
+        identity: SnapshotIdentity {
+            source: b"upload-depth-round".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: gix_hash::Kind::Sha1,
+        },
+        objects: BTreeMap::new(),
+        headers: Arc::default(),
+        dropped: Arc::default(),
+    }
 }
 
 impl Drop for Source {
@@ -40,6 +54,7 @@ impl VerifiedObjectProvider for Source {
 
     fn header(&self, id: &oid, control: &Control) -> Result<Option<Header>> {
         control.check()?;
+        self.headers.fetch_add(1, Ordering::Relaxed);
         Ok(self.objects.get(id).map(|(kind, bytes)| Header {
             kind: *kind,
             size: bytes.len() as u64,
@@ -85,17 +100,9 @@ impl Fixture {
     }
 
     fn graph(version: Version, merge: bool) -> Self {
-        let dropped = Arc::new(AtomicBool::new(false));
-        let identity = SnapshotIdentity {
-            source: b"upload-depth-round".to_vec(),
-            generation: b"one".to_vec(),
-            object_hash: gix_hash::Kind::Sha1,
-        };
-        let mut source = Source {
-            identity: identity.clone(),
-            objects: BTreeMap::new(),
-            dropped: dropped.clone(),
-        };
+        let mut source = source();
+        let identity = source.identity.clone();
+        let dropped = source.dropped.clone();
         let tree = object(&mut source, Kind::Tree, Vec::new());
         let side = object(&mut source, Kind::Commit, format!(
             "tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\nside\n"
@@ -160,6 +167,66 @@ impl Fixture {
 
 fn packet(line: &str) -> Vec<u8> {
     format!("{:04x}{line}", line.len() + 4).into_bytes()
+}
+
+#[test]
+fn selection_probes_shared_objects_once_but_checks_every_edge() -> Result<()> {
+    let mut source = source();
+    let a = object(&mut source, Kind::Blob, b"a".to_vec());
+    let b = object(&mut source, Kind::Blob, b"b".to_vec());
+    let trees = ["a", "b", "c", "d"].map(|name| {
+        let mut bytes = format!("100644 {name}\0").into_bytes();
+        bytes.extend_from_slice(a.as_bytes());
+        bytes.extend_from_slice(b"100644 z\0");
+        bytes.extend_from_slice(b.as_bytes());
+        object(&mut source, Kind::Tree, bytes)
+    });
+    let mut bytes = b"40000 dir\0".to_vec();
+    bytes.extend_from_slice(a.as_bytes());
+    let broken = object(&mut source, Kind::Tree, bytes);
+    let extra = object(&mut source, Kind::Blob, b"extra".to_vec());
+    let identity = source.identity.clone();
+    let headers = source.headers.clone();
+    let budget = CapacityBudget::new(64 * 1024);
+    let session = SnapshotSession::open(
+        source,
+        &identity,
+        Control::new(Instant::now() + Duration::from_secs(10)),
+        budget.clone(),
+        ReadLimits {
+            max_graph_objects: 6,
+            max_graph_edges: 8,
+            ..ReadLimits::default()
+        },
+    )?;
+    let common = session.select_objects([a], None, &[])?;
+    for excluded in [None, Some(&common)] {
+        headers.store(0, Ordering::Relaxed);
+        let selected = session.select_objects(trees, excluded, &[])?;
+        assert_eq!(headers.load(Ordering::Relaxed), 6);
+        assert_eq!(selected.contains(&a), excluded.is_none());
+        assert!(selected.contains(&b) && trees.iter().all(|id| selected.contains(id)));
+
+        // LIFO visits the valid tree first, then a directory naming its blob.
+        headers.store(0, Ordering::Relaxed);
+        let error = session
+            .select_objects([broken, trees[0]], excluded, &[])
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "selected graph edge type mismatch");
+        assert_eq!(headers.load(Ordering::Relaxed), 4);
+    }
+    // Omitted and included objects must still share a single object limit.
+    headers.store(0, Ordering::Relaxed);
+    assert!(
+        session
+            .select_objects(trees.into_iter().chain([extra]), Some(&common), &[])
+            .is_err()
+    );
+    assert_eq!(headers.load(Ordering::Relaxed), 6);
+    drop(common);
+    assert_eq!(budget.used(), 0);
+    Ok(())
 }
 
 #[test]

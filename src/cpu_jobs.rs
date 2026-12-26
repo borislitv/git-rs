@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Baseline/generic live capacity shared by provider, decoder, vendor and serializer.
-/// Explicit blame policies can select a different allowance on this same runtime;
+/// Blame and upload can select different allowances on this same runtime;
 /// generic admission below always retains this baseline value.
 /// Source mappings retain their separate catalog/file bounds. Admission counts
 /// completed outputs too; a configured 2+1 admits at most three such owners.
@@ -168,6 +168,7 @@ pub struct CpuJobs {
     upload_waiters: Arc<process::Admission>,
     receive_reserve: Option<Arc<process::Admission>>,
     blame_job_bytes: usize,
+    upload_job_bytes: usize,
     receive_profile: crate::receive::ResourceProfile,
 }
 
@@ -181,7 +182,7 @@ impl CpuJobs {
         queued: usize,
         bytes: usize,
     ) -> Result<Self> {
-        Self::build(workers, queued, bytes, Default::default(), false)
+        Self::build(workers, queued, bytes, JOB_BYTES, Default::default(), false)
     }
 
     pub(crate) fn with_profiles(
@@ -191,15 +192,40 @@ impl CpuJobs {
         receive: crate::receive::ResourceProfile,
         jobs_budget: Option<usize>,
     ) -> Result<Self> {
+        Self::with_upload_job_bytes(
+            workers,
+            queued,
+            blame,
+            receive,
+            jobs_budget,
+            crate::capacity_limits::get().upload_job_bytes,
+        )
+    }
+
+    pub(crate) fn with_upload_job_bytes(
+        workers: usize,
+        queued: usize,
+        blame: crate::blame::ResourceProfile,
+        receive: crate::receive::ResourceProfile,
+        jobs_budget: Option<usize>,
+        upload_job_bytes: usize,
+    ) -> Result<Self> {
         blame.validate_capacity(workers, queued)?;
+        let large_reader =
+            blame == crate::blame::ResourceProfile::LargeV1 && !receive.is_bootstrap();
+        if upload_job_bytes > JOB_BYTES && (!large_reader || jobs_budget.is_none()) {
+            return Err(invalid(
+                "larger uploads require a sized large-v1 reader and ordinary receive",
+            ));
+        }
         // Never add a second owner to unsized installations. The extra worker
         // is private to ordinary receive; reads cannot borrow it or vice versa.
         let reserve = if let Some(available) = jobs_budget
-            && blame == crate::blame::ResourceProfile::LargeV1
-            && !receive.is_bootstrap()
+            && large_reader
         {
             if blame
                 .job_bytes()
+                .max(upload_job_bytes)
                 .checked_add(JOB_BYTES)
                 .is_none_or(|need| need > available)
             {
@@ -211,7 +237,14 @@ impl CpuJobs {
         } else {
             false
         };
-        Self::build(workers, queued, blame.job_bytes(), receive, reserve)
+        Self::build(
+            workers,
+            queued,
+            blame.job_bytes(),
+            upload_job_bytes,
+            receive,
+            reserve,
+        )
     }
 
     pub(crate) fn resized(&self, workers: usize, queued: usize) -> Result<Self> {
@@ -219,6 +252,7 @@ impl CpuJobs {
             workers,
             queued,
             self.blame_job_bytes,
+            self.upload_job_bytes,
             self.receive_profile,
             self.receive_reserve.is_some(),
         )
@@ -228,10 +262,14 @@ impl CpuJobs {
         workers: usize,
         queued: usize,
         bytes: usize,
+        upload_job_bytes: usize,
         receive_profile: crate::receive::ResourceProfile,
         reserve: bool,
     ) -> Result<Self> {
         receive_profile.validate_capacity(workers, queued)?;
+        if reserve && (workers, queued) != (1, 0) {
+            return Err(invalid("sized serving requires one direct read slot"));
+        }
         if !(1..=4).contains(&workers) || queued > 3 || workers + queued > 4 {
             return Err(invalid(
                 "CPU capacity requires concurrency in 1..=4, waiters in 0..=3 and total <=4",
@@ -256,6 +294,7 @@ impl CpuJobs {
             }),
             receive_reserve: reserve.then(|| process::Admission::new(1)),
             blame_job_bytes: bytes,
+            upload_job_bytes,
             receive_profile,
         })
     }
@@ -336,7 +375,7 @@ impl CpuJobs {
             }
         };
         io.operation().check()?;
-        Ok(Some(self.admitted_job(io, permit, JOB_BYTES)))
+        Ok(Some(self.admitted_job(io, permit, self.upload_job_bytes)))
     }
 
     pub(crate) fn try_admit_receive(
@@ -541,6 +580,69 @@ mod tests {
             drop(owner);
             assert!(discover().is_some());
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn larger_uploads_require_sized_exclusive_reads_and_leave_the_push_reserve() {
+        use super::JOB_BYTES;
+        use crate::blame::ResourceProfile::{BaselineV1, LargeV1};
+
+        let upload = 6 * JOB_BYTES;
+        let need = upload + JOB_BYTES;
+        let sized = |workers, queued, profile, available| {
+            CpuJobs::with_upload_job_bytes(
+                workers,
+                queued,
+                profile,
+                Default::default(),
+                available,
+                upload,
+            )
+        };
+        assert!(sized(1, 0, LargeV1, None).is_err());
+        assert!(sized(1, 0, BaselineV1, Some(need)).is_err());
+        assert!(sized(2, 0, LargeV1, Some(need)).is_err());
+        assert!(sized(1, 1, LargeV1, Some(need)).is_err());
+        assert!(sized(1, 0, LargeV1, Some(need - 1)).is_err());
+        assert!(
+            CpuJobs::with_upload_job_bytes(
+                1,
+                0,
+                LargeV1,
+                crate::receive::ResourceProfile::LargeBootstrapV1,
+                Some(need),
+                upload,
+            )
+            .is_err()
+        );
+        assert!(
+            CpuJobs::with_upload_job_bytes(
+                1,
+                0,
+                LargeV1,
+                Default::default(),
+                Some(LargeV1.job_bytes() + JOB_BYTES - 1),
+                2 * JOB_BYTES,
+            )
+            .is_err()
+        );
+        let cpu = sized(1, 0, LargeV1, Some(need)).unwrap();
+        assert!(cpu.resized(1, 1).is_err());
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let fetch = cpu
+            .admit_upload(Operation::new(5), &socket)
+            .unwrap()
+            .unwrap();
+        let _bytes = fetch.budget().reservation(upload).unwrap();
+        assert!(fetch.budget().reservation(1).is_err());
+        assert!(cpu.try_admit(Operation::new(5)).unwrap().is_none());
+        let push = cpu
+            .try_admit_receive(Operation::new(5), false)
+            .unwrap()
+            .unwrap();
+        let _push_bytes = push.budget().reservation(JOB_BYTES).unwrap();
+        assert!(push.budget().reservation(1).is_err());
     }
 
     #[cfg(target_pointer_width = "64")]

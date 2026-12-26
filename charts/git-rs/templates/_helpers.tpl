@@ -77,6 +77,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{- define "git-rs.pgEnv" -}}
+{{- with .Values.capacityLimits }}
+- name: GIT_RS_CAPACITY_LIMITS
+  value: {{ . | mustToJson | quote }}
+{{- end }}
 - name: PGHOST
   {{- if include "git-rs.defaultPgEnabled" . }}
   value: {{ default (printf "%s-rw" (include "git-rs.pgName" .)) .Values.postgresql.host | quote }}

@@ -154,7 +154,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             progress,
         };
         let mut raw = |id: &oid| source.raw_blob(id, &mut raw_metadata);
-        let max_commits = self.limits.max_graph_objects.min(MAX_COMMITS);
+        let max_commits = options.max_commits(self.limits);
         let mut poll = blame_cpu_poll(&self.control);
         let mut check = |event: gix_diff::blob::control::Checkpoint| {
             if event.stage == Stage::Commit
@@ -276,10 +276,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             .expect("live summary")
             .into_complete()
             .expect("terminal summary");
-        let max = self.limits.max_graph_objects.min(MAX_COMMITS);
-        if admitted.outcome().statistics.commits_traversed > max {
-            return Err(BlameError::WorkLimit);
-        }
+        let max = options.max_commits(self.limits);
         let mut complete = CompleteBlame {
             admitted,
             target: request.commit.to_owned(),
@@ -290,6 +287,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             control: self.control.clone(),
             capacity: self.capacity.clone(),
         };
+        if complete.statistics().commits_traversed > max {
+            return Err(BlameError::WorkLimit);
+        }
         let trace = complete.trace();
         if complete.blob().len() > MAX_BLOB_BYTES {
             return Err(BlameError::BlobTooLarge);

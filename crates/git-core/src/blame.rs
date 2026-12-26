@@ -37,7 +37,6 @@ pub use gix_blame::Tuning as BlameTuning;
 
 pub const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
-const MAX_COMMITS: usize = 1_000_000;
 // Match the pinned vendor's total-object bound, not its per-name metadata bound.
 const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -132,11 +131,32 @@ pub struct BlameRequest<'a> {
 #[derive(Clone, Debug)]
 pub struct BlameOptions {
     tuning: gix_blame::Tuning,
+    commit_limit: usize,
     canonical: [u8; 32],
 }
 
 impl BlameOptions {
+    pub const DEFAULT_COMMIT_LIMIT: usize = 1_000_000;
+    pub const MAX_COMMIT_LIMIT: usize = 8_000_000;
+
     pub fn native_root(tuning: BlameTuning) -> Self {
+        Self::new(tuning, Self::DEFAULT_COMMIT_LIMIT)
+    }
+
+    /// Opt in to a deeper, separately cache-keyed history. The caller must
+    /// also admit that history in the session; tighter read limits still win.
+    pub fn with_commit_limit(self, commits: usize) -> Result<Self, BlameError> {
+        if !(Self::DEFAULT_COMMIT_LIMIT..=Self::MAX_COMMIT_LIMIT).contains(&commits) {
+            return Err(BlameError::InvalidRequest);
+        }
+        Ok(Self::new(self.tuning, commits))
+    }
+
+    fn max_commits(&self, limits: ReadLimits) -> usize {
+        self.commit_limit.min(limits.max_graph_objects)
+    }
+
+    fn new(tuning: BlameTuning, commit_limit: usize) -> Self {
         let mut canonical = [0; 32];
         canonical[..8].copy_from_slice(b"GRCBLM01");
         canonical[8] = 1; // NativeRootV1
@@ -150,11 +170,15 @@ impl BlameOptions {
             | (u8::from(tuning.bounded_resource_cache) << 3)
             | (u8::from(tuning.index_changes) << 4);
         canonical[17] = 1; // fixed quotePath=true, UTF-8 metadata output
-        canonical[18..22].copy_from_slice(&(MAX_COMMITS as u32).to_be_bytes());
+        canonical[18..22].copy_from_slice(&(commit_limit as u32).to_be_bytes());
         canonical[22..26].copy_from_slice(&(MAX_BLOB_BYTES as u32).to_be_bytes());
         canonical[26..30].copy_from_slice(&(MAX_BODY_BYTES as u32).to_be_bytes());
         canonical[30] = 2; // native iconv, atomic original-message fallback
-        Self { tuning, canonical }
+        Self {
+            tuning,
+            commit_limit,
+            canonical,
+        }
     }
 
     pub fn canonical_bytes(&self) -> &[u8] {
@@ -184,7 +208,7 @@ impl BlameOptions {
         ReadLimits {
             max_object_bytes: MAX_BLOB_BYTES,
             max_metadata_bytes: MAX_METADATA_HEADER_BYTES,
-            max_graph_objects: MAX_COMMITS,
+            max_graph_objects: self.commit_limit,
             max_graph_edges: 8_000_000,
             ..ReadLimits::default()
         }
@@ -933,7 +957,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         platform
             .validate_controlled_raw()
             .map_err(|_| BlameError::UnsupportedContract)?;
-        let max_commits = self.limits.max_graph_objects.min(MAX_COMMITS);
+        let max_commits = options.max_commits(self.limits);
         let mut poll = blame_cpu_poll(&self.control);
         let mut check = |event: gix_diff::blob::control::Checkpoint| {
             let checked = poll(event.stage);

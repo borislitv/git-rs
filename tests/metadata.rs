@@ -977,6 +977,63 @@ fn catalog_multi_pack_overflow_rolls_back_earlier_attachment() {
 
 #[test]
 #[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
+fn raised_catalog_budget_is_atomic_and_does_not_leak_to_other_writers() {
+    const PROFILE: &str = r#"{"index_bytes":268435456}"#;
+    if std::env::var("GIT_RS_CAPACITY_LIMITS").as_deref() != Ok(PROFILE) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "raised_catalog_budget_is_atomic_and_does_not_leak_to_other_writers",
+            ])
+            .env("GIT_RS_CAPACITY_LIMITS", PROFILE)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    git_rs::capacity_limits::configure().unwrap();
+    process::Operation::new(120).enter(|| {
+        let (slug, snapshot, lease) = catalog_fixture_with_index_size(1, 128 << 20);
+        let id = git_rs::scratch::identifier().unwrap();
+        let mut packs = [
+            catalog_pack(&snapshot.id, &id, 2),
+            catalog_pack(&snapshot.id, &id, 3),
+        ];
+        packs[0].idx_size = 128 << 20;
+        packs[1].idx_size = 1;
+        stage_catalog_packs(&snapshot.id, &id, &packs);
+        let publish = |items: &[metadata::Pack]| {
+            metadata::publish(
+                &snapshot,
+                &lease,
+                &id,
+                "alice",
+                &[catalog_update("archive")],
+                &[true],
+                items,
+            )
+        };
+        let before = publication_state(&snapshot.id);
+        assert!(publish(&packs).is_err());
+        assert_eq!(publication_state(&snapshot.id), before);
+        assert_eq!(publish(&packs[..1]).unwrap(), 1);
+        let current = metadata::snapshot(&slug, "alice", false).unwrap();
+        assert_eq!(current.packs.len(), 2);
+        assert_eq!(current.refs[b"refs/heads/archive".as_slice()], Oid([1; 20]));
+        assert_eq!(
+            metadata::sql(
+                "SELECT coalesce(current_setting('git_rs.catalog_index_bytes',true),'') = '';"
+            )
+            .unwrap()
+            .trim(),
+            "t"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database configured with PG* variables; run serially"]
 fn catalog_index_bytes_bound_counts_only_committed_physical_rows() {
     process::Operation::new(120).enter(|| {
         // Metadata-only sizes: the first attachment reaches exactly 128 MiB,

@@ -17,6 +17,16 @@ const INVALID: BlameError = BlameError::Corrupt("invalid lineage transition");
 type Id = [u8; 20];
 const ROOT: Id = [0; 20];
 
+// A terminal step attributes the root itself; only nonterminal steps consume
+// physical parent edges. Never allow a broader general-purpose graph session
+// to take lineage past the native blame ceiling.
+fn commit_limit(limits: ReadLimits) -> usize {
+    limits
+        .max_graph_objects
+        .min(limits.max_graph_edges.saturating_add(1))
+        .min(BlameOptions::MAX_COMMIT_LIMIT)
+}
+
 /// Youngest commit in the next block and its physical blob. The terminal
 /// transition is explicitly marked and cannot be substituted for an open one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +39,7 @@ pub struct LocalBlock {
     bytes: CapacityBuffer,
     next: Option<Link>,
     steps: usize,
+    limit: usize,
 }
 
 impl LocalBlock {
@@ -50,6 +61,7 @@ pub struct LocalSpan {
     start: Id,
     budget: CapacityBudget,
     count: usize,
+    limit: usize,
 }
 
 pub struct LocalProjection {
@@ -77,16 +89,23 @@ impl LocalSpan {
             start,
             budget: budget.clone(),
             count: 0,
+            limit: BlameOptions::MAX_COMMIT_LIMIT,
         })
     }
 
     pub fn push(&mut self, block: &LocalBlock, control: &Control) -> Result<(), BlameError> {
+        let limit = self.limit.min(block.limit);
+        let count = self.count + block.steps();
+        if count + usize::from(block.next().is_some()) > limit {
+            return Err(BlameError::WorkLimit);
+        }
         let size = block.bytes().len() as u32;
         self.raw
             .extend_controlled(&size.to_be_bytes(), INDEX_LIMIT, control)?;
         self.raw
             .extend_controlled(block.bytes(), INDEX_LIMIT, control)?;
-        self.count += block.steps();
+        self.limit = limit;
+        self.count = count;
         Ok(())
     }
 
@@ -99,7 +118,7 @@ impl LocalSpan {
 
     pub fn compact(self, control: &Control) -> Result<LocalProjection, BlameError> {
         let mut r = Reader(self.raw.as_slice());
-        let mut replay = Replay::new(self.start, control, &self.budget);
+        let mut replay = Replay::bounded(self.start, control, &self.budget, self.limit);
         while !r.0.is_empty() {
             replay.authenticated(r.field()?)?;
         }
@@ -123,7 +142,7 @@ impl LocalSpan {
         bytes.extend_from_slice(&end.blob)?;
         bytes.extend_from_slice(&lines.to_be_bytes())?;
         bytes.extend_from_slice(&(self.count as u32).to_be_bytes())?;
-        full.encode(&mut bytes, control, &self.budget)?;
+        full.encode(&mut bytes, control, &self.budget, self.count)?;
         Ok(LocalProjection {
             bytes,
             next: next.map(|(l, _)| l),
@@ -396,7 +415,14 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         steps: usize,
     ) -> Result<Option<LocalBlock>, BlameError> {
         self.validate_blame_request(request)?;
-        if steps == 0 || steps > self.limits.max_graph_edges.min(MAX_COMMITS) {
+        let limit = commit_limit(self.limits);
+        // A requested window may end early at the root. Preserve the default
+        // request ceiling even for tighter sessions; charge actual parents below.
+        let max_steps = self
+            .limits
+            .max_graph_edges
+            .min(limit.max(BlameOptions::DEFAULT_COMMIT_LIMIT));
+        if steps == 0 || steps > max_steps {
             return Err(BlameError::WorkLimit);
         }
         let Some(mut new) = self.version(request.commit, request.path)? else {
@@ -414,9 +440,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 None => None,
                 // The tip and i-1 parents have already been read. A terminal
                 // transition at the root needs no additional physical commit.
-                Some(_) if i >= self.limits.max_graph_objects.min(MAX_COMMITS) => {
-                    return Err(BlameError::WorkLimit);
-                }
+                Some(_) if i >= limit => return Err(BlameError::WorkLimit),
                 Some(parent) => match self.version(&parent, request.path)? {
                     Some(v) => Some(v),
                     None => return Ok(None),
@@ -466,6 +490,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     bytes: out,
                     next,
                     steps: i,
+                    limit,
                 }));
             }
             new = old.ok_or(INVALID)?;
@@ -540,8 +565,9 @@ impl<'a> Projection<'a> {
         out: &mut CapacityBuffer,
         control: &Control,
         budget: &CapacityBudget,
+        steps: usize,
     ) -> Result<(), BlameError> {
-        let mut origins = Map::<ObjectId, u32>::new(budget.clone(), MAX_COMMITS)
+        let mut origins = Map::<ObjectId, u32>::new(budget.clone(), steps)
             .map_err(|e| source_error(e.as_ref()))?;
         let mut next = 1u32;
         let mut write = |bytes: &[u8]| out.extend_controlled(bytes, INDEX_LIMIT, control);
@@ -713,6 +739,7 @@ pub struct Replay<'a> {
     stack: Vec<Option<Projection<'a>>>,
     expected: Option<(Link, u32)>,
     count: usize,
+    limit: usize,
     control: Control,
     budget: CapacityBudget,
     start: Id,
@@ -721,8 +748,24 @@ pub struct Replay<'a> {
 
 impl<'a> Replay<'a> {
     pub fn new(start: Id, control: &Control, budget: &CapacityBudget) -> Self {
+        Self::bounded(start, control, budget, BlameOptions::DEFAULT_COMMIT_LIMIT)
+    }
+
+    /// Enforce the authenticated producer's read policy during parsing, before
+    /// allocating projection rows. Rendering rechecks the live session limits.
+    pub fn with_limits(
+        start: Id,
+        control: &Control,
+        budget: &CapacityBudget,
+        limits: ReadLimits,
+    ) -> Self {
+        Self::bounded(start, control, budget, commit_limit(limits))
+    }
+
+    fn bounded(start: Id, control: &Control, budget: &CapacityBudget, limit: usize) -> Self {
         Self {
             stack: Vec::new(),
+            limit,
             count: 0,
             expected: None,
             control: control.clone(),
@@ -735,6 +778,7 @@ impl<'a> Replay<'a> {
     /// and expected key the caller verified before parsing. Every edge must
     /// consume both coordinate spaces exactly.
     pub fn authenticated(&mut self, bytes: &'a [u8]) -> Result<Option<Link>, BlameError> {
+        self.control.check()?;
         let mut r = Reader(bytes);
         let compact = match r.take(4)? {
             b"GLP1" if bytes.len() <= INDEX_LIMIT => true,
@@ -759,7 +803,8 @@ impl<'a> Replay<'a> {
             let m = r.number()?;
             let steps = r.number()? as usize;
             if steps == 0
-                || steps > MAX_COMMITS - self.count
+                || steps > self.limit - self.count
+                || (steps == self.limit - self.count && parent.commit != ROOT)
                 || link.commit == ROOT
                 || link.blob == ROOT
                 || n as usize > MAX_BLOB_BYTES
@@ -777,7 +822,7 @@ impl<'a> Replay<'a> {
         }
         while !r.0.is_empty() {
             self.control.check()?;
-            if self.count >= MAX_COMMITS || n as usize > MAX_BLOB_BYTES || link.commit == ROOT {
+            if self.count >= self.limit || n as usize > MAX_BLOB_BYTES || link.commit == ROOT {
                 return Err(INVALID);
             }
             let parent = r.link()?;
@@ -786,6 +831,7 @@ impl<'a> Replay<'a> {
             let fields = r.field()?;
             if (parent.commit == ROOT) != (parent.blob == ROOT)
                 || (parent.commit == ROOT && m != 0)
+                || (self.count + 1 == self.limit && parent.commit != ROOT)
                 || m as usize > MAX_BLOB_BYTES
             {
                 return Err(INVALID);
@@ -888,8 +934,7 @@ impl<'a> Replay<'a> {
         session.validate_blame_request(request)?;
         if self.expected.is_some()
             || self.count == 0
-            || self.count > session.limits.max_graph_objects
-            || self.count - 1 > session.limits.max_graph_edges
+            || self.count > commit_limit(session.limits)
             || request.commit.as_bytes() != self.start
             || !self.budget.shares_with(&session.capacity)
         {

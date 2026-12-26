@@ -202,6 +202,14 @@ fn resource_selector_and_capacity_reconfiguration_preserve_explicit_policy() {
 fn resource_profiles_preserve_object_body_metadata_depth_and_graph_contracts() {
     let options = git_rs_core::blame::BlameOptions::default();
     let baseline = ResourceProfile::BaselineV1.read_limits(&options);
+    let deep = options.clone().with_commit_limit(8_000_000).unwrap();
+    assert_eq!(
+        ResourceProfile::BaselineV1
+            .read_limits(&deep)
+            .max_graph_objects,
+        baseline.max_graph_objects,
+        "an explicit core option must not increase the baseline service budget"
+    );
     for (profile, decode, cache, entry, retained) in [
         (
             ResourceProfile::BaselineV1,

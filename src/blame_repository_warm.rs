@@ -22,6 +22,7 @@ use git_rs_core::{CapacityBudget, Control, SnapshotSession};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +30,6 @@ use std::{
 #[path = "blame_path_census.rs"]
 mod census;
 
-const MAX_COMMITS: usize = 2_000_000;
 const MAX_EDGES: usize = 8_000_000;
 const SELECTION_BYTES: usize = 8 << 20;
 const RETAINED_BYTES: usize = 512 << 20;
@@ -79,6 +79,222 @@ struct Index {
     selection: Selection,
     reused: usize,
     edges: usize,
+    partial: Option<Box<Census>>,
+}
+
+// A partial walk is private to the exact head list and base index. Never
+// expose its unconfirmed counts or parent hints to target selection.
+struct Census {
+    delta: Index,
+    need: BTreeSet<Id>,
+    head: usize,
+    pending: Vec<Id>,
+}
+
+// Only an ordering hint, never a source claim or evidence of readiness.
+struct Position {
+    branch: Vec<u8>,
+    tip: Oid,
+    boundary: Boundary,
+}
+
+#[derive(Default)]
+struct Boundary {
+    path: Vec<u8>,
+    interrupted: bool,
+}
+
+#[derive(Default)]
+struct Cursor {
+    scope: Option<u64>,
+    listing: Option<u64>,
+    visited: usize,
+    first: usize,
+    head: Option<usize>,
+    next: Option<Position>,
+    stop: Boundary,
+    resume: initial::Resume,
+    attempted: usize,
+    failures: usize,
+}
+
+impl Cursor {
+    // At most one unfinished target and one wrap boundary.
+    const BASE: usize = size_of::<Self>() + 128;
+    const MAX_HINT: usize = Self::BASE + crate::protocol::MAX_REF + 2 * 4096;
+
+    fn bind<'a>(
+        &mut self,
+        scope: Option<(&str, &str, u64)>,
+        heads: impl Iterator<Item = (&'a [u8], Oid)>,
+    ) {
+        let mut hash = DefaultHasher::new();
+        scope.hash(&mut hash);
+        let scope = Some(hash.finish());
+        let mut same = None;
+        let mut successor = None;
+        for (i, (branch, tip)) in heads.enumerate() {
+            (branch, tip.0).hash(&mut hash);
+            if let Some(next) = &self.next {
+                if same.is_none() && tip == next.tip {
+                    same = Some(i);
+                }
+                if successor.is_none() && branch >= next.branch.as_slice() {
+                    successor = Some((i, branch == next.branch.as_slice()));
+                }
+            }
+        }
+        let listing = Some(hash.finish());
+        if self.scope != scope || self.listing != listing {
+            // Discard the unfinished calculation, even for an unchanged tip.
+            // Prefer a live alias of that tip, otherwise seek by branch.
+            let (first, keep_path) = if self.scope == scope {
+                same.map(|i| (i, true)).or(successor).unwrap_or_default()
+            } else {
+                (0, false)
+            };
+            *self = Self {
+                scope,
+                listing,
+                first,
+                next: self.next.take().filter(|_| keep_path),
+                // A moving peer branch invalidates the partial graph, but
+                // replaying the same prefix must not consume every turn.
+                visited: if self.scope == scope && self.visited != usize::MAX {
+                    self.visited
+                } else {
+                    0
+                },
+                ..Self::default()
+            };
+        }
+    }
+
+    // A generation can change in the middle of a pass even with no peers
+    // waiting. Keep only the ordering hint, never a partial computation,
+    // successful count or permission from the aborted delivery.
+    fn retry(self) -> Option<Self> {
+        let visited = if self.visited == usize::MAX {
+            0
+        } else {
+            self.visited
+        };
+        (self.next.is_some() || visited != 0).then_some(Self {
+            scope: self.scope,
+            visited,
+            next: self.next,
+            ..Self::default()
+        })
+    }
+
+    // Use virtual head numbers so an unchanged listing can resume on either
+    // side of the wrap. Split only the starting tip, visiting its prefix last.
+    fn order<F: Fn(usize) -> Oid>(
+        &mut self,
+        len: usize,
+        tip: F,
+    ) -> impl Iterator<Item = (usize, usize, bool)> + use<F> {
+        if self.head.is_none() {
+            self.stop = self.next.take().map(|p| p.boundary).unwrap_or_default();
+            self.head = Some(self.first);
+        }
+        let start = self.head.expect("started pass");
+        let wrap = self.first + len;
+        let end = wrap + usize::from(!self.stop.path.is_empty());
+        let mut seen = BTreeSet::new();
+        (self.first..end).filter_map(move |number| {
+            let index = number % len;
+            let prefix = number == wrap;
+            ((prefix || seen.insert(tip(index))) && number >= start)
+                .then_some((number, index, prefix))
+        })
+    }
+
+    fn remaining<'a>(
+        &self,
+        head: usize,
+        prefix: bool,
+        selected: &'a BTreeSet<Vec<u8>>,
+    ) -> std::collections::btree_set::Range<'a, Vec<u8>> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        // Resume an interrupted calculation in place on an unchanged listing.
+        // If it had to be discarded, retry it *after* the other targets, lest
+        // one expensive file consume every turn while another branch moves.
+        let boundary = self.stop.path.as_slice();
+        let start = if Some(head) == self.head
+            && let Some(next) = &self.next
+        {
+            Included(next.boundary.path.as_slice())
+        } else if head != self.first {
+            Unbounded
+        } else if self.stop.interrupted {
+            Excluded(boundary)
+        } else {
+            Included(boundary)
+        };
+        let end = if !prefix {
+            Unbounded
+        } else if self.stop.interrupted {
+            Included(boundary)
+        } else {
+            Excluded(boundary)
+        };
+        selected.range::<[u8], _>((start, end))
+    }
+
+    fn resume_at(&mut self, head: usize, branch: &[u8], tip: Oid, path: &[u8], interrupted: bool) {
+        self.head = Some(head);
+        self.next = Some(Position {
+            branch: branch.to_vec(),
+            tip,
+            boundary: Boundary {
+                path: path.to_vec(),
+                interrupted,
+            },
+        });
+    }
+
+    fn cost(&self) -> usize {
+        Self::BASE
+            + self.stop.path.capacity()
+            + self
+                .next
+                .as_ref()
+                .map_or(0, |p| p.branch.capacity() + p.boundary.path.capacity())
+            + self.resume.cost()
+    }
+}
+
+// Poll only at safe boundaries. Keep a lone worker running at full speed,
+// but also bound a turn made up of many cheap cache hits or empty tips.
+struct Turn {
+    enabled: bool,
+    remaining: usize,
+    deadline: Instant,
+}
+
+impl Turn {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            remaining: 16,
+            deadline: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    fn rotate(&mut self) -> Result<bool> {
+        if !self.enabled {
+            return Ok(false);
+        }
+        self.remaining -= 1;
+        if self.remaining != 0 && Instant::now() < self.deadline {
+            return Ok(false);
+        }
+        *self = Self::new(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        Operation::until(Operation::current().map_or(deadline, |op| deadline.min(op.deadline())))
+            .enter(warm::pending)
+    }
 }
 
 // Counts are global across branches. Even an unchanged tip can gain a hot path
@@ -219,20 +435,44 @@ fn census_room(
     }
 }
 
+enum Walk {
+    Complete(Index),
+    Recount,
+    Suspended,
+}
+
 // Stop at already-counted commits. Retaining old counts is sound only when
 // *every* old branch tip was encountered: their ancestry is then still reachable.
 fn advance(
     env: &Environment,
     heads: &[Head],
-    base: &Index,
+    base: &mut Index,
     seconds: u64,
     bytes: usize,
-) -> Result<Option<Index>> {
-    let mut need: BTreeSet<Id> = base.heads.iter().map(|h| Id::from(h.tip.0)).collect();
-    let mut delta = Index::default();
+    turn: &mut Turn,
+    cursor: &mut Cursor,
+) -> Result<Walk> {
+    let Census {
+        mut delta,
+        mut need,
+        head: first,
+        mut pending,
+    } = match base.partial.take().filter(|p| p.delta.heads == heads) {
+        Some(partial) => *partial,
+        None => Census {
+            delta: Index::default(),
+            need: base.heads.iter().map(|h| Id::from(h.tip.0)).collect(),
+            head: 0,
+            pending: Vec::new(),
+        },
+    };
+    delta.heads = Vec::new();
+    let max_commits = crate::capacity_limits::get().warm_commits;
     let mut diff = None;
-    for head in heads {
-        let mut pending = vec![Id::from(head.tip.0)];
+    for (number, head) in heads.iter().enumerate().skip(first) {
+        if pending.is_empty() {
+            pending.push(Id::from(head.tip.0));
+        }
         while let Some(&start) = pending.last() {
             if base.seen.contains_key(&start) || delta.seen.contains_key(&start) {
                 pending.pop();
@@ -267,7 +507,7 @@ fn advance(
                     if !census_room(
                         base.seen.len(),
                         delta.seen.len() + 1,
-                        MAX_COMMITS,
+                        max_commits,
                         need.is_empty(),
                         "warm census commit capacity exceeded",
                     )? {
@@ -364,29 +604,63 @@ fn advance(
                 Ok(true)
             })?;
             if !fits {
-                return Ok(None);
+                return Ok(Walk::Recount);
+            }
+            // Index eviction can force a replay. Do not spend the next
+            // turn merely reconstructing the previous high-water mark.
+            let visited = base.seen.len() + delta.seen.len();
+            if visited > cursor.visited && turn.rotate()? {
+                cursor.visited = visited;
+                base.partial = Some(Box::new(Census {
+                    delta,
+                    need,
+                    head: number,
+                    pending,
+                }));
+                return Ok(Walk::Suspended);
             }
         }
     }
-    Ok(need.is_empty().then_some(delta))
+    Ok(if need.is_empty() {
+        Walk::Complete(delta)
+    } else {
+        Walk::Recount
+    })
+}
+
+struct Visit<'a> {
+    repo: &'a str,
+    claim: Option<&'a warm::Claim>,
+    turn: Turn,
+    cursor: Cursor,
 }
 
 fn pass(
     env: &Environment,
-    repo: &str,
-    claim: Option<&warm::Claim>,
+    visit: &mut Visit<'_>,
     index: &mut Index,
     threshold: u32,
     limits: initial::Limits,
     seconds: u64,
-) -> Result<()> {
+) -> Result<initial::Completion> {
+    let claim = visit.claim;
     let list = || {
         Operation::new(5).enter(|| match claim {
             Some(c) => c.heads(),
-            None => warm::heads(repo),
+            None => warm::heads(visit.repo),
         })
     };
     let heads = list()?;
+    let turn = &mut visit.turn;
+    let cursor = &mut visit.cursor;
+    if limits.adaptive {
+        cursor.bind(
+            heads
+                .first()
+                .map(|h| (h.repo.as_str(), h.principal.as_str(), h.epoch)),
+            heads.iter().map(|h| (h.branch.as_slice(), h.tip)),
+        );
+    }
     let census_bytes = if limits.adaptive {
         limits.bytes
     } else {
@@ -395,23 +669,29 @@ fn pass(
     let mut scanned = 0;
     let mut restored = 0;
     if heads != index.heads {
-        if !heads
-            .first()
-            .zip(index.heads.first())
-            .is_some_and(|(a, b)| {
-                (&a.repo, &a.principal, a.epoch) == (&b.repo, &b.principal, b.epoch)
-            })
+        if !index.heads.is_empty()
+            && !heads
+                .first()
+                .zip(index.heads.first())
+                .is_some_and(|(a, b)| {
+                    (&a.repo, &a.principal, a.epoch) == (&b.repo, &b.principal, b.epoch)
+                })
         {
             *index = Index::default();
         }
-        let delta = if let Some(new) = advance(env, &heads, index, seconds, census_bytes)? {
-            new
-        } else {
-            // Ref deletion, reset or a non-provable fast-forward: lose the cache
-            // of counts, never retain contributions from unreachable history.
-            *index = Index::default();
-            advance(env, &heads, index, seconds, census_bytes)?
-                .expect("empty index has no previous tips")
+        let delta = loop {
+            match advance(env, &heads, index, seconds, census_bytes, turn, cursor)? {
+                Walk::Complete(delta) => break delta,
+                Walk::Recount => {
+                    // Ref deletion, reset or a non-provable fast-forward:
+                    // never retain contributions from unreachable history.
+                    *index = Index::default();
+                }
+                Walk::Suspended => {
+                    index.partial.as_mut().expect("paused census").delta.heads = heads;
+                    return Ok(initial::Completion::Suspended);
+                }
+            }
         };
         if list()? != heads {
             return Err(invalid("repository heads changed during census"));
@@ -444,15 +724,17 @@ fn pass(
     }
     // Even stable tips need the new scheduling token on every delivery.
     index.heads = heads;
-    let mut attempted = 0usize;
-    let mut failures = 0usize;
-    let mut tips = BTreeSet::<Oid>::new();
+    index.partial = None;
+    cursor.visited = usize::MAX;
     let mut tip_scans = 0;
     let mut tip_trees = 0;
-    for head in &index.heads {
-        if index.counts.hot.is_empty() || !tips.insert(head.tip) {
-            continue;
-        }
+    let mut order = cursor
+        .order(index.heads.len(), |i| index.heads[i].tip)
+        .peekable();
+    while !index.counts.hot.is_empty()
+        && let Some((number, i, prefix)) = order.next()
+    {
+        let head = &index.heads[i];
         let selected = index.selection.paths(head.tip, || {
             tip_scans += 1;
             with_snapshot(env, head, seconds, census_bytes, |s, control, _| {
@@ -460,39 +742,79 @@ fn pass(
                 census::select(s, tree, &index.counts.hot, control, &mut tip_trees)
             })
         });
-        let Ok(selected) = selected else {
-            failures += 1;
-            continue;
-        };
-        // A selection is not evidence that a body is ready or still authorized.
-        for path in selected.iter() {
-            attempted += 1;
-            if let Err(error) = initial::run(
-                env,
-                Target::Head(head, path),
-                limits,
-                Instant::now() + limits.total,
-                Some(&index.seen),
-            ) {
-                if crate::metrics::timing_details_enabled() {
-                    eprintln!("warm_target_failed: {error}");
+        if let Ok(selected) = selected {
+            // A selection is not evidence that a body is ready or still authorized.
+            let mut paths = cursor.remaining(number, prefix, &selected).peekable();
+            while let Some(path) = paths.next() {
+                match initial::run_head(
+                    env,
+                    head,
+                    path,
+                    limits,
+                    &index.seen,
+                    &mut cursor.resume,
+                    || turn.rotate(),
+                ) {
+                    Ok(initial::Completion::Ready) => {}
+                    Ok(initial::Completion::Suspended) => {
+                        cursor.resume_at(number, &head.branch, head.tip, path, true);
+                        return Ok(initial::Completion::Suspended);
+                    }
+                    Err(error) => {
+                        if crate::metrics::timing_details_enabled() {
+                            eprintln!("warm_target_failed: {error}");
+                        }
+                        // Isolate failures, but do not forget the retry when
+                        // this pass spans several scheduling claims.
+                        if let Some(claim) = claim
+                            && let Err(error) = Operation::new(5).enter(|| claim.renew())
+                        {
+                            cursor.resume_at(number, &head.branch, head.tip, path, true);
+                            return Err(error);
+                        }
+                        cursor.resume = initial::Resume::default();
+                        cursor.failures += 1;
+                    }
                 }
-                failures += 1; // One unsuitable file must not starve the rest.
+                cursor.attempted += 1;
+                if let Some(next) = paths.peek()
+                    && turn.rotate()?
+                {
+                    cursor.resume_at(number, &head.branch, head.tip, next, false);
+                    return Ok(initial::Completion::Suspended);
+                }
             }
+        } else {
+            if let Some(claim) = claim
+                && let Err(error) = Operation::new(5).enter(|| claim.renew())
+            {
+                let next = &index.heads[order.peek().map_or(cursor.first, |t| t.1)];
+                cursor.resume_at(0, &next.branch, next.tip, &[], false);
+                return Err(error);
+            }
+            cursor.resume = initial::Resume::default();
+            cursor.failures += 1;
+        }
+        if let Some(&(number, i, _)) = order.peek()
+            && turn.rotate()?
+        {
+            let next = &index.heads[i];
+            cursor.resume_at(number, &next.branch, next.tip, &[], false);
+            return Ok(initial::Completion::Suspended);
         }
     }
     eprintln!(
         "repository_warm index_hits={restored} tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned} candidates={} tip_trees={tip_trees}",
         index.seen.len(),
         index.heads.len(),
-        attempted,
-        failures,
+        cursor.attempted,
+        cursor.failures,
         index.counts.hot.len(),
     );
-    if failures != 0 {
+    if cursor.failures != 0 {
         return Err(invalid("repository warm targets will be retried"));
     }
-    Ok(())
+    Ok(initial::Completion::Ready)
 }
 
 impl Index {
@@ -500,6 +822,9 @@ impl Index {
         512 + self.seen.len() * 128
             + self.counts.bytes
             + self.selection.bytes
+            + self.partial.as_ref().map_or(0, |p| {
+                p.delta.cost() + p.need.len() * 128 + p.pending.capacity() * size_of::<Id>()
+            })
             + self
                 .heads
                 .iter()
@@ -528,7 +853,19 @@ fn sweep(
         cursor = page.last().cloned();
         for repo in page {
             let mut index = indexes.remove(&repo).unwrap_or_default();
-            if let Err(error) = pass(env, &repo, None, &mut index, threshold, limits, seconds) {
+            if let Err(error) = pass(
+                env,
+                &mut Visit {
+                    repo: &repo,
+                    claim: None,
+                    turn: Turn::new(false),
+                    cursor: Cursor::default(),
+                },
+                &mut index,
+                threshold,
+                limits,
+                seconds,
+            ) {
                 eprintln!("repository warm pass incomplete: {error}");
             }
             let cost = index.cost();
@@ -547,9 +884,73 @@ fn sweep(
     Ok(())
 }
 
+// Cursors have priority over the two independently replayable optimizations:
+// admitted lineage prefixes and census indexes. All share the original cap.
+#[derive(Default)]
+struct Retained {
+    indexes: BTreeMap<String, Index>,
+    cursors: BTreeMap<String, Cursor>,
+    cursor_bytes: usize,
+    index_bytes: usize,
+}
+
+impl Retained {
+    fn take(&mut self, repo: &str) -> (Index, Cursor, Turn) {
+        let index = self
+            .indexes
+            .remove(repo)
+            .inspect(|i| self.index_bytes -= i.cost());
+        let cursor = self
+            .cursors
+            .remove(repo)
+            .inspect(|c| self.cursor_bytes -= c.cost());
+        // Reserve room for both scheduling boundaries. In the extreme
+        // case where only scheduling hints fill the cap, finish this pass
+        // rather than repeatedly dropping its cursor and warming path one.
+        let limit = RETAINED_BYTES - Cursor::MAX_HINT;
+        if self.cursor_bytes > limit {
+            for other in self.cursors.values_mut() {
+                self.cursor_bytes -= other.resume.evict();
+                if self.cursor_bytes <= limit {
+                    break;
+                }
+            }
+        }
+        let room = self.cursor_bytes <= limit;
+        (
+            index.unwrap_or_default(),
+            cursor.unwrap_or_default(),
+            Turn::new(room),
+        )
+    }
+
+    fn put(&mut self, repo: String, index: Index, paused: Option<Cursor>) {
+        if let Some(mut cursor) = paused {
+            if self.cursor_bytes + cursor.cost() > RETAINED_BYTES {
+                cursor.resume.evict();
+            }
+            self.cursor_bytes += cursor.cost();
+            self.cursors.insert(repo.clone(), cursor);
+        }
+        let cost = index.cost();
+        let retain = (!index.heads.is_empty() || index.partial.is_some())
+            && self.cursor_bytes + cost <= RETAINED_BYTES;
+        if retain {
+            self.index_bytes += cost;
+        }
+        while self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
+            let (_, evicted) = self.indexes.pop_first().expect("charged retained index");
+            self.index_bytes -= evicted.cost();
+        }
+        if retain {
+            self.indexes.insert(repo, index);
+        }
+    }
+}
+
 fn dispatch(
     env: &Environment,
-    indexes: &mut BTreeMap<String, Index>,
+    retained: &mut Retained,
     threshold: u32,
     limits: initial::Limits,
     seconds: u64,
@@ -558,33 +959,29 @@ fn dispatch(
     let Some(claim) = Operation::new(5).enter(warm::Claim::next)? else {
         return Ok(false);
     };
-    let mut index = indexes.remove(&claim.repo).unwrap_or_default();
-    let pass = pass(
-        env,
-        &claim.repo,
-        Some(&claim),
-        &mut index,
-        threshold,
-        limits,
-        seconds,
-    );
-    let delay = if pass.is_ok() {
-        interval
-    } else {
-        interval.min(5)
+    let (mut index, cursor, turn) = retained.take(&claim.repo);
+    let mut visit = Visit {
+        repo: &claim.repo,
+        claim: Some(&claim),
+        cursor,
+        turn,
+    };
+    let pass = pass(env, &mut visit, &mut index, threshold, limits, seconds);
+    let delay = match &pass {
+        Ok(initial::Completion::Ready) => interval,
+        Ok(initial::Completion::Suspended) => 1,
+        Err(_) => interval.min(5),
     };
     Operation::new(5).enter(|| claim.finish(delay))?;
-    let cost = index.cost();
-    if !index.heads.is_empty() && cost <= RETAINED_BYTES {
-        let mut used = indexes.values().map(Index::cost).sum::<usize>();
-        while used + cost > RETAINED_BYTES {
-            let Some((_, evicted)) = indexes.pop_first() else {
-                break;
-            };
-            used -= evicted.cost();
+    let cursor = match &pass {
+        Ok(initial::Completion::Suspended) => {
+            eprintln!("repository warm turn suspended; continuing on next claim");
+            Some(visit.cursor)
         }
-        indexes.insert(claim.repo, index);
-    }
+        Ok(initial::Completion::Ready) => None,
+        Err(_) => visit.cursor.retry(),
+    };
+    retained.put(claim.repo, index, cursor);
     pass.map(|_| true)
 }
 
@@ -594,8 +991,12 @@ pub(super) fn run(
     seconds: u64,
     interval: u64,
 ) -> Result<()> {
-    let threshold = setting("GIT_RS_WARM_MIN_COMMITS", 1000, MAX_COMMITS as u64)? as u32;
-    let mut indexes = BTreeMap::new();
+    let threshold = setting(
+        "GIT_RS_WARM_MIN_COMMITS",
+        1000,
+        crate::capacity_limits::get().warm_commits as u64,
+    )? as u32;
+    let mut retained = Retained::default();
     // This deployment owns an inline PostgreSQL namespace. Reuse the normal
     // leased, grace-period-aware GC. Never use the source S3 key for cleanup.
     let maintenance = env
@@ -622,7 +1023,7 @@ pub(super) fn run(
             next_maintenance = Instant::now() + Duration::from_secs(interval);
         }
         if limits.adaptive {
-            match dispatch(env, &mut indexes, threshold, limits, seconds, interval) {
+            match dispatch(env, &mut retained, threshold, limits, seconds, interval) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => eprintln!("repository warm dispatch incomplete: {error}"),
@@ -630,7 +1031,7 @@ pub(super) fn run(
             thread::sleep(Duration::from_secs(1));
             continue;
         }
-        if let Err(error) = sweep(env, &mut indexes, threshold, limits, seconds) {
+        if let Err(error) = sweep(env, &mut retained.indexes, threshold, limits, seconds) {
             eprintln!("repository warm pass incomplete: {error}");
         }
         thread::sleep(Duration::from_secs(interval));
@@ -651,6 +1052,202 @@ mod tests {
         assert!(census_room(4, 8, 7, false, "edges").is_err());
         assert!(census_room(0, 8, 7, true, "edges").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn moving_peer_branch_does_not_repeat_the_same_hot_paths() {
+        let mut cursor = Cursor::default();
+        let quota = Turn::new(true).remaining;
+        let paths: BTreeSet<_> = (0..=2 * quota).map(|i| i.to_be_bytes().to_vec()).collect();
+        let mut expected = paths.iter();
+        for generation in [2, 3, 4] {
+            let heads = [
+                (b"a".as_slice(), Oid([1; 20])),
+                (b"b".as_slice(), Oid([generation; 20])),
+            ];
+            cursor.bind(Some(("repo", "reader", 1)), heads.iter().copied());
+            let mut order = cursor.order(heads.len(), |i| heads[i].1);
+            let (number, i, prefix) = order.next().unwrap();
+            let (branch, tip) = heads[i];
+            assert_eq!(tip, heads[0].1);
+            let mut pending = cursor.remaining(number, prefix, &paths);
+            for path in pending.by_ref().take(quota) {
+                assert_eq!(Some(path), expected.next());
+            }
+            if let Some(next) = pending.next() {
+                cursor.resume_at(number, branch, tip, next, false);
+            }
+        }
+        assert_eq!(expected.next(), None);
+    }
+
+    #[test]
+    fn renewed_generation_replays_past_the_previous_census_turn_for_the_same_scope_only() {
+        let mut cursor = Cursor::default();
+        for generation in 1..=3 {
+            let heads = [
+                (b"a".as_slice(), Oid([1; 20])),
+                (b"b".as_slice(), Oid([generation; 20])),
+            ];
+            let epoch = u64::from(generation == 3);
+            cursor.bind(Some(("repo", "reader", epoch)), heads.into_iter());
+            assert_eq!(cursor.visited, if generation == 2 { 4096 } else { 0 });
+            cursor.visited = 4096;
+        }
+    }
+
+    #[test]
+    fn aborted_delivery_rotates_even_without_a_pending_peer() {
+        let mut cursor = Cursor::default();
+        let scope = Some(("repo", "user", 1));
+        let stable = Oid([1; 20]);
+        let heads = [(b"a".as_slice(), stable)];
+        cursor.bind(scope, heads.into_iter());
+        cursor.visited = usize::MAX;
+        cursor.resume_at(0, b"a", stable, b"busy", true);
+        let mut next = cursor.retry().unwrap();
+        next.bind(scope, heads.into_iter());
+        let paths = BTreeSet::from([b"busy".to_vec(), b"other".to_vec()]);
+        let mut attempted = Vec::new();
+        for (number, _, prefix) in next.order(1, |_| stable) {
+            attempted.extend(next.remaining(number, prefix, &paths).map(Vec::as_slice));
+        }
+        assert_eq!(attempted, [b"other".as_slice(), b"busy"]);
+        assert_eq!(next.visited, 0);
+    }
+
+    #[test]
+    fn rotated_pass_covers_new_paths_and_branches_once_across_aliases() {
+        let mut cursor = Cursor::default();
+        let scope = Some(("repo", "reader", 1));
+        let stable = Oid([1; 20]);
+        let added = Oid([2; 20]);
+        cursor.bind(scope, [(b"b".as_slice(), stable)].into_iter());
+        cursor.resume_at(0, b"b", stable, b"m", false);
+        // The old branch disappeared but the tip still has two live aliases.
+        let heads = [
+            (b"a".as_slice(), added),
+            (b"c".as_slice(), stable),
+            (b"d".as_slice(), stable),
+        ];
+        let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"m".to_vec(), b"z".to_vec()]);
+        cursor.bind(scope, heads.iter().copied());
+        let mut attempted = Vec::new();
+        'turn: for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+            let (branch, tip) = heads[i];
+            for path in cursor.remaining(number, prefix, &paths) {
+                if prefix && path.as_slice() == b"b" {
+                    cursor.resume_at(number, branch, tip, path, true);
+                    break 'turn;
+                }
+                attempted.push((tip, path[0]));
+            }
+        }
+        cursor.bind(scope, heads.iter().copied());
+        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+            for path in cursor.remaining(number, prefix, &paths) {
+                attempted.push((heads[i].1, path[0]));
+            }
+        }
+        assert_eq!(
+            attempted,
+            [
+                (stable, b'm'),
+                (stable, b'z'),
+                (added, b'a'),
+                (added, b'b'),
+                (added, b'm'),
+                (added, b'z'),
+                (stable, b'a'),
+                (stable, b'b'),
+            ]
+        );
+    }
+
+    #[test]
+    fn discarded_calculation_gets_retried_after_other_targets() {
+        let mut cursor = Cursor::default();
+        let scope = Some(("repo", "reader", 1));
+        let stable = Oid([1; 20]);
+        cursor.bind(scope, [(b"a".as_slice(), stable)].into_iter());
+        cursor.resume_at(0, b"a", stable, b"b", true);
+        let heads = [(b"a".as_slice(), stable), (b"c".as_slice(), Oid([2; 20]))];
+        let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        cursor.bind(scope, heads.iter().copied());
+        let mut attempted = Vec::new();
+        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+            for path in cursor.remaining(number, prefix, &paths) {
+                attempted.push((i, path[0]));
+            }
+        }
+        assert_eq!(
+            attempted,
+            [
+                (0, b'c'),
+                (1, b'a'),
+                (1, b'b'),
+                (1, b'c'),
+                (0, b'a'),
+                (0, b'b')
+            ]
+        );
+    }
+
+    #[test]
+    fn removed_tip_starts_at_successor_without_skipping_its_earlier_paths() {
+        let mut cursor = Cursor::default();
+        let scope = Some(("repo", "reader", 1));
+        let deleted = Oid([1; 20]);
+        cursor.bind(scope, [(b"b".as_slice(), deleted)].into_iter());
+        cursor.resume_at(0, b"b", deleted, b"z", false);
+        let heads = [
+            (b"a".as_slice(), Oid([2; 20])),
+            (b"c".as_slice(), Oid([3; 20])),
+        ];
+        let paths = BTreeSet::from([b"a".to_vec()]);
+        cursor.bind(scope, heads.iter().copied());
+        let mut attempted = Vec::new();
+        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+            for path in cursor.remaining(number, prefix, &paths) {
+                attempted.push((heads[i].1, path[0]));
+            }
+        }
+        assert_eq!(attempted, [(heads[1].1, b'a'), (heads[0].1, b'a')]);
+    }
+
+    #[test]
+    fn target_cursor_survives_index_eviction_and_includes_unfinished_path() {
+        let paths = BTreeSet::from([b"first".to_vec(), b"long".to_vec(), b"next".to_vec()]);
+        let mut cursor = Cursor {
+            failures: 1,
+            visited: usize::MAX,
+            ..Cursor::default()
+        };
+        cursor.resume_at(2, b"branch", Oid([1; 20]), b"long", true);
+        let mut retained = Retained::default();
+        // Exercise real accounting and eviction without allocating the graph.
+        let large_walk = || Index {
+            partial: Some(Box::new(Census {
+                delta: Index {
+                    counts: Counts {
+                        bytes: RETAINED_BYTES / 2,
+                        ..Counts::default()
+                    },
+                    ..Index::default()
+                },
+                need: BTreeSet::new(),
+                head: 0,
+                pending: Vec::new(),
+            })),
+            ..Index::default()
+        };
+        retained.put("long".into(), large_walk(), Some(cursor));
+        retained.put("peer".into(), large_walk(), Some(Cursor::default()));
+        let (evicted, cursor, _) = retained.take("long");
+        assert!(evicted.partial.is_none());
+        assert_eq!(cursor.failures, 1);
+        assert!(cursor.remaining(2, false, &paths).eq(paths.iter().skip(1)));
+        assert!(cursor.remaining(3, false, &paths).eq(paths.iter()));
     }
 
     #[test]

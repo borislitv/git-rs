@@ -57,8 +57,20 @@ impl ResourceProfile {
         usize::try_from(bytes).expect("resource profile requires supported address width")
     }
 
+    fn commit_limit(self) -> usize {
+        match self {
+            Self::BaselineV1 => BlameOptions::DEFAULT_COMMIT_LIMIT,
+            Self::LargeV1 => crate::capacity_limits::get().blame_commits,
+        }
+    }
+
+    pub(super) fn blame_options(self) -> Result<BlameOptions> {
+        Ok(BlameOptions::default().with_commit_limit(self.commit_limit())?)
+    }
+
     pub fn read_limits(self, options: &BlameOptions) -> ReadLimits {
         let mut limits = options.read_limits();
+        limits.max_graph_objects = limits.max_graph_objects.min(self.commit_limit());
         if self == Self::LargeV1 {
             // Existing core also uses this as a workspace-plan ceiling. Actual
             // allocations still share the finite job budget; this is NOT RSS.

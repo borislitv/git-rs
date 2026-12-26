@@ -211,7 +211,19 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE item record; result uuid;
 BEGIN
     IF p_token IS NULL THEN RAISE EXCEPTION 'missing warm token'; END IF;
-    FOR item IN SELECT * FROM git_rs.warm_due ORDER BY dirty DESC,due NULLS FIRST,repo_id LIMIT 128 LOOP
+    -- Give newly eligible work a place in the same FIFO as overdue retries
+    -- and partial passes. A permanent dirty priority (or NULLS FIRST) can
+    -- starve them indefinitely. Never move an already waiting item back, or
+    -- acknowledge a generation until it is actually claimed. Generations
+    -- are non-negative; -1 is an as-yet undelivered repository.
+    INSERT INTO git_rs.warm_progress AS p(worker,repo_id,observed,principal,due,lease_until)
+    SELECT session_user,repo_id,-1,principal,statement_timestamp(),'-infinity'
+    FROM git_rs.warm_due WHERE due IS NULL OR due>statement_timestamp()
+    ORDER BY repo_id
+    ON CONFLICT(worker,repo_id) DO UPDATE SET due=EXCLUDED.due
+    WHERE p.claim IS NULL AND p.due>EXCLUDED.due;
+
+    FOR item IN SELECT * FROM git_rs.warm_due ORDER BY due,repo_id LIMIT 128 LOOP
         INSERT INTO git_rs.warm_progress AS p(worker,repo_id,observed,principal,due,claim,lease_until)
         VALUES(session_user,item.repo_id,item.generation,item.principal,clock_timestamp(),p_token,
                clock_timestamp()+interval '330 seconds')
@@ -250,7 +262,9 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 $$;
 CREATE OR REPLACE FUNCTION git_rs.warm_pending() RETURNS boolean
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-    SELECT EXISTS (SELECT FROM git_rs.warm_due WHERE dirty);
+    -- A stable repository that is due (including a suspended pass) needs a
+    -- turn just as much as a newly published generation.
+    SELECT EXISTS (SELECT FROM git_rs.warm_due);
 $$;
 REVOKE ALL ON FUNCTION git_rs.warm_claim(uuid),git_rs.warm_renew(uuid,uuid),
     git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending() FROM PUBLIC;

@@ -23,10 +23,16 @@ use crate::{
     storage::Set,
 };
 
-/// One source pack must fit a cold reader's index, even when the complete
-/// catalog is larger. Check planned replacements before starting their upload.
+const DEFAULT_INDEX_OBJECTS: usize = 4_000_000;
+
+/// Replacements must still fit a default cold reader, independently of any
+/// larger input catalog a particular deployment can read.
 pub fn check_index_object_count(count: usize) -> Result<()> {
-    if count > 4_000_000 {
+    check_index_limit(count, DEFAULT_INDEX_OBJECTS)
+}
+
+fn check_index_limit(count: usize, limit: usize) -> Result<()> {
+    if count > limit {
         return Err(invalid("range-backed index object count exceeded"));
     }
     Ok(())
@@ -198,6 +204,7 @@ pub struct SharedCatalog {
     identity: SnapshotIdentity,
     budget: CapacityBudget,
     limits: ReadLimits,
+    max_index_objects: usize,
     _capacity: CapacityReservation,
 }
 
@@ -234,6 +241,7 @@ impl SharedCatalog {
             expected.clone(),
             self.budget.clone(),
             self.limits,
+            self.max_index_objects,
             self.runtime.clone(),
             control,
         )?;
@@ -368,6 +376,7 @@ pub struct RangePackSet<S> {
     identity: SnapshotIdentity,
     budget: CapacityBudget,
     limits: ReadLimits,
+    max_index_objects: usize,
     _capacity: CapacityReservation,
     source: S,
 }
@@ -381,9 +390,42 @@ impl<S: PackSource> RangePackSet<S> {
         options: DecoderOptions,
         control: &Control,
     ) -> Result<Self> {
+        Self::new_with_index_limit(
+            source,
+            identity,
+            budget,
+            limits,
+            DEFAULT_INDEX_OBJECTS,
+            options,
+            control,
+        )
+    }
+
+    /// Opt in per reader, not per cached index. A shared job's lanes inherit
+    /// the same validated bound along with its decoder and capacity budget.
+    pub fn new_with_index_limit(
+        source: S,
+        identity: SnapshotIdentity,
+        budget: CapacityBudget,
+        limits: ReadLimits,
+        max_index_objects: usize,
+        options: DecoderOptions,
+        control: &Control,
+    ) -> Result<Self> {
         control.check()?;
+        if !(1..=64_000_000).contains(&max_index_objects) {
+            return Err(invalid("invalid range-backed index object limit"));
+        }
         let runtime = Runtime::new(options, budget.clone(), control)?;
-        Self::from_runtime(source, identity, budget, limits, runtime, control)
+        Self::from_runtime(
+            source,
+            identity,
+            budget,
+            limits,
+            max_index_objects,
+            runtime,
+            control,
+        )
     }
 
     pub fn into_shared(self, control: &Control) -> Result<SharedCatalog>
@@ -401,6 +443,7 @@ impl<S: PackSource> RangePackSet<S> {
             identity: self.identity,
             budget: self.budget,
             limits: self.limits,
+            max_index_objects: self.max_index_objects,
             _capacity: self._capacity,
         })
     }
@@ -410,6 +453,7 @@ impl<S: PackSource> RangePackSet<S> {
         identity: SnapshotIdentity,
         budget: CapacityBudget,
         limits: ReadLimits,
+        max_index_objects: usize,
         runtime: Arc<Runtime>,
         control: &Control,
     ) -> Result<Self> {
@@ -447,6 +491,7 @@ impl<S: PackSource> RangePackSet<S> {
             identity,
             budget,
             limits,
+            max_index_objects,
             _capacity: capacity,
             source,
         })
@@ -610,7 +655,6 @@ impl<S: PackSource> RangePackSet<S> {
             &|| check(control),
         )?;
         let count = file.num_objects() as usize;
-        check_index_object_count(count)?;
         let end = size
             .checked_sub(hash_len as u64)
             .filter(|end| *end >= 12)
@@ -690,6 +734,8 @@ impl<S: PackSource> RangePackSet<S> {
         file: &gix_pack::index::File<IndexBytes>,
         control: &Control,
     ) -> Result<()> {
+        // Both cold parses and hits in a process-wide SharedIndex pass here.
+        check_index_limit(file.num_objects() as usize, self.max_index_objects)?;
         let checksum = file.pack_checksum();
         if checksum.kind() != self.identity.object_hash
             || checksum != self.source.pack_hash(pack)?
