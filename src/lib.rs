@@ -5,6 +5,7 @@ pub mod auth;
 pub mod blame;
 pub mod blob;
 pub mod cache;
+pub mod capacity_limits;
 pub mod cpu_jobs;
 mod database;
 pub mod derived_cache;

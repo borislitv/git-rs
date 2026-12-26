@@ -706,6 +706,7 @@ fn run() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let command = args.get(1).map(String::as_str);
+    git_rs::capacity_limits::configure()?;
     let _cleanup_logs = match command {
         Some(
             "warm-repository" | "warm-reconcile" | "history" | "backup" | "truncate" | "cleanup",

@@ -36,7 +36,7 @@ impl Source {
     }
 }
 
-impl VerifiedObjectProvider for Source {
+impl VerifiedObjectProvider for &Source {
     fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }
@@ -67,6 +67,95 @@ impl VerifiedObjectProvider for Source {
 }
 
 #[test]
+fn deeper_unchanged_history_keeps_session_bounds_and_separate_completed_maps() -> Result<()> {
+    use git_rs_core::blame::{
+        BlameError, CompletedUse, MAX_COMPLETED_MAP_BYTES, segments::LocalSegmentRun,
+    };
+
+    let default = BlameOptions::default();
+    for invalid in [999_999, 8_000_001, usize::MAX] {
+        assert!(matches!(
+            default.clone().with_commit_limit(invalid),
+            Err(BlameError::InvalidRequest)
+        ));
+    }
+    let deep = default.clone().with_commit_limit(8_000_000)?;
+    assert_eq!(deep.read_limits().max_graph_objects, 8_000_000);
+    assert_ne!(
+        default.mapping_options(true)?.options,
+        deep.mapping_options(true)?.options
+    );
+
+    let mut source = Source {
+        identity: SnapshotIdentity {
+            source: b"unchanged-history".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: gix_hash::Kind::Sha1,
+        },
+        objects: BTreeMap::new(),
+    };
+    let root = source.commit(b"anchor\n".to_vec(), None, 1);
+    let mut tip = root;
+    for time in 2..=8 {
+        tip = source.commit(b"anchor\n".to_vec(), Some(tip), time);
+    }
+    let request = BlameRequest {
+        commit: &tip,
+        path: b"file.txt",
+    };
+    let budget = CapacityBudget::new(32 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(30));
+    let session = SnapshotSession::open(
+        &source,
+        &source.identity,
+        control.clone(),
+        budget.clone(),
+        deep.read_limits(),
+    )?;
+    let tight = SnapshotSession::open(
+        &source,
+        &source.identity,
+        control.clone(),
+        budget.clone(),
+        ReadLimits {
+            max_graph_objects: 2,
+            ..deep.read_limits()
+        },
+    )?;
+    assert!(matches!(
+        tight.blame_complete(request, &deep),
+        Err(BlameError::WorkLimit)
+    ));
+    drop(tight);
+
+    let mut warm = LocalSegmentRun::default();
+    assert!(warm.append(&session, request, None, &deep)?);
+    let local = warm.finish(&session, request, &deep)?.unwrap();
+    let ns = [7; 32];
+    let wire =
+        session.encode_completed_blame(request, &deep, ns, &local, MAX_COMPLETED_MAP_BYTES)?;
+    drop(local);
+    assert!(
+        session
+            .decode_authenticated_completed_blame(request, request, &default, ns, &wire)?
+            .is_none()
+    );
+    let map = session
+        .decode_authenticated_completed_blame(request, request, &deep, ns, &wire)?
+        .unwrap();
+    let hit = session.blame_complete_with_completed(request, &deep, ns, Some(&map), None)?;
+    assert_eq!(hit.completed_use(), CompletedUse::Hit { lines: 1 });
+    let output = Porcelain::encode_complete(&hit, &control, &budget, 4096)?;
+    let bytes: Vec<_> = output.chunks().flatten().copied().collect();
+    assert!(bytes.starts_with(format!("{root} 1 1 1\n").as_bytes()));
+    assert!(bytes.ends_with(b"\tanchor\n"));
+    drop(map);
+    drop((hit, output, session, wire));
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn large_distinct_line_dictionary_preserves_complete_attribution_and_owned_output() -> Result<()> {
     const ORIGINAL_LINES: usize = 140_000;
     let mut source = Source {
@@ -84,13 +173,12 @@ fn large_distinct_line_dictionary_preserves_complete_attribution_and_owned_outpu
     let root = source.commit(bytes.clone(), None, 1);
     bytes.extend_from_slice(b"new-tail\n");
     let tip = source.commit(bytes, Some(root), 2);
-    let identity = source.identity.clone();
     let options = BlameOptions::default();
     let control = Control::new(Instant::now() + Duration::from_secs(30));
     let budget = CapacityBudget::new(512 * 1024 * 1024);
     let snapshot = SnapshotSession::open(
-        source,
-        &identity,
+        &source,
+        &source.identity,
         control.clone(),
         budget.clone(),
         options.read_limits(),

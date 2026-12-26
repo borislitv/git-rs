@@ -275,11 +275,12 @@ pub fn list_filtered(
     }
     let cpu = engine.blame.cpu();
     let admitted = admit(engine, &cpu)?;
-    let source = Source::acquire_snapshot(
+    let source = Source::acquire_snapshot_with_limits(
         slug,
         Reader::Principal(principal),
         operation()?,
         admitted.budget(),
+        crate::capacity_limits::catalog(),
     )?;
     let branch = branch.unwrap_or(&source.snapshot.default_ref);
     if !branch.starts_with(b"refs/heads/") {

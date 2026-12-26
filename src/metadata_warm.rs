@@ -25,6 +25,9 @@ impl Claim {
             token,
         }))
     }
+    pub fn renew(&self) -> Result<()> {
+        renew(&self.repo, &self.token)
+    }
     pub fn finish(&self, delay: u64) -> Result<()> {
         let finished = sql(&format!(
             "SELECT git_rs.warm_finish({}::uuid,{}::uuid,{delay});",
@@ -43,6 +46,18 @@ impl Claim {
         }
         Ok(list)
     }
+}
+
+fn renew(repo: &str, token: &str) -> Result<()> {
+    let renewed = sql(&format!(
+        "SELECT git_rs.warm_renew({}::uuid,{}::uuid);",
+        text(repo),
+        text(token)
+    ))?;
+    if renewed.trim() != "t" {
+        return Err(invalid("warm generation changed or queue claim lost"));
+    }
+    Ok(())
 }
 
 pub(crate) fn pending() -> Result<bool> {
@@ -152,14 +167,7 @@ pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
     if let Target::Head(head, _) = target
         && let Some(token) = &head.claim
     {
-        let renewed = sql(&format!(
-            "SELECT git_rs.warm_renew({}::uuid,{}::uuid);",
-            text(&head.repo),
-            text(token)
-        ))?;
-        if renewed.trim() != "t" {
-            return Err(invalid("warm generation changed or queue claim lost"));
-        }
+        renew(&head.repo, token)?;
     }
     // Create the cleanup guard even before a possibly ambiguous implicit
     // commit. A failed release remains safe until the DB-clock expiry.

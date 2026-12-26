@@ -261,6 +261,11 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
 pub const SOURCE_READY_SQL: &str = "
     SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean
        AND (SELECT count(*)=1 AND min(version)=3 FROM git_rs.schema_version)
+       AND EXISTS (
+           SELECT FROM pg_catalog.pg_constraint
+           WHERE conrelid=to_regclass('git_rs.receive_closed_packs')
+             AND conname='receive_closed_entries_bound' AND contype='c' AND convalidated
+       )
        AND NOT EXISTS (
            SELECT FROM unnest(ARRAY[
                'repositories','repository_leases','permissions','refs','packs',
@@ -668,6 +673,13 @@ pub(crate) fn publish_receive(
     // call range below is also the exact retry witness after an unknown COMMIT.
     let mut transaction = String::with_capacity(manifest.len() * 4 + 4096);
     transaction.push_str("BEGIN; SET LOCAL synchronous_commit=on; ");
+    // The trigger counts actual inserts under the repository lock. Scope the
+    // operator's bound to this transaction, never to a pooled connection.
+    write!(
+        transaction,
+        "SET LOCAL git_rs.catalog_index_bytes = '{}'; ",
+        crate::capacity_limits::get().index_bytes
+    )?;
     let call_start = transaction.len();
     write!(
         transaction,

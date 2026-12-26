@@ -61,13 +61,13 @@ impl ResourceProfile {
             Self::BaselineV1 => (ReadLimits::default(), ReceiveLimits::default()),
             Self::LargeBootstrapV1 | Self::MultipartBootstrapV1 => (
                 ReadLimits {
-                    max_graph_objects: 600_000,
-                    max_graph_edges: 64_000_000,
+                    max_graph_objects: crate::capacity_limits::get().bootstrap_objects,
+                    max_graph_edges: crate::capacity_limits::get().export_edges.max(64_000_000),
                     ..ReadLimits::default()
                 },
                 ReceiveLimits {
-                    max_incoming_objects: 600_000,
-                    max_object_reads: 64_000_000,
+                    max_incoming_objects: crate::capacity_limits::get().bootstrap_objects,
+                    max_object_reads: crate::capacity_limits::get().export_edges.max(64_000_000),
                     max_decoded_bytes: 8u64 << 40,
                     ..ReceiveLimits::default()
                 },

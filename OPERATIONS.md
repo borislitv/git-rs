@@ -807,9 +807,11 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-Upgrading a fully migrated 0.1.11 or 0.1.12 installation to 0.1.13 does not change the
-schema, maintenance election or cache format. Roll out the new image and verify
-readiness, a native clone and a fetch.
+When upgrading to 0.1.14, drain source writers, readers, workers and maintenance,
+then run `git-rs migrate` on the writable primary even on layout 3. This refreshes
+the catalog guard, receive bounds and repository scheduling functions. Start
+compatible workers and readers before admitting new writes. Verify readiness,
+a native checkout and a fetch. No source or cache reset is required.
 
 For installations older than 0.1.11, upgrade in two operations:
 
@@ -826,6 +828,37 @@ The Job does not wait for serving readiness. Remove legacy Lease settings from
 values; a retained Lease from a prior release no longer grants any authority.
 There is no source downgrade/reset procedure. Preserve leadership fences and
 journals; rollback requires a schema-v3-compatible binary and drained ownership.
+
+## Catalog capacity
+
+Use Helm `capacityLimits` or the same JSON object in `GIT_RS_CAPACITY_LIMITS`.
+Set the same policy on all serving, publishing and warming processes. A restart
+applies a new policy. Restart all readers *before* admitting a larger catalog.
+Do not lower bounds or roll back readers below the largest stored repository.
+Unknown fields, incompatible limits and out-of-range values fail startup.
+
+| Field | Default | Upper bound |
+| --- | ---: | ---: |
+| `index_bytes` (sum of physical indexes) | 128 MiB | 2 GiB |
+| `pack_objects` (one reader index) | 4,000,000 | 64,000,000 |
+| `bootstrap_objects` (one empty-repository HTTP receive) | 600,000 | `pack_objects` |
+| `export_edges` (fetch graph) | 10,000,000 | 4,000,000,000 |
+| `export_bytes` (fetch output) | 64 GiB | 2 TiB |
+| `upload_job_bytes` (fetch memory) | 1 GiB | 64 GiB |
+| `object_bytes` (fetch object) | 128 MiB | 2 GiB |
+| `decode_bytes` (fetch decoder) | 256 MiB | 8 GiB |
+| `warm_commits` (repository census) | 2,000,000 | 8,000,000 |
+| `blame_commits` (large-v1 history per path) | 1,000,000 | 8,000,000 |
+
+Use integers in bytes, not unit strings. For example, `{"index_bytes":536870912,
+"pack_objects":8000000,"bootstrap_objects":5000000}` allows five million incoming
+objects with enough space for a worst-case v2 index (`1072 + 36 * bootstrap_objects`).
+`export_edges` also raises the bootstrap edge and read budgets above their 64 million
+floor. Raising `upload_job_bytes` requires sized large-v1 serving and baseline receive.
+Keep `decode_bytes` at least `object_bytes`. These ceilings do not allocate RAM,
+extend deadlines, change ordinary push validation or make a 12 GiB multipart input
+larger. Backup, truncation and compaction retain their separate limits. Rehearse
+recovery before crossing those bounds. The limits below describe the defaults.
 
 ## Resource and service checks
 

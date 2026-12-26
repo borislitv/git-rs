@@ -37,7 +37,10 @@ baseline admission and incoming-pack validation, including SSH.
 is no fixed HTTP length ceiling, but the pack itself is limited to **12 GiB**
 (1,536 parts of 8 MiB, with a possibly shorter last part). The **13 GiB** job
 budget covers live backing, including validation, the index and range buffers.
-The other inventory and graph bounds in the table below apply to both profiles.
+The other default inventory and graph bounds in the table below apply to both
+profiles. To adjust the object and graph counts, see
+[catalog capacity](../OPERATIONS.md#catalog-capacity). The input size, physical
+decoder and live memory limits remain independent.
 
 1. Before initiating multipart upload, the receiver checks the command batch,
    creations against the empty snapshot, the live write prefix and the pack

@@ -4,14 +4,15 @@
 use crate::{
     SnapshotSession, VerifiedObjectProvider,
     objects::{Result, invalid, metadata_header_end},
-    storage::{ChargedVec, Set},
+    storage::{ChargedVec, Map, Set},
 };
 use gix_hash::ObjectId;
 use gix_object::{Kind, commit::ref_iter::Token};
 
 pub struct ObjectSelection {
     ids: ChargedVec<ObjectId>,
-    membership: Set<ObjectId>,
+    // Physical inventories record membership without probing graph types.
+    membership: Map<ObjectId, Option<Kind>>,
     identity: crate::SnapshotIdentity,
 }
 
@@ -26,7 +27,7 @@ impl ObjectSelection {
         self.ids.as_slice().is_empty()
     }
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.membership.contains(id)
+        self.membership.get(id).is_some()
     }
     pub fn identity(&self) -> &crate::SnapshotIdentity {
         &self.identity
@@ -40,7 +41,7 @@ impl ObjectSelection {
     ) -> Result<Self> {
         let mut selection = Self::empty(session)?;
         for id in ids {
-            selection.insert(session, id)?;
+            selection.insert(session, id, None)?;
         }
         Ok(selection)
     }
@@ -48,7 +49,7 @@ impl ObjectSelection {
     fn empty<P: VerifiedObjectProvider>(session: &SnapshotSession<P>) -> Result<Self> {
         Ok(Self {
             ids: ChargedVec::new(session.capacity.clone(), session.limits.max_graph_objects)?,
-            membership: Set::new(session.capacity.clone(), session.limits.max_graph_objects)?,
+            membership: Map::new(session.capacity.clone(), session.limits.max_graph_objects)?,
             identity: session.identity().clone(),
         })
     }
@@ -56,15 +57,18 @@ impl ObjectSelection {
         &mut self,
         session: &SnapshotSession<P>,
         id: ObjectId,
+        kind: Option<Kind>,
     ) -> Result<()> {
         session.control.check()?;
         if id.kind() != session.identity().object_hash || id.is_null() {
             return Err(invalid("selection object identity is invalid"));
         }
-        if self.membership.insert(id, &session.control)? {
-            self.ids.push(id, &session.control)?;
+        // The typed walk already checked duplicates; catalogs can overlap.
+        if kind.is_none() && self.contains(&id) {
+            return Ok(());
         }
-        Ok(())
+        self.membership.insert(id, kind, &session.control)?;
+        self.ids.push(id, &session.control)
     }
 }
 
@@ -92,11 +96,11 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             return Err(invalid("excluded closure belongs to a different snapshot"));
         }
         let mut selection = ObjectSelection::empty(self)?;
-        // For a full clone or backup every visited ID is in the output.
-        // After the active-path check, membership already means complete.
-        // Incremental fetches also visit omitted IDs and need a separate set.
-        let full = excluded.is_none_or(ObjectSelection::is_empty);
-        let mut complete = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
+        // Keep checked kinds in the output index. Only omitted IDs need
+        // temporary storage; both indexes share one traversal limit.
+        let excluded = excluded.filter(|selection| !selection.is_empty());
+        let mut omitted_kinds = Map::new(self.capacity.clone(), self.limits.max_graph_objects)?;
+        let mut remaining = self.limits.max_graph_objects;
         let mut active = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let mut boundaries = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         for id in shallow {
@@ -118,42 +122,49 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             let (id, expected) = match frame {
                 Frame::Leave(id) => {
                     active.remove(&id);
-                    if !full {
-                        complete.insert(id, &self.control)?;
-                    }
                     continue;
                 }
                 Frame::Enter { id, expected } => (id, expected),
             };
-            let header = self
-                .transfer_header(&id)?
-                .ok_or_else(|| invalid("missing selected physical object"))?;
-            if expected.is_some_and(|expected| header.kind != expected) {
+            let omitted = excluded.is_some_and(|selection| selection.contains(&id));
+            let known = if omitted {
+                omitted_kinds.get(&id).copied()
+            } else {
+                selection.membership.get(&id).copied().flatten()
+            };
+            // Only reuse a probe from this walk, never the excluded closure's
+            // potentially different transfer limits. Check every typed edge.
+            let kind = match known {
+                Some(kind) => kind,
+                None => {
+                    remaining = remaining
+                        .checked_sub(1)
+                        .ok_or_else(|| invalid("selected graph object limit exceeded"))?;
+                    self.transfer_header(&id)?
+                        .ok_or_else(|| invalid("missing selected physical object"))?
+                        .kind
+                }
+            };
+            if expected.is_some_and(|expected| kind != expected) {
                 return Err(invalid("selected graph edge type mismatch"));
             }
-            if active.contains(&id) {
-                return Err(invalid("selected object graph cycle"));
+            if known.is_some() {
+                if active.contains(&id) {
+                    return Err(invalid("selected object graph cycle"));
+                }
+                continue;
             }
-            let seen = if full {
-                selection.contains(&id)
+            if omitted {
+                omitted_kinds.insert(id, kind, &self.control)?;
+                // A common commit can be shallow. Follow its newly requested
+                // parents during deepen, but prune complete trees and blobs.
+                if matches!(kind, Kind::Tree | Kind::Blob) {
+                    continue;
+                }
             } else {
-                complete.contains(&id)
-            };
-            if seen {
-                continue;
-            }
-            let omitted = excluded.is_some_and(|selection| selection.contains(&id));
-            // A client's common closure can end at a shallow commit. Omitting
-            // that commit must not prune newly requested parents during deepen.
-            // Trees/blobs have no such shallow edge and are complete subgraphs.
-            if omitted && matches!(header.kind, Kind::Tree | Kind::Blob) {
-                complete.insert(id, &self.control)?;
-                continue;
+                selection.insert(self, id, Some(kind))?;
             }
             active.insert(id, &self.control)?;
-            if !omitted {
-                selection.insert(self, id)?;
-            }
             pending.push(Frame::Leave(id), &self.control)?;
             let mut child = |target: ObjectId, kind: Kind| -> Result<()> {
                 edges = edges
@@ -168,7 +179,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     &self.control,
                 )
             };
-            match header.kind {
+            match kind {
                 Kind::Blob => {}
                 Kind::Tree => {
                     let tree = self.required(&id, Kind::Tree)?;
@@ -243,7 +254,7 @@ impl<S: crate::pack::ranges::PackSource> SnapshotSession<crate::pack::ranges::Ra
             |pack| !retained.contains(&pack),
             |id| {
                 if !self.retained_copy(&id, retained, &mut checked)? {
-                    selection.insert(self, id)?;
+                    selection.insert(self, id, None)?;
                 }
                 Ok(())
             },

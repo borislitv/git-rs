@@ -12,10 +12,11 @@ use crate::{
     object_source::Source,
 };
 use git_rs_core::{
-    CapacityBudget, CapacityBuffer, Control, SnapshotSession, VerifiedObjectProvider,
+    CapacityBudget, CapacityBuffer, CapacityError, Control, ReadLimits, SnapshotSession,
+    VerifiedObjectProvider,
     blame::{
         BlameRequest,
-        lineage::{BLOCK_LIMIT, INDEX_LIMIT, LocalBlock, LocalProjection, Replay},
+        lineage::{BLOCK_LIMIT, INDEX_LIMIT, LocalBlock, LocalSpan, Replay},
     },
     porcelain::CompletePorcelain,
 };
@@ -31,6 +32,31 @@ const MAX_LAYERS: usize = 8;
 const EDGE: &str = "blame-transition-v1";
 const INDEX: &str = "blame-lineage-v1";
 const SPAN: &str = "blame-span-v1";
+
+// A valid sequence of certificates need not fit one replay buffer, even
+// when its complete porcelain is small. Distinguish this from failures of
+// the source, cache claims, graph checks or producer.
+#[derive(Debug)]
+pub(super) struct IndexFull;
+
+impl std::fmt::Display for IndexFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lineage replay buffer full")
+    }
+}
+impl std::error::Error for IndexFull {}
+
+pub(super) fn extend_index(
+    wire: &mut CapacityBuffer,
+    bytes: &[u8],
+    control: &Control,
+) -> Result<()> {
+    match wire.extend_controlled(bytes, MAX_BODY_BYTES, control) {
+        Ok(()) => Ok(()),
+        Err(CapacityError::Exhausted) => Err(IndexFull.into()),
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// A directory hint, never a proof of ancestry or of the stored bytes.
 pub(super) struct Candidate {
@@ -64,6 +90,7 @@ pub(super) struct Store<'a> {
     path: &'a [u8],
     env: &'a Environment,
     profile: Profile,
+    limits: ReadLimits,
 }
 
 impl<'a> Store<'a> {
@@ -87,6 +114,7 @@ impl<'a> Store<'a> {
             path,
             env,
             profile: Profile::verified(&env.options, env.resources)?,
+            limits: env.resources.read_limits(&env.options),
         })
     }
     fn key(&self, commit: &Id, kind: &str) -> Result<ArtifactKey> {
@@ -126,9 +154,11 @@ impl<'a> Store<'a> {
     pub fn append_projection(
         &self,
         wire: &mut CapacityBuffer,
-        projection: LocalProjection,
+        span: LocalSpan,
         control: &Control,
     ) -> Result<()> {
+        let raw_len = span.len_bytes();
+        let projection = span.compact(control)?;
         let bytes = projection.bytes();
         let id = bytes[4..24].try_into()?;
         let key = self.key(&id, INDEX)?;
@@ -140,21 +170,24 @@ impl<'a> Store<'a> {
             &next,
             bytes,
         ] {
-            wire.extend_controlled(field, MAX_BODY_BYTES, control)?;
+            extend_index(wire, field, control)?;
         }
         let tag = self
             .proof
             .lineage_tag(&key, &wire.as_slice()[start..], control)?;
-        wire.extend_controlled(&tag, MAX_BODY_BYTES, control)?;
-        // A completed span is an optional shortcut across multiple durable
-        // edge records. It carries the original projection certificate. Never
-        // use it as evidence that the endpoint itself is warm.
-        if projection.steps() >= 256 && bytes.len() <= BLOCK_LIMIT && next != TERMINAL {
+        extend_index(wire, &tag, control)?;
+        // Short windows can discard most of their commit metadata. Keep
+        // those savings across restarts too, even for a single edge record.
+        // A shortcut does not establish that its endpoint is warm.
+        let frame = &wire.as_slice()[start..];
+        if next != TERMINAL
+            && bytes.len() <= BLOCK_LIMIT
+            && (projection.steps() >= 256 || frame.len() <= raw_len / 2)
+        {
             let access = self.access(&id, SPAN)?;
             self.source.check()?;
             if let Lookup::Claimed(claim) = self.cache.get_or_claim(&access.key, access.clone())? {
-                self.cache
-                    .publish(&claim, access.as_ref(), &wire.as_slice()[start..])?;
+                self.cache.publish(&claim, access.as_ref(), frame)?;
             }
         }
         Ok(())
@@ -193,7 +226,7 @@ impl<'a> Store<'a> {
             }
             Lookup::Pending => return Err(invalid("lineage block publication pending")),
             Lookup::Hit(payload) => {
-                payload.with_bytes(|frame| self.verify(id, frame, control).map(|_| ()))?;
+                payload.with_bytes(|frame| self.verify(id, frame, 0, control).map(|_| ()))?;
             }
         }
         self.source.check()
@@ -202,6 +235,7 @@ impl<'a> Store<'a> {
         &self,
         id: &Id,
         frame: &'b [u8],
+        prior_steps: usize,
         control: &Control,
     ) -> Result<(&'b [u8], Id, usize)> {
         if !(HEADER + TAG..=MAX_BODY_BYTES).contains(&frame.len()) {
@@ -220,13 +254,19 @@ impl<'a> Store<'a> {
             return Err(invalid(BAD));
         }
         let steps = u32::from_be_bytes(data[4..8].try_into()?) as usize;
+        let next = data[8..28].try_into()?;
+        // A chain of independently signed frames still needs a total bound,
+        // including the physical parent at an open continuation.
+        let remaining = self.limits.max_graph_objects.saturating_sub(prior_steps);
         if steps == 0
+            || steps > remaining
+            || (steps == remaining && next != TERMINAL)
             || frame_len(data)? != frame.len()
             || data.get(HEADER + 4..HEADER + 24) != Some(id.as_slice())
         {
             return Err(invalid(BAD));
         }
-        Ok((&data[HEADER..], data[8..28].try_into()?, steps))
+        Ok((&data[HEADER..], next, steps))
     }
     pub fn load(
         &self,
@@ -251,7 +291,7 @@ impl<'a> Store<'a> {
             return Ok(None);
         };
         let loaded = payload.with_bytes(|frame| {
-            let Ok((block, next, steps)) = self.verify(id, frame, control) else {
+            let Ok((block, next, steps)) = self.verify(id, frame, 0, control) else {
                 control.check()?;
                 return Ok(None);
             };
@@ -301,28 +341,25 @@ impl<'a> Store<'a> {
                     }
                 });
             };
-            if let Some(payload) = blob.payload_id() {
-                roots.push((access.clone(), payload.to_owned()));
-            }
-            let start = wire.as_slice().len();
+            let (start, incoming, prior) = (wire.as_slice().len(), cursor, steps);
             blob.with_chunks(|parts| {
                 for part in parts {
-                    wire.extend_controlled(part, MAX_BODY_BYTES, control)?;
+                    extend_index(&mut wire, part, control)?;
                 }
                 Ok(())
             })?;
             let mut part = &wire.as_slice()[start..];
-            if part.is_empty() {
-                break;
-            }
             let valid = (|| -> Result<()> {
+                if part.is_empty() {
+                    return Err(invalid(BAD));
+                }
                 while !part.is_empty() {
                     control.check()?;
                     let (frame, rest) = part
                         .split_at_checked(frame_len(part)?)
                         .ok_or_else(|| invalid(BAD))?;
-                    let (_, next, n) = self.verify(&cursor, frame, control)?;
-                    steps = steps.checked_add(n).ok_or_else(|| invalid(BAD))?;
+                    let (_, next, n) = self.verify(&cursor, frame, steps, control)?;
+                    steps += n;
                     cursor = next;
                     part = rest;
                     if cursor == TERMINAL && !part.is_empty() {
@@ -332,7 +369,26 @@ impl<'a> Store<'a> {
                 Ok(())
             })();
             if valid.is_err() {
-                break;
+                control.check()?;
+                self.source.check()?;
+                // This layer can have an invalid final frame after a valid
+                // prefix. Repair from its incoming link, not a partial cursor
+                // within the corrupt payload or an unrelated earlier root.
+                if let Some(bad) = blob.payload_id() {
+                    self.cache.invalidate(&access.key, bad)?;
+                }
+                if depth == 1 {
+                    return Ok(BundleRead::Miss);
+                }
+                wire.resize(start, 0)?;
+                return Ok(BundleRead::Gap {
+                    prefix: wire,
+                    steps: prior,
+                    next: incoming,
+                });
+            }
+            if let Some(payload) = blob.payload_id() {
+                roots.push((access, payload.to_owned()));
             }
             if cursor == TERMINAL {
                 self.source.check()?;
@@ -358,7 +414,7 @@ impl<'a> Store<'a> {
         budget: &CapacityBudget,
         control: &Control,
     ) -> Result<Replay<'b>> {
-        let mut replay = Replay::new(id, control, budget);
+        let mut replay = Replay::with_limits(id, control, budget, self.limits);
         // Only the typed physical producer or a verified frame may feed replay.
         // Replay checks the joining commit, blob and line count, not just depth.
         let mut expected = id;
@@ -376,8 +432,8 @@ impl<'a> Store<'a> {
             let (frame, rest) = bytes
                 .split_at_checked(frame_len(bytes)?)
                 .ok_or_else(|| invalid(BAD))?;
-            let (block, next, steps) = self.verify(&expected, frame, control)?;
             let before = replay.steps();
+            let (block, next, steps) = self.verify(&expected, frame, before, control)?;
             if replay.authenticated(block)?.map_or(TERMINAL, |l| l.commit) != next
                 || replay.steps() - before != steps
                 || (next == TERMINAL) != rest.is_empty()

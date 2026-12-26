@@ -48,10 +48,15 @@ impl Limits {
         } else {
             0
         };
+        let adaptive = std::env::var_os("GIT_RS_WARM_MEMORY_LIMIT_BYTES").is_some();
         let mut limits = Self {
             total: Duration::from_secs(setting("GIT_RS_WARM_INITIAL_SECONDS", 600, 7200)?),
             quantum: Duration::from_secs(seconds),
-            slices: setting("GIT_RS_WARM_INITIAL_SEGMENTS", 2048, 4096)?,
+            slices: setting(
+                "GIT_RS_WARM_INITIAL_SEGMENTS",
+                2048,
+                if adaptive { 65536 } else { 4096 },
+            )?,
             edges: setting("GIT_RS_WARM_SEGMENT_EDGES", 256, 16384)? as usize,
             lanes: (setting("GIT_RS_WARM_INITIAL_LANES", 1, 16)? as usize)
                 .min(thread::available_parallelism().map_or(1, |n| n.get())),
@@ -60,7 +65,7 @@ impl Limits {
             pause: Duration::from_millis(pause),
             adaptive: false,
         };
-        if std::env::var_os("GIT_RS_WARM_MEMORY_LIMIT_BYTES").is_some() {
+        if adaptive {
             let memory = setting("GIT_RS_WARM_MEMORY_LIMIT_BYTES", 0, isize::MAX as u64)? as usize;
             let cpu = setting("GIT_RS_WARM_CPU_LIMIT_MILLI", 0, u32::MAX as u64)? as usize;
             if ["INITIAL_LANES", "INITIAL_RANGE_MIB", "INITIAL_MIB"]
@@ -152,6 +157,95 @@ enum Slice {
     More(Option<gix_hash::ObjectId>), // None means terminal summary; finalize in a new quantum
 }
 
+pub(super) enum Completion {
+    Ready,
+    Suspended,
+}
+
+#[derive(Default)]
+pub(super) struct Resume {
+    lineage: Option<Box<lineage::Checkpoint>>,
+    lineage_floor: usize,
+    segment: Option<Box<Segment>>,
+    // The local fallback has no import route. If its prefix is evicted,
+    // reconstruct at least this much before yielding another turn.
+    segment_floor: usize,
+}
+
+struct Segment {
+    budget: CapacityBudget,
+    receipt: LocalSegmentRun,
+    target: Target,
+    next: gix_hash::ObjectId,
+    traversed: usize,
+    segments: u64,
+    remaining: Duration,
+}
+
+struct Rotation<'a> {
+    resume: &'a mut Resume,
+    poll: &'a mut dyn FnMut() -> Result<bool>,
+}
+
+impl Resume {
+    pub(super) fn cost(&self) -> usize {
+        self.lineage.as_ref().map_or(0, |prefix| prefix.cost())
+            + self.segment.as_ref().map_or(0, |s| s.budget.used() + 8192)
+    }
+
+    pub(super) fn evict(&mut self) -> usize {
+        let cost = self.cost();
+        self.lineage = None;
+        self.segment = None;
+        cost
+    }
+}
+
+// Only repository discovery has a durable, authenticated continuation. The
+// fixed-slot warmer and the local segmented fallback keep their own deadlines.
+pub(super) fn run_head(
+    env: &Environment,
+    head: &crate::metadata::warm::Head,
+    path: &[u8],
+    limits: Limits,
+    parents: &derive::segments::Parents,
+    resume: &mut Resume,
+    mut yield_after_progress: impl FnMut() -> Result<bool>,
+) -> Result<Completion> {
+    let remaining = resume
+        .lineage
+        .as_ref()
+        .map(|p| p.remaining)
+        .or_else(|| resume.segment.as_ref().map(|s| s.remaining))
+        .unwrap_or(limits.total);
+    let end = Instant::now() + remaining;
+    if limits.adaptive
+        && resume.segment_floor == 0
+        && let Some(status) = lineage::build(
+            env,
+            (head, path),
+            limits,
+            end,
+            parents,
+            resume,
+            &mut yield_after_progress,
+        )?
+    {
+        return Ok(status);
+    }
+    segmented(
+        env,
+        crate::metadata::warm::Target::Head(head, path),
+        limits,
+        end,
+        Some(parents),
+        limits.adaptive.then_some(Rotation {
+            resume,
+            poll: &mut yield_after_progress,
+        }),
+    )
+}
+
 pub(super) fn run(
     env: &Environment,
     slot: crate::metadata::warm::Target<'_>,
@@ -159,20 +253,43 @@ pub(super) fn run(
     end: Instant,
     parents: Option<&derive::segments::Parents>,
 ) -> Result<()> {
-    if limits.adaptive
-        && let (crate::metadata::warm::Target::Head(head, path), Some(parents)) = (slot, parents)
-        && lineage::build(env, head, path, limits, end, parents)?
-    {
-        return Ok(());
-    }
-    let budget = CapacityBudget::new(limits.bytes);
+    segmented(env, slot, limits, end, parents, None).map(|_| ())
+}
+
+fn segmented(
+    env: &Environment,
+    slot: crate::metadata::warm::Target<'_>,
+    limits: Limits,
+    end: Instant,
+    parents: Option<&derive::segments::Parents>,
+    mut rotation: Option<Rotation<'_>>,
+) -> Result<Completion> {
     let read = env.resources.read_limits(&env.options);
-    let mut receipt = LocalSegmentRun::default();
-    let mut target: Option<Target> = None;
-    let mut cursor = None;
-    let mut traversed = 0usize;
-    let mut segments = 0u64;
-    for index in 0..limits.slices {
+    let mut floor = 0;
+    let saved = rotation.as_mut().and_then(|r| {
+        floor = std::mem::take(&mut r.resume.segment_floor);
+        r.resume.segment.take()
+    });
+    let (budget, mut receipt, mut target, mut cursor, mut traversed, mut segments) = match saved {
+        Some(s) => (
+            s.budget,
+            s.receipt,
+            Some(s.target),
+            Some(s.next),
+            s.traversed,
+            s.segments,
+        ),
+        None => (
+            CapacityBudget::new(limits.bytes),
+            LocalSegmentRun::default(),
+            None,
+            None,
+            0usize,
+            0u64,
+        ),
+    };
+    let first = segments;
+    for index in first..limits.slices {
         if segments == limits.slices {
             break;
         }
@@ -184,7 +301,7 @@ pub(super) fn run(
         let result = operation.enter(|| -> Result<_> {
             control.check()?;
             let Some(held) = Source::acquire_warm(slot, operation.clone(), &budget)? else {
-                return if target.is_none() {
+                return if target.is_none() && !limits.adaptive {
                     Ok(Slice::Skip)
                 } else {
                     Err(invalid("initial warm source unavailable between quanta"))
@@ -195,7 +312,7 @@ pub(super) fn run(
             }
             let scope = target.as_ref().expect("bound target");
             scope.check(&held)?;
-            if index == 0 && is_ready(env, &held, scope, &control)? {
+            if index == first && is_ready(env, &held, scope, &control)? {
                 return Ok(Slice::Skip);
             }
             let tip = gix_hash::ObjectId::from(scope.query.commit.0);
@@ -347,17 +464,18 @@ pub(super) fn run(
         let result = result?;
         // No source/reader/build lease survives this boundary.
         match result {
-            Slice::Skip => return Ok(()),
+            Slice::Skip => return Ok(Completion::Ready),
             Slice::Ordinary => {
                 drop(receipt);
-                return ordinary(
+                ordinary(
                     env,
                     slot,
                     limits,
                     end,
                     target.expect("bound target"),
                     &budget,
-                );
+                )?;
+                return Ok(Completion::Ready);
             }
             Slice::More(next) => {
                 std::thread::sleep(
@@ -366,9 +484,26 @@ pub(super) fn run(
                         .min(end.saturating_duration_since(Instant::now())),
                 );
                 if let Some(next) = next {
+                    if let Some(r) = &mut rotation
+                        && traversed > floor
+                        && segments < limits.slices
+                        && (r.poll)()?
+                    {
+                        r.resume.segment_floor = traversed;
+                        r.resume.segment = Some(Box::new(Segment {
+                            budget,
+                            receipt,
+                            target: target.expect("bound target"),
+                            next,
+                            traversed,
+                            segments,
+                            remaining: end.saturating_duration_since(Instant::now()),
+                        }));
+                        return Ok(Completion::Suspended);
+                    }
                     cursor = Some(next);
                 } else {
-                    return finalize(
+                    finalize(
                         env,
                         slot,
                         limits,
@@ -376,7 +511,8 @@ pub(super) fn run(
                         target.expect("bound target"),
                         &budget,
                         receipt,
-                    );
+                    )?;
+                    return Ok(Completion::Ready);
                 }
             }
         }

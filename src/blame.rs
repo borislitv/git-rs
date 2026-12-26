@@ -223,7 +223,17 @@ impl Blame {
         resources: ResourceProfile,
         receive: crate::receive::ResourceProfile,
     ) -> Result<Self> {
-        Self::new_with_serving_budget(concurrency, waiters, resources, receive, None)
+        // Administrative engines have no serving allocation. A larger fetch
+        // lane must not prevent a small backup, truncate or history read.
+        let cpu = crate::cpu_jobs::CpuJobs::with_upload_job_bytes(
+            concurrency,
+            waiters,
+            resources,
+            receive,
+            None,
+            crate::cpu_jobs::JOB_BYTES,
+        )?;
+        Self::from_cpu(resources, cpu)
     }
 
     /// Only a sized large reader may add an ordinary receive slot. The budget
@@ -235,20 +245,25 @@ impl Blame {
         receive: crate::receive::ResourceProfile,
         jobs_budget: Option<usize>,
     ) -> Result<Self> {
+        let cpu = crate::cpu_jobs::CpuJobs::with_profiles(
+            concurrency,
+            waiters,
+            resources,
+            receive,
+            jobs_budget,
+        )?;
+        Self::from_cpu(resources, cpu)
+    }
+
+    fn from_cpu(resources: ResourceProfile, cpu: crate::cpu_jobs::CpuJobs) -> Result<Self> {
         ProducerVersion::verified()?;
         Ok(Self {
-            jobs: Jobs::with_cpu(Arc::new(crate::cpu_jobs::CpuJobs::with_profiles(
-                concurrency,
-                waiters,
-                resources,
-                receive,
-                jobs_budget,
-            )?)),
+            jobs: Jobs::with_cpu(Arc::new(cpu)),
             cache: None,
             observer: None,
             writer: None,
             warming: None,
-            options: BlameOptions::default(),
+            options: resources.blame_options()?,
             resources,
             reuse: true,
             body_lookup: true,
@@ -316,7 +331,10 @@ impl Blame {
     /// fixture measures core work rather than a ready final response.
     #[doc(hidden)]
     pub fn with_test_options(mut self, options: BlameOptions, reuse: bool) -> Self {
-        self.options = options;
+        // Fixture tuning must not change the service's admitted history policy.
+        self.options = options
+            .with_commit_limit(self.options.read_limits().max_graph_objects)
+            .expect("validated service commit limit");
         self.reuse = reuse;
         self.body_lookup = false;
         self

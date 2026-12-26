@@ -278,7 +278,7 @@ def repository_ha_contracts(helm, reject):
         assert [env["GIT_RS_WARM_" + suffix] for suffix in
                 ("MIN_COMMITS", "SEGMENT_EDGES", "INITIAL_SEGMENTS", "INITIAL_LANES", "INITIAL_RANGE_MIB")] == [
                     "1000", "64", "4096", "4", "128"]
-        autosized = discovery | {"adaptive": True, "replicas": 2,
+        autosized = discovery | {"adaptive": True, "replicas": 2, "initialSegments": 65536,
                                  "resources": {"limits": {"cpu": "32", "memory": "64Gi"}}}
         scaled = render(helm, root_values | {"repositoryWarmer": autosized}, file=values, chart=package,
                         release="git-rs")
@@ -286,6 +286,7 @@ def repository_ha_contracts(helm, reject):
         assert deployment["replicas"] == 2
         worker, = deployment["template"]["spec"]["containers"]
         assert worker["resources"]["limits"]["memory"] == "64Gi"
+        assert next(e["value"] for e in worker["env"] if e["name"] == "GIT_RS_WARM_INITIAL_SEGMENTS") == "65536"
         sizes = {e["name"]: e.get("valueFrom", {}).get("resourceFieldRef") for e in worker["env"]}
         for name, res, unit in [("MEMORY_LIMIT_BYTES", "limits.memory", "1"), ("CPU_LIMIT_MILLI", "limits.cpu", "1m")]:
             assert sizes["GIT_RS_WARM_" + name] == {"containerName": "warmer", "resource": res, "divisor": unit}
@@ -713,6 +714,10 @@ def main():
         ({"rollingUpdate": {"maxSurge": "0%", "maxUnavailable": "0%"}}, "rollingUpdate"),
         ({"operationSeconds": 0}, "operationSeconds"),
         ({"operationSeconds": 3601}, "operationSeconds"),
+        ({"capacityLimits": {"bootstrap_objects": 4000000}}, "worst-case index_bytes"),
+        ({"capacityLimits": {"upload_job_bytes": 2147483648}}, "large-v1 serving"),
+        ({"capacityLimits": {"object_bytes": 536870912}}, "exceeds decode_bytes"),
+        ({"capacityLimits": {"pack_objects": 64000001}}, "pack_objects"),
         ({"packThreads": 0}, "packThreads"),
         ({"packThreads": 5}, "packThreads"),
         ({"packThreads": "auto"}, "packThreads"),

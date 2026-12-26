@@ -1,5 +1,8 @@
-{{- if .Values.repositoryWarmer.enabled }}
 {{- $w := .Values.repositoryWarmer }}
+{{- if and (not $w.adaptive) (gt (int $w.initialSegments) 4096) }}
+{{- fail "repositoryWarmer.initialSegments above 4096 requires adaptive mode" }}
+{{- end }}
+{{- if $w.enabled }}
 {{- if and (not $w.adaptive) (gt (int $w.replicas) 1) }}
 {{- fail "multiple repository warmers require adaptive mode" }}
 {{- end }}

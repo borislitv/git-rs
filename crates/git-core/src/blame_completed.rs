@@ -2,7 +2,7 @@
 //! authenticates the entire ordered byte string and its namespace out of band.
 
 use super::{
-    BlameError, BlameOptions, BlameRequest, CompleteBlame, MAX_BLOB_BYTES, MAX_COMMITS, Metadata,
+    BlameError, BlameOptions, BlameRequest, CompleteBlame, MAX_BLOB_BYTES, Metadata,
     ProducerVersion, memo,
 };
 use crate::{
@@ -428,7 +428,7 @@ fn decode<'a, P: VerifiedObjectProvider>(
     if rows > lines as usize
         || rows > reader.0.len() / MIN_ROW_BYTES
         || commits > rows
-        || commits > session.limits.max_graph_objects.min(MAX_COMMITS)
+        || commits > options.max_commits(session.limits)
         || (rows == 0) != (commits == 0)
     {
         return Err(INVALID);

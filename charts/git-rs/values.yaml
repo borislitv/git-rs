@@ -47,6 +47,7 @@ resources:
     memory: 4Gi
     ephemeral-storage: 1Gi
 cacheBytes: 67108864
+capacityLimits: {} # Optional per-process overrides; see OPERATIONS.md before raising a limit.
 receiveProfile: baseline-v1 # Bootstrap profiles are only for the first HTTP push to an empty repo.
 operationSeconds: 120 # Absolute Git request budget, configurable from 1 to 3600 seconds.
 cpu:

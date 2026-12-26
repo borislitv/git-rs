@@ -113,7 +113,7 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
         derived: Some(DerivedCache::open(config)?),
         writer: Some(writer),
         observer: None,
-        options: Default::default(),
+        options: resources.blame_options()?,
         resources,
         reuse: true,
         body_lookup: true,

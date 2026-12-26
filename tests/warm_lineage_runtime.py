@@ -72,6 +72,46 @@ class Adaptive(Repository):
         self.admin(f"UPDATE git_rs.warm_progress SET lease_until='-infinity' "
                    f"WHERE worker='{self.login}' AND repo_id='{self.repo}'")
 
+    def short_span(self, remote):
+        # The path is already hot on main. Four rewrites on an independent
+        # branch leave one origin and an open continuation at the root.
+        stream = bytearray()
+        for n in range(5):
+            subject = b'x' * (3 << 19) if 0 < n < 4 else b'edit'
+            stream += (f'commit refs/heads/short\ncommitter Fixture <a@example.invalid> {946685900+n} +0000\n'
+                       f'data {len(subject)}\n').encode() + subject + b'\n'
+            stream += f'M 100644 inline hot\ndata 2\n{n % 2}\n\n\n'.encode()
+        run([self.git, '-C', self.checkout, 'fast-import', '--quiet'], self.base, 'short history', stream)
+        tip = self.native('rev-parse', 'short').decode().strip()
+        self.native('push', '--quiet', remote, 'short:refs/heads/short')
+        original = self.warmer
+        self.warmer = dict(original, GIT_RS_WARM_CPU_LIMIT_MILLI='1000', GIT_RS_WARM_SEGMENT_EDGES='4',
+                           GIT_RS_WARM_INITIAL_SEGMENTS='1')
+
+        def ready():
+            return self.artifacts(tip, INDEX) and self.holds_clear()
+
+        with self.worker('short.log'):
+            eventually(ready, 'short history did not finish across passes', seconds=60)
+        self.drain()
+        self.expire()
+        # Leave the compact shortcut, but remove the raw tip record and
+        # completed index. A fresh worker must not recompute the four edges.
+        raw = self.artifacts(tip, EDGE)[HOT[0]]
+        root = self.artifacts(tip, INDEX)[HOT[0]]
+        self.cache_sql("UPDATE git_rs_cache.directory SET expires_at=clock_timestamp()-interval '1 second' "
+                       f"WHERE namespace='{self.namespace}' AND payload IN ('{raw}','{root}') AND state='ready'")
+        with self.worker('short-restart.log'):
+            eventually(ready, 'short history was not recovered', seconds=60)
+        self.warmer = original
+        self.drain()
+        require(not self.artifacts(tip, EDGE), 'recomputed a compacted short span on restart')
+        with self.service('short-reader', self.observer_args(), self.foreground) as (metrics, port):
+            self.parity(port, tip, [HOT[0]])
+            require(b'git_rs_fixture_work_completions{kind="foreground"} 0\n' in http(metrics, '/metrics')[1],
+                    'short history not reusable by a cold reader')
+        self.drain()
+
     def extensions(self, remote, base):
         # A two-layer signed base, no worker, three real pushes. Change the
         # middle of one file while keeping the nested file byte-identical.
@@ -205,6 +245,73 @@ class Adaptive(Repository):
         self.drain()
         print('Generated merge, rename, mode, delete/re-add, symlink and gitlink-to-file parity')
 
+    def rotation(self, push, base):
+        # A single real worker, no sleeps to manufacture ordering. Make three
+        # unchanged peers due only after the first confirmed hot-path block.
+        run([self.cli, 'init-source', '--use-app-credentials', '*', 'bob'], self.source, 'scope discovery')
+        small = self.native('rev-parse', f'{base}~999').decode().strip()
+        moved = self.native('rev-parse', f'{base}~998').decode().strip()
+        slugs = ['rotate/long', 'rotate/a', 'rotate/b', 'rotate/c']
+        urls = [f'http://127.0.0.1:{push}/{slug}.git' for slug in slugs]
+        repos = []
+        for slug, url in zip(slugs, urls):
+            run([self.cli, 'create', slug, 'writer'], self.source, 'create rotation fixture')
+            self.native('push', '--quiet', url, f'{small if repos else base}:{BRANCH}')
+            run([self.cli, 'grant', slug, 'writer', 'bob', 'reader', 'refs/'], self.writer, 'reader grant')
+            repos.append(self.admin(f"SELECT id FROM git_rs.repositories WHERE slug='{slug}'"))
+        hot, *peers = repos
+        self.admin("INSERT INTO git_rs.warm_progress(worker,repo_id,observed,principal,due,lease_until) "
+                   "SELECT session_user,id,generation,'bob','infinity','-infinity' FROM git_rs.repositories "
+                   "WHERE slug IN ('rotate/a','rotate/b','rotate/c')")
+        self.warmer = dict(self.foreground, GIT_RS_WARM_MEMORY_LIMIT_BYTES=str(4 << 30),
+                           GIT_RS_WARM_CPU_LIMIT_MILLI='1000', GIT_RS_WARM_MIN_COMMITS='1',
+                           GIT_RS_WARM_SEGMENT_EDGES='64', GIT_RS_WARM_QUANTUM_PAUSE_MS='1000',
+                           GIT_RS_DEBUG_TIMINGS='1')
+        paths = {BORDER, *HOT}
+        # Fail only the middle target on the large repository. The last must
+        # still complete, and the failed one must be retried after recovery.
+        suffix = base + len(HOT[0]).to_bytes(4, 'big').hex() + HOT[0].hex()
+        self.cache_sql("CREATE FUNCTION git_rs_cache.refuse_edge() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                       f"BEGIN IF NEW.namespace='{self.namespace}' AND EXISTS (SELECT FROM git_rs_cache.jobs j "
+                       "WHERE j.namespace=NEW.namespace AND j.key_hash=NEW.key_hash "
+                       f"AND position(convert_to('{hot}','UTF8') in j.canonical)>0 "
+                       f"AND position(convert_to('{EDGE}','UTF8') in j.canonical)>0 "
+                       f"AND right(encode(j.canonical,'hex'),{len(suffix)})='{suffix}') "
+                       "THEN RAISE EXCEPTION 'fixture refuses one edge'; END IF; RETURN NEW; END $$; "
+                       "CREATE TRIGGER refuse_edge BEFORE INSERT OR UPDATE ON git_rs_cache.directory "
+                       "FOR EACH ROW EXECUTE FUNCTION git_rs_cache.refuse_edge();")
+        with self.worker('rotate.log') as child:
+            try:
+                self.stop_at(child, 'rotate.log', r'lineage_quantum .* fresh=[1-9]\d* ', seconds=90)
+                old = self.artifacts(None, EDGE, hot)
+                require((base, BORDER) in old and self.holds_clear(*repos), 'missing hold-free first block')
+                self.admin("UPDATE git_rs.warm_progress SET due='-infinity' "
+                           "WHERE worker=session_user AND due='infinity'")
+                child.send_signal(signal.SIGCONT)
+
+                def ready(tip, repo):
+                    require(child.poll() is None, 'serial worker exited')
+                    return set(self.artifacts(tip, INDEX, repo)) == paths
+
+                eventually(lambda: all(ready(small, repo) for repo in peers),
+                           'overdue small peers did not rotate', seconds=90)
+                require(not self.artifacts(base, INDEX, hot), 'hot path held worker until publication')
+                self.native('push', '--quiet', urls[1], f'{moved}:{BRANCH}')
+                eventually(lambda: ready(moved, peers[0]), 'changed peer lost while rotating', seconds=90)
+                eventually(lambda: set(self.artifacts(base, INDEX, hot)) == {BORDER, HOT[1]},
+                           'failed path blocked later work', seconds=120)
+            finally:
+                self.cache_sql("DROP TRIGGER refuse_edge ON git_rs_cache.directory; "
+                               "DROP FUNCTION git_rs_cache.refuse_edge();")
+            eventually(lambda: ready(base, hot), 'retry lost interrupted target', seconds=120)
+            require(old.items() <= self.artifacts(None, EDGE, hot).items(), 'rotation replaced saved work')
+            require('lineage_ready fresh=1001 reused=0 ' in (self.directory / 'rotate.log').read_text(),
+                    'resident prefix replayed instead of resuming')
+        self.drain(*repos)
+        for slug in slugs:
+            run([self.cli, 'grant', slug, 'writer', 'bob', 'none', 'refs/'], self.writer, 'end rotation fixture')
+        print('One worker, three overdue peers, hot-path suspension, new tip and retry passed')
+
     def consumers(self, push, base):
         # Two replicas use the same explicitly bound application login. The
         # dedicated fixture's object-store policy covers only its first prefix.
@@ -333,9 +440,11 @@ class Adaptive(Repository):
                     self.revoked(metrics, port, self.path_prefix, tip)
             self.drain()
             self.grant('alice', 'reader')
+            self.short_span(remote)
             self.extensions(remote, tip)
             self.topology(remote)
             self.grant('alice', 'none')
+            self.rotation(push, base)
             self.consumers(push, base)
         print('Passed adaptive restart, threshold, push, old/new native parity and ACL')
 

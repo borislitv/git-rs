@@ -5,6 +5,7 @@ use crate::{
     CapacityBuffer, MAX_REF_BYTES, MAX_REFS, SnapshotSession, VerifiedObjectProvider,
     objects::{Result, invalid},
     storage::{ChargedVec, Set},
+    write_pack::PackWriteLimits,
 };
 use gix_hash::ObjectId;
 use gix_object::Kind;
@@ -51,6 +52,7 @@ pub struct UploadSession<'a, P> {
     advertised: Set<ObjectId>,
     default_ref: CapacityBuffer,
     version: Version,
+    pack_limits: PackWriteLimits,
     visible_commits: Option<Set<ObjectId>>,
 }
 
@@ -98,8 +100,18 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             advertised,
             default_ref,
             version,
+            pack_limits: PackWriteLimits::default(),
             visible_commits: None,
         })
+    }
+
+    /// Limit the complete pack including its checksum, before wire framing.
+    pub fn with_pack_limits(mut self, limits: PackWriteLimits) -> Result<Self> {
+        if !(32..=2 << 40).contains(&limits.max_output_bytes) {
+            return Err(invalid("invalid upload pack output byte limit"));
+        }
+        self.pack_limits = limits;
+        Ok(self)
     }
 
     pub fn advertise(&self, smart_http: bool, output: &mut impl Write) -> Result<()> {
@@ -594,6 +606,8 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
                 }
             }
             if !tags.as_slice().is_empty() {
+                // Don't retain a second full closure during the tagged walk.
+                drop(selection);
                 selection = self.snapshot.select_objects(
                     roots.chain(tags.as_slice().iter().copied()),
                     Some(&excluded),
@@ -601,14 +615,17 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
                 )?;
             }
         }
+        drop(excluded);
         if sideband == 0 {
-            self.snapshot.write_transfer(&selection, output)?;
+            self.snapshot
+                .write_transfer_with_limits(&selection, output, self.pack_limits)?;
         } else {
             let mut bands = Sideband {
                 output: &mut *output,
                 max: sideband,
             };
-            self.snapshot.write_transfer(&selection, &mut bands)?;
+            self.snapshot
+                .write_transfer_with_limits(&selection, &mut bands, self.pack_limits)?;
             encode::flush_to_write(&mut *bands.output)?;
         }
         output.flush()?;

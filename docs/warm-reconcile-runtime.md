@@ -278,8 +278,10 @@ distinct branch tip where it still exists. There is no configured path list or t
 can extend its RAM census by just the new commits when it proves all previous tips are still
 reachable. It recounts after restart, authority/epoch change or an unproven continuation.
 The first census still needs history and tree differences; signed blocks can supply these
-on restart. The per-repository bounds are 10,000 heads, 2,000,000 commits, 8,000,000 parent
-edges and 256 MiB of path accounting. Exceeding one fails that repository's pass. In the log,
+on restart. The per-repository bounds are 10,000 heads, 2,000,000 commits by default,
+8,000,000 parent edges and 256 MiB of path accounting. `warm_commits` in
+`GIT_RS_CAPACITY_LIMITS` raises the census commit ceiling and the maximum accepted selection
+threshold, not the separate `blame_commits` budget. Exceeding a bound fails that repository's pass. In the log,
 `commits` is the index size, `census_new` the number merged into it this sweep (including
 `index_hits` restored from signed blocks), `selected` the
 number of (tip,path) attempts and `candidates` the number of paths above threshold before
@@ -345,8 +347,8 @@ Boundary commits and blobs are resolved physically, and the producer still check
 actual history, declining unsuitable windows for ordinary attribution. Only locally
 computed results are signed. `GIT_RS_DEBUG_TIMINGS=1` reports `initial_warm_plan` and
 `initial_warm_quantum` separately. For `large-v1` the shared immutable source cache admits
-entries up to half its configured capacity (entry limit clamped to 8–128 MiB), so larger
-indexes can be reused by new sessions. Total cache admission still applies.
+entries up to half its configured capacity (entry limit clamped between 8 MiB and the
+configured catalog budget, 128 MiB by default). Total cache admission still applies.
 
 ### Adaptive repository warming
 
@@ -365,6 +367,13 @@ smaller of available parallelism, whole CPU units (minimum one), one lane per
 512 MiB of job memory and 128. Linear windows use at most 64 edges. Workers
 reduce concurrency and then window length under pressure and grow after fast batches.
 
+For a deep import, size `GIT_RS_WARM_INITIAL_SEGMENTS` for both linear windows
+and segmented fallback. A path added after the root may need a final window
+to discover its missing predecessor. Allow at least the history depth divided
+by the smaller of 64 and `GIT_RS_WARM_SEGMENT_EDGES`, rounded up. For example,
+65,536 windows of 64 edges cover four million commits. Shorter windows under
+pressure or an exhausted per-target deadline can still require another pass.
+
 Upgrade the existing source schema with `git-rs migrate` and repeat `init-source`
 for the intended binding before switching the worker. Follow the [layout 3
 upgrade](../OPERATIONS.md#source-layout-3). Direct and group grants are both
@@ -375,6 +384,35 @@ for a login for up to 330 seconds, renewed before acquiring a new source hold.
 Push transactions already advance generation, so consecutive publications coalesce
 without an extra push-side call. The claim does not grant Git access. A stopped
 worker's lease and read holds must expire before another worker can resume.
+
+**Fair scheduling requires the current source functions.** Even on an existing layout 3
+installation, refresh them with `git-rs migrate` before switching workers. This preserves
+the queue, grants and existing data. The older function signatures alone do not ensure
+fairness. Newly discovered repositories and changed generations become eligible immediately
+but no longer jump ahead of older overdue work. A live claim excludes its own repository
+from the pending check.
+
+One worker still processes one repository at a time. At safe boundaries it checks for
+peers after 16 work units or 10 seconds, whichever comes first. Units include census
+blocks, batches that advance linear or segmented attribution, and selected paths
+(including hits) or completed tips. When a peer is due the worker releases its claim and
+makes the unfinished pass eligible again in one second. This is not a wall-clock timeout: a
+source operation, restoration of saved blocks, final publication or ordinary attribution
+can take longer. A worker alone does not interrupt a file just to poll the queue.
+
+On the same worker, an unchanged head listing resumes at the unfinished target, with
+failed files still due for retry after this pass. A changed listing discards unfinished
+calculations and starts a fresh pass. Within the same repository, principal and storage
+epoch, the worker starts near the unfinished tip and path and wraps around to cover
+earlier branches and newly eligible paths. If a file calculation was interrupted, the
+new pass tries other targets before retrying that file. Every attempt uses the current claim.
+Scheduling positions, partial census walks and admitted local prefixes share the existing
+512 MiB retention allowance. A prefix retains its remaining work time and segment count,
+not a source hold or a decoder. Eviction, restart or delivery to another worker can
+require replay from authenticated records or recomputing a local segmented prefix.
+Adaptive `GIT_RS_WARM_INITIAL_SEGMENTS` still defaults to 2,048 and accepts up to
+65,536 windows; raising it does not raise graph,
+memory or time limits. Other modes keep the 4,096 maximum.
 
 For regular files present under one literal path through a linear ancestry,
 `blame-transition-v1` records complete signed Myers edits. Inside a physical window
@@ -425,7 +463,9 @@ Run `tests/warm_lineage_runtime.py` with the same fresh, owned loopback fixture
 arguments as the repository test below, with `git-rblame` next to `git-rs`.
 It uses separate database roles, tests the additive migration on a populated
 schema, kills a worker and advances its expired scheduling lease, compares native
-full and range output, and exercises two consumers. With the worker stopped it
+full and range output, and exercises two consumers. With one worker it makes three
+stable peers due during a long file, checks that they finish before that file, pushes a
+new peer tip, and refuses one target until a later path has completed. With the worker stopped it
 checks fresh readers at +1, +100 and +101 from a layered index, watches for
 provider requests for the base's parent commit, and exercises wrong-signer
 fallback, native clone/fetch and a separate generated merge and type-change

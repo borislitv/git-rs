@@ -262,6 +262,7 @@ CREATE TRIGGER maintenance_retired_enqueue AFTER INSERT ON retired_objects FOR E
 CREATE OR REPLACE FUNCTION maintenance_compact_enqueue() RETURNS trigger LANGUAGE plpgsql
 SET search_path = pg_catalog, git_rs, pg_temp AS $$
 DECLARE g bigint; n bigint; index_bytes numeric;
+    max_bytes bigint := coalesce(nullif(current_setting('git_rs.catalog_index_bytes',true),'')::bigint,134217728);
 BEGIN
     -- Supported publishers hold the repository lock before catalog writes (the
     -- nonreuse BEFORE trigger also takes it). Count actual inserts, not attempted
@@ -273,7 +274,7 @@ BEGIN
         RAISE EXCEPTION 'maintenance catalog pack bound exceeded' USING ERRCODE='P1C01';
     END IF;
     -- RangeStore must be able to traverse the whole catalog, even on a cold reader.
-    IF index_bytes>134217728 THEN
+    IF max_bytes NOT BETWEEN 134217728 AND 2147483648 OR index_bytes>max_bytes THEN
         RAISE EXCEPTION 'maintenance catalog index byte bound exceeded' USING ERRCODE='P1C02';
     END IF;
     SELECT generation INTO STRICT g FROM repositories WHERE id=NEW.repo_id;

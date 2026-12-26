@@ -202,6 +202,63 @@ fn compact_spans_match_git_at_historical_tips() {
 }
 
 #[test]
+fn compact_lineage_counts_the_open_parent_and_caps_all_frames_together() {
+    use git_rs_core::blame::lineage::Replay;
+
+    // An empty-file projection has no rows, even across a long unchanged
+    // history. Exercise the parser's bounds without constructing that graph.
+    let frame = |start: u8, parent: u8, steps: u32| {
+        let mut bytes = [0; 96];
+        bytes[..4].copy_from_slice(b"GLP1");
+        bytes[4..24].fill(start);
+        bytes[24..44].fill(3);
+        bytes[48..68].fill(parent);
+        if parent != 0 {
+            bytes[68..88].fill(3);
+        }
+        bytes[92..].copy_from_slice(&steps.to_be_bytes());
+        bytes
+    };
+    let prefix = frame(1, 2, 1_000_000);
+    let root = frame(2, 0, 1);
+    let extra = frame(2, 0, 2);
+    let budget = CapacityBudget::new(1 << 20);
+    let control = control();
+    let mut limits = BlameOptions::default()
+        .with_commit_limit(1_000_001)
+        .unwrap()
+        .read_limits();
+    let start = [1; 20];
+    assert!(
+        Replay::new(start, &control, &budget)
+            .authenticated(&prefix)
+            .is_err()
+    );
+    let mut replay = Replay::with_limits(start, &control, &budget, limits);
+    let link = replay.authenticated(&prefix).unwrap().unwrap();
+    assert_eq!(link.commit, [2; 20]);
+    assert!(replay.authenticated(&root).unwrap().is_none());
+    assert_eq!(replay.steps(), 1_000_001);
+    let mut replay = Replay::with_limits(start, &control, &budget, limits);
+    replay.authenticated(&prefix).unwrap();
+    assert!(replay.authenticated(&extra).is_err());
+    limits.max_graph_edges = 999_999;
+    assert!(
+        Replay::with_limits(start, &control, &budget, limits)
+            .authenticated(&prefix)
+            .is_err()
+    );
+    limits.max_graph_objects = usize::MAX;
+    limits.max_graph_edges = usize::MAX;
+    let excessive = frame(1, 0, 8_000_001);
+    assert!(
+        Replay::with_limits(start, &control, &budget, limits)
+            .authenticated(&excessive)
+            .is_err()
+    );
+}
+
+#[test]
 fn physical_lineage_charges_the_open_parent_but_not_the_terminal_marker() {
     use git_rs_core::SnapshotSession;
     let mut repo = Fixture::new();

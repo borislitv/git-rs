@@ -1,6 +1,6 @@
 //! Adaptive linear work. Window identity is its immutable start, not a lane
 //! number. A new process walks authenticated continuations to the first gap.
-use super::{Limits, session};
+use super::{Completion, Limits, session};
 use crate::{
     Result,
     blame::{
@@ -8,7 +8,7 @@ use crate::{
             Environment,
             segments::{Parent, Parents},
         },
-        lineage::{BundleRead, Store},
+        lineage::{BundleRead, IndexFull, Store, extend_index},
     },
     invalid,
     metadata::warm::{Head, Target},
@@ -170,6 +170,39 @@ enum Progress {
     Reduce,
 }
 
+fn recover_index(result: Result<Progress>, control: &Control) -> Result<Progress> {
+    match result {
+        // Drop the entire prefix and let the bounded segmented producer
+        // start at the physical tip. Never compact or re-sign restored bytes.
+        Err(error) if error.is::<IndexFull>() => {
+            control.check()?;
+            Ok(Progress::Fallback)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn oversized_restoration_releases_the_prefix_for_physical_fallback() {
+    // Scale down admission rather than allocating a full-size index. The
+    // second record fits by itself but not together with the first.
+    let budget = CapacityBudget::new(128);
+    let control = Control::new(Instant::now() + Duration::from_secs(5));
+    let restore = || -> Result<Progress> {
+        let mut wire = budget.buffer(128)?;
+        extend_index(&mut wire, &[1; 80], &control)?;
+        extend_index(&mut wire, &[2; 80], &control)?;
+        Ok(Progress::Done)
+    };
+    assert!(matches!(
+        recover_index(restore(), &control),
+        Ok(Progress::Fallback)
+    ));
+    assert_eq!(budget.used(), 0);
+    control.cancel();
+    assert!(recover_index(restore(), &control).is_err());
+}
+
 fn flush(
     local: &mut Option<LocalSpan>,
     wire: &mut CapacityBuffer,
@@ -177,7 +210,7 @@ fn flush(
     control: &Control,
 ) -> Result<()> {
     if let Some(span) = local.take() {
-        store.append_projection(wire, span.compact(control)?, control)?;
+        store.append_projection(wire, span, control)?;
     }
     Ok(())
 }
@@ -203,25 +236,98 @@ fn parallel(batch: &[Window], work: impl Fn(Window) -> Produced + Sync) -> Resul
     })
 }
 
+// Only admitted bytes and producer state cross a scheduling turn. No source,
+// shared decoder, cache handle, claim or deadline is retained. The immutable
+// signed records remain the recovery path on eviction or process restart.
+pub(super) struct Checkpoint {
+    target: super::Target,
+    pub(super) remaining: Duration,
+    progress: Prefix,
+}
+
+impl Checkpoint {
+    pub(super) fn cost(&self) -> usize {
+        // Includes the bounded target (raw path, branch and principal).
+        self.progress.budget.used() + 8192
+    }
+}
+
+struct Prefix {
+    budget: CapacityBudget,
+    wire: CapacityBuffer,
+    local: Option<LocalSpan>,
+    cursor: Id,
+    repair: Option<(Id, usize)>,
+    schedule: Schedule,
+    fresh: usize,
+    reused: usize,
+    windows: u64,
+}
+
+fn graph_room(fresh: usize, reused: usize, steps: usize, next: Id, limit: usize) -> Result<()> {
+    // All nonterminal steps consume an edge, not the final endpoint.
+    if fresh
+        .checked_add(reused)
+        .and_then(|n| n.checked_add(steps))
+        .and_then(|n| n.checked_add(usize::from(next != ROOT)))
+        .is_none_or(|n| n > limit)
+    {
+        return Err(invalid("lineage graph bound exceeded"));
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_limit_includes_restored_steps_and_open_endpoint() {
+    assert!(graph_room(1, 5, 2, ROOT, 8).is_ok());
+    assert!(graph_room(1, 5, 2, [1; 20], 8).is_err());
+    assert!(graph_room(1, 5, 3, ROOT, 8).is_err());
+    assert!(graph_room(0, 1, usize::MAX, ROOT, 8).is_err());
+}
+
 pub(super) fn build(
     env: &Environment,
-    head: &Head,
-    path: &[u8],
+    (head, path): (&Head, &[u8]),
     limits: Limits,
     end: Instant,
     parents: &Parents,
-) -> Result<bool> {
-    let budget = CapacityBudget::new(limits.bytes);
-    let mut wire = budget.buffer(0)?;
-    let mut local = None;
+    resume: &mut super::Resume,
+    mut yield_after_progress: impl FnMut() -> Result<bool>,
+) -> Result<Option<Completion>> {
+    let floor = std::mem::take(&mut resume.lineage_floor);
+    let mut previous = None;
+    let Prefix {
+        budget,
+        mut wire,
+        mut local,
+        mut cursor,
+        mut repair,
+        mut schedule,
+        mut fresh,
+        mut reused,
+        mut windows,
+    } = if let Some(saved) = resume.lineage.take() {
+        previous = Some(saved.target);
+        saved.progress
+    } else {
+        let budget = CapacityBudget::new(limits.bytes);
+        Prefix {
+            wire: budget.buffer(0)?,
+            budget,
+            local: None,
+            cursor: head.tip.0,
+            repair: None,
+            schedule: Schedule::new(limits),
+            fresh: 0,
+            reused: 0,
+            windows: 0,
+        }
+    };
     let mut shared: Option<SharedCatalog> = None;
-    let mut cursor = head.tip.0;
-    let mut repair = None;
-    let mut schedule = Schedule::new(limits);
-    let mut fresh = 0usize;
-    let mut reused = 0usize;
-    let mut windows = 0u64;
     let read = env.resources.read_limits(&env.options);
+    let graph_limit = read
+        .max_graph_objects
+        .min(read.max_graph_edges.saturating_add(1));
     loop {
         let started = Instant::now();
         if started >= end {
@@ -229,6 +335,8 @@ pub(super) fn build(
                 "lineage pass time exhausted; saved blocks retained",
             ));
         }
+        let before = fresh;
+        let mut suspend = None;
         let op = limits.operation(end);
         let control = Control::new(op.deadline());
         let progress = op.enter(|| -> Result<Progress> {
@@ -237,14 +345,27 @@ pub(super) fn build(
             };
             let source = &held.source;
             let store = Store::new(env, source, &held.principal, path)?;
+            if let Some(target) = previous.take() {
+                target.check(&held)?;
+                // A different replica may have finished while this one
+                // served another repository. Never republish its result.
+                if let BundleRead::Complete(base) = store.bundle(&head.tip.0, &budget, &control)? {
+                    graph_room(0, 0, base.steps, ROOT, graph_limit)?;
+                    return Ok(Progress::Done);
+                }
+            }
             let base = if cursor == ROOT {
                 None
             } else {
                 match store.bundle(&cursor, &budget, &control)? {
-                    BundleRead::Complete(base) => Some(base),
+                    BundleRead::Complete(base) => {
+                        graph_room(fresh, reused, base.steps, ROOT, graph_limit)?;
+                        Some(base)
+                    }
                     BundleRead::Gap { prefix, steps, next } if cursor == head.tip.0 && repair.is_none() => {
                         // A ready immutable tip cannot be claimed again. Keep
                         // its original frames and rebuild only the missing key.
+                        graph_room(fresh, reused, steps, next, graph_limit)?;
                         repair = Some((next, prefix.as_slice().len()));
                         wire = prefix;
                         reused = steps;
@@ -263,7 +384,7 @@ pub(super) fn build(
                 let mut publish_len = wire.as_slice().len();
                 if let Some(base) = base {
                     reused += base.steps;
-                    wire.extend_controlled(base.bytes.as_slice(), crate::derived_cache::MAX_BODY_BYTES, &control)?;
+                    extend_index(&mut wire, base.bytes.as_slice(), &control)?;
                     // Keep the new prefix only when the base is permanent. Flatten
                     // periodically to bound the number of manifests read per lookup.
                     if !base.linkable { publish_len = wire.as_slice().len(); }
@@ -290,11 +411,17 @@ pub(super) fn build(
             }
             for restored in 1..=64 {
                 let Some((frame, next, steps)) = store.load(&cursor, &budget, &control)? else {break};
+                graph_room(fresh, reused, steps, next, graph_limit)?;
                 flush(&mut local, &mut wire, &store, &control)?;
-                wire.extend_controlled(frame.as_slice(), crate::derived_cache::MAX_BODY_BYTES, &control)?;
+                extend_index(&mut wire, frame.as_slice(), &control)?;
                 cursor = next;
                 reused += steps;
                 if restored == 64 || cursor == ROOT || control.remaining() < limits.quantum / 2 {
+                    // Restoring many old blocks can itself take several turns.
+                    // On eviction, pass the old frontier before yielding again.
+                    if cursor != ROOT && fresh + reused > floor && yield_after_progress()? {
+                        suspend = Some(super::Target::bind(&held)?);
+                    }
                     return Ok(Progress::Next);
                 }
             }
@@ -305,9 +432,13 @@ pub(super) fn build(
             let Some(batch) = plan(&store, parents, cursor, width, schedule.steps)? else {
                 return Ok(Progress::Fallback);
             };
-            if batch.iter().map(|w| w.steps).sum::<usize>() + fresh + reused > read.max_graph_objects {
-                return Err(invalid("lineage graph bound exceeded"));
-            }
+            graph_room(
+                fresh,
+                reused,
+                batch.iter().map(|w| w.steps).sum(),
+                batch.last().expect("nonempty lineage plan").end,
+                graph_limit,
+            )?;
             let compute = Control::new(op.deadline() - control.remaining() / 8);
             if shared.is_none() && RangeStore::shareable(source) {
                 // One decoder quota for the entire job, not per thread. Leave
@@ -358,7 +489,7 @@ pub(super) fn build(
                     span.push(&block, &control)?;
                     cursor = w.end;
                     fresh += w.steps;
-                    if span.steps() >= 4096 || span.len_bytes() >= 4 << 20 {
+                    if span.steps() >= 4096 || span.len_bytes() >= 4 << 20 || windows == limits.slices {
                         flush(&mut local, &mut wire, &store, &control)?;
                     }
                 }
@@ -369,8 +500,13 @@ pub(super) fn build(
                 eprintln!("lineage_decoder hits={} decodes={} cache_bytes={} admitted_bytes={}",
                     stats.hits, stats.decodes, stats.entry_bytes, budget.used());
             }
+            // Do not yield on pressure alone or on reconstructing lost work.
+            if cursor != ROOT && fresh > before && fresh + reused > floor && yield_after_progress()? {
+                suspend = Some(super::Target::bind(&held)?);
+            }
             Ok(outcome)
-        })?;
+        });
+        let progress = recover_index(progress, &control)?;
         if crate::metrics::timing_details_enabled() {
             eprintln!(
                 "lineage_quantum lanes={} steps={} elapsed_ms={} fresh={fresh} reused={reused} pressure={}",
@@ -381,22 +517,33 @@ pub(super) fn build(
             );
         }
         match progress {
-            Progress::Done => return Ok(true),
-            Progress::Fallback => return Ok(false),
+            Progress::Done => return Ok(Some(Completion::Ready)),
+            Progress::Fallback => return Ok(None),
             Progress::Reduce => {
                 if !schedule.pressure() {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             Progress::Next => schedule.success(started.elapsed(), limits.quantum),
         }
-        if cursor != ROOT
-            && fresh > 0
-            && crate::process::Operation::new(5).enter(crate::metadata::warm::pending)?
-        {
-            return Err(invalid(
-                "yielding saved lineage blocks to pending publication",
-            ));
+        if let Some(target) = suspend {
+            resume.lineage_floor = fresh + reused;
+            resume.lineage = Some(Box::new(Checkpoint {
+                target,
+                remaining: end.saturating_duration_since(Instant::now()),
+                progress: Prefix {
+                    budget,
+                    wire,
+                    local,
+                    cursor,
+                    repair,
+                    schedule,
+                    fresh,
+                    reused,
+                    windows,
+                },
+            }));
+            return Ok(Some(Completion::Suspended));
         }
         thread::sleep(
             limits

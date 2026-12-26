@@ -88,11 +88,10 @@ impl<'cpu> ReceiveSession<'cpu> {
                 metrics::measure(Metric::Phase(Phase::Snapshot), || -> Result<_> {
                     let capacity = admitted.budget().reservation(SOURCE_METADATA_BYTES)?;
                     let (snapshot, lease, tips) = metadata::receive_snapshot(slug, principal)?;
-                    let held = HeldSource::held(
+                    let held = HeldSource::held_for_receive(
                         snapshot,
                         lease,
                         principal,
-                        false,
                         operation.clone(),
                         capacity,
                     )?;

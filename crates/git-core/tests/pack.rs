@@ -1375,6 +1375,39 @@ fn range_transfer_reuses_complete_chains_but_bounds_reconstruction() -> CoreResu
         Some(expected.as_slice())
     );
 
+    // Limit the complete pack, not pkt-lines, sideband headers or ACKs. Even a
+    // one-byte deficit in the final checksum must fail the transfer.
+    let mut v2 = String::from("0012command=fetch\n0001");
+    for id in all {
+        v2.push_str(&format!("0032want {id}\n"));
+    }
+    v2.push_str("0009done\n0000");
+    for (version, wire) in [(Version::V0, &request), (Version::V2, &v2)] {
+        let run = |max_output_bytes| -> CoreResult<Vec<u8>> {
+            let mut upload =
+                UploadSession::new(open(limits, false)?, refs, b"refs/heads/main", version)?
+                    .with_pack_limits(git_rs_core::write_pack::PackWriteLimits {
+                        max_output_bytes,
+                    })?;
+            let mut out = Vec::new();
+            upload.run(&mut wire.as_bytes(), &mut out, true)?;
+            Ok(out)
+        };
+        let exact = expected.len() as u64;
+        let output = run(exact)?;
+        if version == Version::V0 {
+            assert_eq!(output, response);
+        } else {
+            assert!(output.ends_with(b"0000"));
+        }
+        assert!(
+            run(exact - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
+    }
+
     // A common base cannot be referenced by a standalone pack. Materialize
     // the middle if it fits, but never silently emit a thin pack for the tip.
     let common = session.select_objects([base], None, &[])?;
@@ -1550,7 +1583,10 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
     }
     let dir = Directory::new();
     let target = blob(b"hello");
-    let idx = dir.write("memo", &[(target, full_hello())]);
+    let idx = dir.write(
+        "memo",
+        &[(target, full_hello()), (blob(b"hello!"), ref_delta(target))],
+    );
     let pack = std::fs::read(idx.with_extension("pack"))?;
     let hash = checksum(&pack[..pack.len() - 20]);
     let bytes = std::fs::read(idx)?;
@@ -1560,10 +1596,10 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
     let index = SharedIndex::new(Arc::new(buffer), &cache).unwrap();
     let initial = cache.used();
     let job = CapacityBudget::new(8 << 20);
-    let read = |pack: &[u8], hash| -> CoreResult<()> {
+    let read_limited = |pack: &[u8], hash, max_index_objects| -> CoreResult<()> {
         let control = Control::new(Instant::now() + Duration::from_secs(5));
         let limits = ReadLimits::default();
-        let packs = RangePackSet::new(
+        let packs = RangePackSet::new_with_index_limit(
             Input {
                 pack,
                 index: index.clone(),
@@ -1576,6 +1612,7 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
             },
             job.clone(),
             limits,
+            max_index_objects,
             acceleration(),
             &control,
         )?;
@@ -1585,6 +1622,8 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
         assert_eq!(object.as_slice(), b"hello");
         Ok(())
     };
+    let read = |pack: &[u8], hash| read_limited(pack, hash, 2);
+    assert!(read_limited(&pack, hash, 1).is_err());
     let mut wrong = pack.clone();
     *wrong.last_mut().unwrap() ^= 1;
     assert!(read(&wrong, hash).is_err());
@@ -1596,6 +1635,7 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
     read(&pack, hash)?;
     let retained = cache.used();
     assert!(retained > initial);
+    assert!(read_limited(&pack, hash, 1).is_err());
     assert_eq!(job.used(), 0);
     assert!(read(&wrong, hash).is_err());
     assert!(read(&pack, target).is_err());
