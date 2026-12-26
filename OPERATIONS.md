@@ -105,12 +105,23 @@ ACL change racing a cache commit cannot make the artifact a source authorization
 | `GIT_RS_BLAME_WARM_PATH` | optional single literal percent-encoded path; requires authenticated checkpoint cache; disabled by default |
 | `GIT_RS_DEBUG_TIMINGS=1` | opt-in fixed-field timing logs; initialized once at process entry, off by default |
 
+### Serving memory sizing
+
 With `large-v1`, ordinary receive and an explicit serving memory limit, the
 shared executor reserves a second worker for one HTTP or SSH push. Keep the
 configured concurrency at 1 and waiters at 0. Reads and warming cannot take
 the push slot; a second push cannot take the read slot. Saturation can still
 reject requests. Without a declared limit the existing shared admission applies.
 Neither bootstrap profile adds a worker.
+
+On ordinary listeners, up to two concurrent HTTP or SSH fetches can wait for
+a busy shared reader for at most 30 seconds within their original deadlines.
+This includes ref discovery. They hold transport slots, not CPU jobs, leases or
+body buffers. No fetch borrows the reserved push worker. There is no FIFO
+guarantee. An admitted HTTP connection that exhausts this waiting capacity
+receives 503 before the upload starts; the four-connection limit still applies.
+Both dedicated bootstrap profiles reject competing fetches immediately while
+the exclusive slot is occupied.
 
 At startup the reserved configuration must fit 4 GiB for the large reader,
 1 GiB for receive, `GIT_RS_CACHE_BYTES` and `GIT_RS_CACHE_MEMORY_BYTES` (each
@@ -796,7 +807,7 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-Upgrading a fully migrated 0.1.11 installation to 0.1.12 does not change the
+Upgrading a fully migrated 0.1.11 or 0.1.12 installation to 0.1.13 does not change the
 schema, maintenance election or cache format. Roll out the new image and verify
 readiness, a native clone and a fetch.
 

@@ -110,14 +110,14 @@ its replacement. A zero-unavailable rollout needs room on a fourth eligible host
    `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.12` OCI chart with these example values. The package pins the matching server
+3. Use the `0.1.13` OCI chart with these example values. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.12 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.13 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
@@ -518,7 +518,7 @@ Edit `.local/values.yaml` for the selected profile and precreate the required Se
 
 ```sh
 helm upgrade --install git-rs oci://ghcr.io/borislitv/charts/git-rs \
-  --version 0.1.12 --namespace git-backend -f .local/values.yaml \
+  --version 0.1.13 --namespace git-backend -f .local/values.yaml \
   --wait --wait-for-jobs --timeout 15m
 kubectl -n git-backend exec deployment/git-rs -c backend -- \
   git-rs create team/project alice

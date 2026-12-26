@@ -44,7 +44,7 @@ pub fn ssh(
     let version = Version::parse(protocol)?;
     let (cpu, operation) = admit(engine)?;
     let admitted = cpu
-        .try_admit(operation)?
+        .admit_upload(operation, &output)?
         .ok_or_else(|| invalid("upload CPU admission busy"))?;
     let io = admitted.io_control();
     let source = acquire(slug, Reader::Principal(principal), &admitted)?;
@@ -83,9 +83,11 @@ pub(crate) fn http(
     };
     let encoding = Encoding::parse(&cgi.encoding)?;
     let (cpu, operation) = admit(engine)?;
-    let admitted = cpu
-        .try_admit(operation)?
-        .ok_or_else(|| invalid("upload CPU admission busy"))?;
+    let Some(admitted) = cpu.admit_upload(operation, output)? else {
+        let mut response = output;
+        response.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Err(invalid("upload CPU admission busy"));
+    };
     let io = admitted.io_control();
     let source = acquire(&request.slug, reader, &admitted)?;
     let mut body = admitted.budget().buffer(0)?;

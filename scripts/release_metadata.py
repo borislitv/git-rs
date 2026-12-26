@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import tomllib
 
 
@@ -62,7 +63,14 @@ def draft(args):
         subprocess.run(["gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--draft", *flags,
                         "--title", f"git-rs {tag[1:]}", "--notes", "Publication in progress."],
                        stdout=subprocess.DEVNULL, check=True, timeout=60)
-        current = draft_id(repository, tag, commit)
+        # A newly created draft may not be visible in the list yet. Never
+        # repeat creation or retry an invalid inventory, moved tag or API error.
+        for delay in (0, 1, 2, 4):
+            if delay:
+                time.sleep(delay)
+            current = draft_id(repository, tag, commit)
+            if current is not None:
+                break
     if current is None or (not options.prepare and current != (options.require or options.publish)):
         raise SystemExit("Expected the same unpublished draft")
     if options.prepare:
@@ -133,9 +141,9 @@ def main():
         "and an ObjectBucketClaim for existing Ceph. "
         "The HA profile bootstraps separate source/cache databases and continuously warms hot paths. "
         "The chart selects this release's runtime by digest.\n\n"
-        "**Changes:** Selective pack reads verify smaller ranges on small and medium packs. "
-        "The initial full-pack digest check and verification of reread data are unchanged.\n\n"
-        "**Upgrade from 0.1.11:** No schema migration or cache rebuild is required. "
+        "**Changes:** Concurrent clones and fetches can now wait for a busy reader "
+        "before acquiring a repository lease. The push reserve stays separate.\n\n"
+        "**Upgrade from 0.1.11 or 0.1.12:** No schema migration or cache rebuild is required. "
         "Update the image and verify a native clone and fetch.\n\n"
         "**Upgrade from an earlier version:** This build requires source layout 3. Drain old serving, maintenance and warming "
         "processes, run `git-rs migrate` as the source owner even on layout 3 and refresh any dedicated warmer bindings "
