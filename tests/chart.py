@@ -294,7 +294,7 @@ def repository_ha_contracts(helm, reject):
         assert resource(scaled, "Job") == job
         assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
         graph = root_values | {
-            "repositoryWarmer": {"adaptive": True, "repository": "/", "graphSeconds": 86400, "graphLanes": 32,
+            "repositoryWarmer": {"adaptive": True, "repository": "/", "graphSeconds": 604800, "graphLanes": 32,
                                  "jobSeconds": 240,
                                  "resources": {"limits": {"memory": "24Gi"}}},
             "capacityLimits": {"blame_output_bytes": 2147483648},
@@ -308,11 +308,14 @@ def repository_ha_contracts(helm, reject):
             assert bindings["GIT_RS_CACHE_READ_SECONDS"] == "120"
             assert json.loads(bindings["GIT_RS_CAPACITY_LIMITS"])["blame_output_bytes"] == 2147483648
             if name == "git-rs-warmer":
-                assert bindings["GIT_RS_WARM_GRAPH_SECONDS"] == "86400"
+                assert bindings["GIT_RS_WARM_GRAPH_SECONDS"] == "604800"
                 assert bindings["GIT_RS_WARM_GRAPH_LANES"] == "32"
                 assert bindings["GIT_RS_WARM_JOB_SECONDS"] == "240"
             else:
                 assert "GIT_RS_WARM_GRAPH_SECONDS" not in bindings
+        for seconds in (1, 604801):
+            reject(graph | {"repositoryWarmer": graph["repositoryWarmer"] | {"graphSeconds": seconds}},
+                   file=values, chart=package, release="git-rs", error="graphSeconds")
         reject(graph | {"repositoryWarmer": graph["repositoryWarmer"] | {"resources": {"limits": {"memory": "16Gi"}}}},
                file=values, chart=package, release="git-rs", error="sufficient haCache.memoryBytes")
         reject(graph | {"operationSeconds": 300}, file=values, chart=package, release="git-rs",
@@ -752,8 +755,6 @@ def main():
         ({"capacityLimits": {"pack_objects": 64000001}}, "pack_objects"),
         ({"capacityLimits": {"blame_output_bytes": 2147483649}}, "blame_output_bytes"),
         ({"capacityLimits": {"blame_output_bytes": 536870912}}, "large-v1 serving"),
-        ({"repositoryWarmer": {"graphSeconds": 86401}}, "graphSeconds"),
-        ({"repositoryWarmer": {"graphSeconds": 1}}, "graphSeconds"),
         ({"repositoryWarmer": {"jobSeconds": 301}}, "jobSeconds"),
         ({"repositoryWarmer": {"graphLanes": 33}}, "graphLanes"),
         ({"repositoryWarmer": {"graphLanes": 2}}, "requires graphSeconds"),

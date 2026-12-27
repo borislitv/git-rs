@@ -12,7 +12,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/borislitv/gitoxide"
-GITOXIDE_REV = "2a529e0e03d06ecd6d8cb37e6f62693c973b3e23"
+GITOXIDE_REV = "6ba178be4b0d723ea69f31f2961f2be505321405"
 GITOXIDE_CONTROLLED_SOURCES = {
     "gix-blame/src/file/bounded.rs",
     "gix-blame/src/file/function.rs",

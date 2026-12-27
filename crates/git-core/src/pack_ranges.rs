@@ -302,9 +302,16 @@ struct VerificationRecord {
     encoded: [u8; 32],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalScope {
+    All,
+    Blobs,
+}
+
 // The provider owns the held catalog and authenticated indexes. No entries
 // cross providers or controls. Slots never evict or replace a successful proof.
 struct VerificationJournal {
+    scope: JournalScope,
     slots: Vec<Option<VerificationRecord>>,
     _capacity: CapacityReservation,
     control: Control,
@@ -524,10 +531,34 @@ impl<S: PackSource> RangePackSet<S> {
 
     /// Enable request-local reuse of successful physical SHA1DC proofs. A
     /// denied allocation or full probe window falls back to the original verifier.
-    pub fn with_verification_journal(mut self, control: &Control) -> Result<Self> {
-        self = self.with_verification_stats();
+    pub fn with_verification_journal(self, control: &Control) -> Result<Self> {
+        self.with_journal(control, JournalScope::All)
+    }
+
+    /// Reserve the same bounded journal for blobs and their delta bases.
+    /// Other kinds still undergo full verification on every decode.
+    pub fn with_blob_verification_journal(self, control: &Control) -> Result<Self> {
+        self.with_journal(control, JournalScope::Blobs)
+    }
+
+    fn with_journal(mut self, control: &Control, scope: JournalScope) -> Result<Self> {
+        self.enable_verification_stats();
         control.check()?;
         if self.identity.object_hash != gix_hash::Kind::Sha1 {
+            return Ok(self);
+        }
+        if let Some(journal) = self.journal.get_mut()
+            && journal.scope != scope
+        {
+            // Start a fresh journal in the existing reservation. A second
+            // allocation could be denied, leaving the wrong policy active.
+            for chunk in journal.slots.chunks_mut(1024) {
+                control.check()?;
+                chunk.fill(None);
+            }
+            control.check()?;
+            journal.scope = scope;
+            journal.control = control.clone();
             return Ok(self);
         }
         let width = std::mem::size_of::<Option<VerificationRecord>>();
@@ -547,6 +578,7 @@ impl<S: PackSource> RangePackSet<S> {
         control.check()?;
         self.update_verification(|s| s.journal_capacity_bytes = slots.capacity() * width);
         *self.journal.get_mut() = Some(VerificationJournal {
+            scope,
             slots,
             _capacity: capacity,
             control: control.clone(),
@@ -569,8 +601,18 @@ impl<S: PackSource> RangePackSet<S> {
         }
     }
 
-    fn journal_probe(&self, location: PackLocation) -> Option<(usize, Option<VerificationRecord>)> {
-        self.journal.borrow().as_ref()?.probe(location)
+    fn journal_probe(
+        &self,
+        location: PackLocation,
+        kind: gix_object::Kind,
+    ) -> Option<(usize, Option<VerificationRecord>)> {
+        let journal = self.journal.borrow();
+        let journal = journal.as_ref()?;
+        // Never hide an existing proof if a changed physical header now
+        // claims another kind. Only filter admission to empty slots.
+        journal.probe(location).filter(|(_, record)| {
+            record.is_some() || journal.scope == JournalScope::All || kind == gix_object::Kind::Blob
+        })
     }
 
     fn retain_prepared(
@@ -1484,7 +1526,9 @@ impl<S: PackSource> RangePackSet<S> {
             let plan = pin.plan();
             Self::check_prepared_plan(*expected, plan)?;
             control.check()?;
-            let recorded = self.journal_probe(location).and_then(|(_, record)| record);
+            let recorded = self
+                .journal_probe(location, plan.header.kind)
+                .and_then(|(_, record)| record);
             if let Some(record) = recorded {
                 if record.frame != frame {
                     return Err(invalid("immutable range-backed verification frame changed"));
@@ -1493,7 +1537,9 @@ impl<S: PackSource> RangePackSet<S> {
             }
             return Ok((VerifiedObject::from_cached(pin), plan, recorded.is_some()));
         }
-        let probe = self.journal_probe(location);
+        // Prepared plans resolve the inherited kind for every delta frame.
+        // The reconstructed plan must match before a proof can be published.
+        let probe = self.journal_probe(location, expected.header.kind);
         let base_frame = prepared
             .get(depth + 1)
             .and_then(Option::as_ref)

@@ -307,8 +307,8 @@ signed-body readiness check. Selection reuse cannot hide expiration or a failed 
 ### Deep merge histories
 
 For an exact repository with long non-linear history, use an adaptive worker
-with a persistent signed cache. Set `repositoryWarmer.graphSeconds` (2–86400,
-per path) and optionally `graphLanes` (1–32, default 1), or the environment
+with a persistent signed cache. Set `repositoryWarmer.graphSeconds` (2–604800
+seconds per path, up to 7 days) and optionally `graphLanes` (1–32, default 1), or the environment
 variables `GIT_RS_WARM_GRAPH_SECONDS` and `GIT_RS_WARM_GRAPH_LANES`. Omit both
 to keep the normal lineage and segment strategy. A wildcard worker cannot
 use this mode. The normal census and strict selection threshold still apply.
@@ -320,7 +320,10 @@ to jobs. CPU and memory can reduce the requested width. Large catalogs and
 outputs may need fewer lanes. Each source read still uses a short hold (at
 most 300 seconds plus cleanup). Set `repositoryWarmer.jobSeconds` high enough
 to stage one entire signed body in a single quantum. For large annotations use
-300 seconds; raising `graphSeconds` alone only extends the calculation.
+300 seconds. The path deadline includes the initial probe, attribution, waiting
+for the publication lane and publication itself. Raising `graphSeconds` does not
+raise the caps on individual holds or build leases. Pack preload uses the same configured
+time limit separately for each pack; the sweep has no single seven-day deadline.
 Replacement holds overlap for the same tip,
 generation, epoch and principal. A lost claim or changed source prevents
 completion. The worker verifies published results through signed reads before

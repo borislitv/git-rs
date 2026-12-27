@@ -90,11 +90,9 @@ impl Limits {
             if !adaptive {
                 return Err(invalid("graph warm requires an adaptive repository worker"));
             }
-            let seconds = setting("GIT_RS_WARM_GRAPH_SECONDS", 0, 86400)?;
-            if seconds < 2 {
-                return Err(invalid(
-                    "GIT_RS_WARM_GRAPH_SECONDS must leave at least one full second for publication",
-                ));
+            let seconds = std::env::var("GIT_RS_WARM_GRAPH_SECONDS")?.parse::<u64>()?;
+            if !(2..=604_800).contains(&seconds) {
+                return Err(invalid("GIT_RS_WARM_GRAPH_SECONDS must be in 2..=604800"));
             }
             limits.graph = Some(Duration::from_secs(seconds));
             let lanes = setting("GIT_RS_WARM_GRAPH_LANES", 1, 32)? as usize;
