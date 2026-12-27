@@ -143,6 +143,9 @@ pgClusters: {}
 repositoryWarmer:
   enabled: false
   adaptive: false # Container-derived budgets, durable transitions, generation queue.
+  # For deep merge histories, use one exact repository, adaptive mode and persistent cache.
+  # graphSeconds: 14400 # Total per path, not the lifetime of a read or cache lease.
+  # graphLanes: 4 # At most 32; further limited by CPU and memory.
   replicas: 1 # With adaptive mode, workers share work at repository granularity.
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.
   allReadable: false # Explicit alternative to repository; scoped to the Git principal below.
@@ -153,6 +156,7 @@ repositoryWarmer:
   s3Secret: ""
   minCommits: 1000 # Strictly more than this many distinct reachable commits.
   intervalSeconds: 60
+  jobSeconds: 300 # One source quantum, including final signed publication.
   segmentEdges: 256 # Maximum history edges per initial-warm window.
   initialSegments: 2048 # Total windows per path, across all lanes.
   initialLanes: 1 # Concurrent adjacent windows in a quantum.

@@ -58,7 +58,7 @@ fn read_body(
     let Some(cache) = env.derived.as_ref().filter(|_| env.body_lookup) else {
         return Ok(None);
     };
-    let artifacts = BlameArtifacts::new(cache);
+    let artifacts = BlameArtifacts::new(cache).with_body_limit(env.options.output_limit());
     let read = || {
         let access = Arc::new(SourceAccess {
             source: source.clone(),
@@ -82,7 +82,14 @@ fn read_body(
             Ok(cache.first_ready_hint(&[key])?.is_some())
         })?;
         if ready == Some(true) {
-            super::optional_body_io(control, start + super::LARGE_BODY_READ_TIME, |_| read())?
+            let window = if env.options.output_limit() > super::MAX_OUTPUT as usize {
+                // Larger signed bodies have at least 120s of read authority.
+                // Keep cache I/O bounded separately from response consumption.
+                std::time::Duration::from_secs(96)
+            } else {
+                super::LARGE_BODY_READ_TIME
+            };
+            super::optional_body_io(control, start + window, |_| read())?
         } else {
             None
         }

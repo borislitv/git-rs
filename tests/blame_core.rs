@@ -8,7 +8,7 @@ use git_rs::{
 use git_rs_core::{
     CapacityBudget, Control, Object, ReadLimits, SnapshotIdentity, SnapshotSession,
     VerifiedObjectProvider,
-    blame::{BlameOptions, BlameRequest},
+    blame::{BlameError, BlameOptions, BlameRequest, MAX_BODY_BYTES},
     porcelain::{CompletePorcelain, Porcelain},
 };
 use std::{
@@ -700,19 +700,15 @@ struct Output {
     budget: CapacityBudget,
 }
 
-#[test]
-fn real_core_porcelain_survives_job_scope_and_holds_capacity_and_source_until_consumed() {
-    let released = Arc::new(AtomicUsize::new(0));
-    let hold = Arc::new(Hold(released.clone()));
-    let identity = SnapshotIdentity {
-        source: b"synthetic".to_vec(),
-        generation: vec![1],
-        object_hash: gix_hash::Kind::Sha1,
-    };
+fn single_line_source(released: Arc<AtomicUsize>) -> (MemorySource, gix_hash::ObjectId) {
     let mut source = MemorySource {
-        identity: identity.clone(),
+        identity: SnapshotIdentity {
+            source: b"synthetic".to_vec(),
+            generation: vec![1],
+            object_hash: gix_hash::Kind::Sha1,
+        },
         objects: BTreeMap::new(),
-        hold,
+        hold: Arc::new(Hold(released)),
     };
     let blob = source.insert(gix_object::Kind::Blob, b"hello\n");
     let mut tree = b"100644 file\0".to_vec();
@@ -720,6 +716,112 @@ fn real_core_porcelain_survives_job_scope_and_holds_capacity_and_source_until_co
     let tree = source.insert(gix_object::Kind::Tree, &tree);
     let commit = source.insert(gix_object::Kind::Commit, format!(
         "tree {tree}\nauthor A <a@example.invalid> 1 +0000\ncommitter B <b@example.invalid> 2 +0000\n\nroot\n").as_bytes());
+    (source, commit)
+}
+
+#[test]
+fn output_limit_and_history_depth_are_independently_cache_keyed() -> Result<()> {
+    let default = BlameOptions::default();
+    let max = BlameOptions::MAX_OUTPUT_LIMIT;
+    for invalid in [MAX_BODY_BYTES - 1, max + 1, usize::MAX] {
+        assert!(matches!(
+            default.clone().with_output_limit(invalid),
+            Err(BlameError::InvalidRequest)
+        ));
+    }
+    let deep = default.clone().with_commit_limit(8_000_000)?;
+    let large = deep.clone().with_output_limit(max)?;
+    assert_eq!(large.read_limits().max_graph_objects, 8_000_000);
+    assert_eq!(large.output_limit(), 2usize << 30);
+    assert_eq!(&default.canonical_bytes()[26..30], &[0x10, 0, 0, 0]);
+    assert_eq!(&large.canonical_bytes()[26..30], &[0x80, 0, 0, 0]);
+    let reversed = default
+        .with_output_limit(max)?
+        .with_commit_limit(2_000_000)?
+        .with_commit_limit(8_000_000)?;
+    assert_eq!(reversed.output_limit(), max);
+    assert_eq!(reversed.canonical_bytes(), large.canonical_bytes());
+    assert_eq!(
+        large.with_output_limit(MAX_BODY_BYTES)?.canonical_bytes(),
+        deep.canonical_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn porcelain_limits_follow_local_restored_and_segmented_attribution() -> Result<()> {
+    use git_rs_core::blame::{CompletedUse, MAX_COMPLETED_MAP_BYTES, segments::LocalSegmentRun};
+
+    let (source, commit) = single_line_source(Arc::new(AtomicUsize::new(0)));
+    let identity = source.identity.clone();
+    let request = BlameRequest {
+        commit: &commit,
+        path: b"file",
+    };
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let budget = CapacityBudget::new(16 << 20);
+    let default = BlameOptions::default();
+    let options = default.clone().with_output_limit(MAX_BODY_BYTES + 1)?;
+    let session = SnapshotSession::open(
+        source,
+        &identity,
+        control.clone(),
+        budget.clone(),
+        options.read_limits(),
+    )?;
+    let ordinary = session.blame_complete(request, &default)?;
+    let render = |blame: &git_rs_core::CompleteBlame, limit| {
+        Porcelain::encode_complete(blame, &control, &budget, limit)
+    };
+    assert_eq!(
+        render(&ordinary, options.output_limit()).err(),
+        Some(BlameError::InvalidRequest)
+    );
+    let expected = render(&ordinary, MAX_BODY_BYTES)?;
+    let check = |blame: &git_rs_core::CompleteBlame| -> Result<()> {
+        assert_eq!(
+            render(blame, options.output_limit() + 1).err(),
+            Some(BlameError::InvalidRequest)
+        );
+        assert_eq!(
+            render(blame, expected.len() as usize - 1).err(),
+            Some(BlameError::OutputTooLarge)
+        );
+        for limit in [expected.len() as usize, options.output_limit()] {
+            let body = render(blame, limit)?;
+            assert!(body.chunks().flatten().eq(expected.chunks().flatten()));
+        }
+        Ok(())
+    };
+    let local = session.blame_complete(request, &options)?;
+    check(&local)?;
+    let ns = [7; 32];
+    let wire =
+        session.encode_completed_blame(request, &options, ns, &local, MAX_COMPLETED_MAP_BYTES)?;
+    assert!(
+        session
+            .decode_authenticated_completed_blame(request, request, &default, ns, &wire)?
+            .is_none()
+    );
+    let map = session
+        .decode_authenticated_completed_blame(request, request, &options, ns, &wire)?
+        .unwrap();
+    let restored =
+        session.blame_complete_with_completed(request, &options, ns, Some(&map), None)?;
+    assert_eq!(restored.completed_use(), CompletedUse::Hit { lines: 1 });
+    check(&restored)?;
+
+    let mut run = LocalSegmentRun::default();
+    assert!(run.append(&session, request, None, &options)?);
+    let segmented = run.finish(&session, request, &options)?.unwrap();
+    check(&segmented)
+}
+
+#[test]
+fn real_core_porcelain_survives_job_scope_and_holds_capacity_and_source_until_consumed() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let (source, commit) = single_line_source(released.clone());
+    let identity = source.identity.clone();
     let expected = format!(
         "{commit} 1 1 1\nauthor A\nauthor-mail <a@example.invalid>\nauthor-time 1\nauthor-tz +0000\ncommitter B\ncommitter-mail <b@example.invalid>\ncommitter-time 2\ncommitter-tz +0000\nsummary root\nfilename file\n\thello\n"
     );

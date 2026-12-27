@@ -12,7 +12,7 @@ ALTER TABLE payloads ADD CONSTRAINT payloads_physical_encoding_check CHECK (
 DO $$
 DECLARE constraint_name name;
 BEGIN
-    IF (SELECT version FROM schema_version WHERE singleton) = 4 THEN
+    IF (SELECT version FROM schema_version WHERE singleton) >= 4 THEN
         RETURN; -- A fresh schema never had the legacy inline-size constraint.
     END IF;
     SELECT c.conname INTO STRICT constraint_name FROM pg_constraint c

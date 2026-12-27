@@ -6,7 +6,7 @@ mod support;
 use git_rs::{
     derived_cache::{
         ArtifactKind, BlameArtifacts, BlameBuilds, BuildLease, BuildLimits, BuildLookup,
-        CacheConfig, CacheMaintenance, DerivedCache,
+        CacheConfig, CacheMaintenance, DerivedCache, MAX_COMPLETE_BODY_BYTES,
     },
     process::Operation,
 };
@@ -54,6 +54,13 @@ fn complete_manifest_reuses_verified_chunks_across_independent_cache_pools() {
         admin.sql("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog");
         assert_eq!(admin.scalar(&format!("SELECT (p.encoding='zstd-v1' AND p.object_key IS NULL AND p.stored_size<p.size AND p.size=524288 AND e.size=p.size AND e.digest=p.digest)::text FROM git_rs_cache.manifest_children e JOIN git_rs_cache.payloads p ON p.namespace=e.namespace AND p.id=e.child WHERE e.namespace='{}' AND e.ordinal=0", config.namespace)), "true", "compressible logical half-MiB chunk must fit default physical inline threshold");
         drop(chunks);
+        assert!(
+            BlameArtifacts::new(&cache)
+                .with_body_limit(first.len() + second.len() - 1)
+                .get_verified(&key, ArtifactKind::CompleteBody, authority())
+                .unwrap()
+                .is_none()
+        );
         let mut small = config.clone();
         small.max_payload_bytes = small.inline_bytes; // root fits, first child does not
         let limited = DerivedCache::open(small).unwrap();
@@ -402,6 +409,116 @@ fn sixty_four_distinct_build_pins_are_bounded_and_the_sixty_fifth_is_not_a_parti
 
 #[test]
 #[ignore = "requires an owned PostgreSQL cache fixture"]
+fn extended_body_pins_and_reads_all_ordinals_without_widening_other_manifests() {
+    Operation::new(120).enter(|| {
+        let mut config = CacheConfig::new(id(), id());
+        config.read_seconds = 3600;
+        // 512 inline children, one rejected extra pin (its job, payload and
+        // directory already exist), and room for just one hold without transfer.
+        config.namespace_rows = 512 * 5 + 5 + 3 + 1;
+        let namespace = &config.namespace;
+        let cache = DerivedCache::open(config.clone()).unwrap();
+        cache.migrate().unwrap();
+        let key = key(b"extended-body");
+        let build = build(&cache, &key);
+        let artifacts = BlameArtifacts::new(&cache).with_body_limit(MAX_COMPLETE_BODY_BYTES);
+        let body = ArtifactKind::CompleteBody;
+        let admin = Admin::new();
+        build
+            .run_with_renewal(|lease| {
+                let mut chunks = Vec::with_capacity(513);
+                for i in 0..512u16 {
+                    chunks.push(artifacts.stage_chunk(lease, &i.to_be_bytes())?.unwrap());
+                }
+                assert!(artifacts.stage_chunk(lease, b"one pin too many").is_err());
+                assert_eq!(
+                    admin.scalar(&format!(
+                        "SELECT count(*)::text FROM git_rs_cache.build_chunks WHERE namespace='{namespace}'"
+                    )),
+                    "512"
+                );
+                // A repeated ordinal reuses its pin, not its manifest slot.
+                chunks.push(artifacts.stage_chunk(lease, &0u16.to_be_bytes())?.unwrap());
+                assert!(artifacts.publish(lease, body, &chunks).is_err());
+                chunks.truncate(512);
+                assert!(
+                    artifacts
+                        .publish(lease, ArtifactKind::CompleteMappingBatch, &chunks[..65])
+                        .is_err()
+                );
+                assert!(
+                    artifacts
+                        .replace_checkpoint(lease, None, &chunks[..65])
+                        .is_err()
+                );
+                assert!(artifacts.get_verified(&key, body, authority())?.is_none());
+                assert!(artifacts.publish(lease, body, &chunks)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cache.allocated(), 0);
+        admin.sql("SET ROLE git_rs_cache; SET search_path=git_rs_cache,pg_catalog");
+        for api in ["acquire_read", "acquire_read_v4"] {
+            assert_eq!(admin.scalar(&format!(
+                "SELECT count(*)::text FROM manifest_roots m
+                 JOIN directory d ON d.namespace=m.namespace AND d.payload=m.payload
+                 JOIN jobs j ON j.namespace=d.namespace AND j.key_hash=d.key_hash
+                 CROSS JOIN LATERAL {api}(m.namespace,'{}',j.key_hash,j.canonical,'{}',30,8388608)
+                 WHERE m.namespace='{namespace}'",
+                config.owner, id()
+            )), "0", "incompatible reader must not retire an extended root");
+        }
+        let reader = DerivedCache::open(config.clone()).unwrap();
+        assert!(
+            BlameArtifacts::new(&reader)
+                .get_verified(&key, body, authority())
+                .unwrap()
+                .is_none()
+        );
+        let complete = BlameArtifacts::new(&reader)
+            .with_body_limit(MAX_COMPLETE_BODY_BYTES)
+            .get_verified(&key, body, authority())
+            .unwrap()
+            .expect("a narrower reader must not retire an intact large body");
+        assert_eq!(complete.len(), 1024);
+        complete
+            .with_chunks(|actual| {
+                assert_eq!(actual.len(), 512);
+                for (i, chunk) in actual.iter().enumerate() {
+                    assert_eq!(*chunk, (i as u16).to_be_bytes());
+                }
+                Ok(())
+            })
+            .unwrap();
+        let reader_id = id();
+        assert_eq!(
+            admin.scalar(&format!(
+                "SELECT old.size::text FROM manifest_children e
+                 JOIN read_holds h ON h.namespace=e.namespace AND h.payload=e.parent
+                 CROSS JOIN LATERAL acquire_manifest_child(e.namespace,'{}',e.parent,h.reader,
+                     e.ordinal,'{reader_id}',30,8388608,e.size,e.digest) old
+                 WHERE e.namespace='{namespace}' AND e.ordinal=511",
+                config.owner
+            )),
+            "2"
+        );
+        admin.sql(&format!(
+            "SELECT release_read('{namespace}','{}','{reader_id}')",
+            config.owner
+        ));
+        drop(complete);
+        assert_eq!(reader.allocated(), 0);
+        assert_eq!(
+            admin.scalar(&format!(
+                "SELECT count(*)::text FROM read_holds WHERE namespace='{namespace}'"
+            )),
+            "0"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires an owned PostgreSQL cache fixture"]
 fn manifest_edge_quota_failure_rolls_back_ready_state_and_preserves_maintenance_and_source() {
     Operation::new(30).enter(|| {
         let mut config = CacheConfig::new(id(),id());
@@ -555,7 +672,7 @@ fn chunks_bind_security_options_inputs_and_producer_even_with_identical_content(
             let own=vec![artifacts.stage_chunk(&other_build,b"identical complete bytes").unwrap().unwrap()];
             assert!(artifacts.publish(&other_build,ArtifactKind::CompleteBody,&own).unwrap());
         }
-        assert_eq!(Admin::new().scalar(&format!("SELECT count(DISTINCT child)::text FROM git_rs_cache.build_chunks WHERE namespace='{namespace}'")),"5","content-addressed physical chunk identity must include the full root scope");
+        assert_eq!(Admin::new().scalar(&format!("SELECT count(DISTINCT child)::text FROM git_rs_cache.manifest_children WHERE namespace='{namespace}'")),"5","content-addressed physical chunk identity must include the full root scope");
     });
 }
 

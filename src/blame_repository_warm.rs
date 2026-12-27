@@ -29,6 +29,8 @@ use std::{
 
 #[path = "blame_path_census.rs"]
 mod census;
+#[path = "blame_graph_warm.rs"]
+mod graph;
 
 const MAX_EDGES: usize = 8_000_000;
 const SELECTION_BYTES: usize = 8 << 20;
@@ -354,8 +356,7 @@ fn with_snapshot<T>(
     let control = Control::new(operation.deadline());
     let budget = CapacityBudget::new(bytes);
     operation.enter(|| {
-        let held = Source::acquire_warm(Target::Head(head, &[]), operation.clone(), &budget)?
-            .ok_or_else(|| invalid("warm census head busy or changed"))?;
+        let held = graph::acquire(Target::Head(head, &[]), &budget, &operation, Some(&control))?;
         let limits = env.resources.read_limits(&env.options);
         let provider = LazySnapshot::new_with_resource_profile(
             held.source.clone(),
@@ -668,6 +669,16 @@ fn pass(
     };
     let mut scanned = 0;
     let mut restored = 0;
+    if let Some(duration) = limits.graph
+        && let Some(head) = heads.first()
+    {
+        if claim.is_none() || !Operation::new(5).enter(warm::single_repository)? {
+            return Err(invalid("graph warm requires an exact repository binding"));
+        }
+        if heads != index.heads {
+            graph::preload(env, head, limits, duration)?;
+        }
+    }
     if heads != index.heads {
         if !index.heads.is_empty()
             && !heads
@@ -742,7 +753,26 @@ fn pass(
                 census::select(s, tree, &index.counts.hot, control, &mut tip_trees)
             })
         });
-        if let Ok(selected) = selected {
+        if let Some(duration) = limits.graph {
+            // Only a dedicated, single-repository queue owner can acquire
+            // graph lanes. A selection does not confer any source authority.
+            let selected = selected?;
+            let paths = cursor.remaining(number, prefix, &selected);
+            let progress = graph::warm(
+                env,
+                head,
+                claim.expect("dedicated graph claim"),
+                paths,
+                limits,
+                duration,
+            )?;
+            if let Some(path) = progress.interrupted {
+                cursor.resume_at(number, &head.branch, head.tip, path, true);
+                return Err(invalid("graph warm lost queue ownership"));
+            }
+            cursor.attempted += progress.finished;
+            cursor.failures += progress.failed;
+        } else if let Ok(selected) = selected {
             // A selection is not evidence that a body is ready or still authorized.
             let mut paths = cursor.remaining(number, prefix, &selected).peekable();
             while let Some(path) = paths.next() {
@@ -802,6 +832,9 @@ fn pass(
             cursor.resume_at(number, &next.branch, next.tip, &[], false);
             return Ok(initial::Completion::Suspended);
         }
+    }
+    if limits.graph.is_some() && list()? != index.heads {
+        return Err(invalid("repository heads changed during graph warm"));
     }
     eprintln!(
         "repository_warm index_hits={restored} tip_scans={tip_scans} commits={} heads={} selected={} failures={} census_new={scanned} candidates={} tip_trees={tip_trees}",
@@ -964,7 +997,11 @@ fn dispatch(
         repo: &claim.repo,
         claim: Some(&claim),
         cursor,
-        turn,
+        turn: if limits.graph.is_some() {
+            Turn::new(false)
+        } else {
+            turn
+        },
     };
     let pass = pass(env, &mut visit, &mut index, threshold, limits, seconds);
     let delay = match &pass {
@@ -972,7 +1009,7 @@ fn dispatch(
         Ok(initial::Completion::Suspended) => 1,
         Err(_) => interval.min(5),
     };
-    Operation::new(5).enter(|| claim.finish(delay))?;
+    let acknowledged = Operation::new(5).enter(|| claim.finish(delay));
     let cursor = match &pass {
         Ok(initial::Completion::Suspended) => {
             eprintln!("repository warm turn suspended; continuing on next claim");
@@ -981,7 +1018,15 @@ fn dispatch(
         Ok(initial::Completion::Ready) => None,
         Err(_) => visit.cursor.retry(),
     };
+    // A replacement may already own the claim. Even then keep the ordering
+    // hint, never a successful count or an expired source authorization.
+    let cursor = if acknowledged.is_err() {
+        cursor.and_then(Cursor::retry)
+    } else {
+        cursor
+    };
     retained.put(claim.repo, index, cursor);
+    acknowledged?;
     pass.map(|_| true)
 }
 

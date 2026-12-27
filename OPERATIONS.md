@@ -168,7 +168,7 @@ identity for an unauthenticated Smart HTTP listener. `GIT_RS_DEV_HTTP=1` permits
 plaintext PostgreSQL/S3 fixtures. It is not a production authentication scheme.
 
 Complete immutable blame uses the authenticated HTTP identity and a leased, published read
-snapshot. It admits one computation per process, accepts at most 256 MiB of complete output, rejects
+snapshot. By default it admits one computation per process, accepts at most 256 MiB of complete output, rejects
 blobs over 128 MiB and shares the operation deadline. Path resolution, ancestry,
 attribution and complete porcelain use the pinned Rust core, without a native
 blame subprocess or fallback. Receive/upload, history, bundles and maintenance use
@@ -236,7 +236,7 @@ The owner UUID is an identity, not an authentication credential.
 | `GIT_RS_CACHE_TTL_SECONDS` | 3600; range 1–86400 (bounded mode) |
 | `GIT_RS_CACHE_PERSISTENT` | unset: bounded; `1`: [persistent history](#persistent-history) |
 | `GIT_RS_CACHE_LEASE_SECONDS`, `GIT_RS_CACHE_JOB_SECONDS` | 15 / 60; job hard lifetime at most 120 seconds |
-| `GIT_RS_CACHE_READ_SECONDS`, `GIT_RS_CACHE_GRACE_SECONDS` | 30 / 30; separate reader lifetime and retirement grace |
+| `GIT_RS_CACHE_READ_SECONDS`, `GIT_RS_CACHE_GRACE_SECONDS` | 30 / 30; separate reader lifetime (1–3600 seconds) and retirement grace |
 | `GIT_RS_CACHE_BATCH_ROWS` | 64; maximum 100 per maintenance batch |
 | `GIT_RS_CACHE_S3_ENDPOINT`, `GIT_RS_CACHE_S3_BUCKET`, `GIT_RS_CACHE_S3_REGION`, `GIT_RS_CACHE_S3_ACCESS_KEY`, `GIT_RS_CACHE_S3_SECRET_KEY` | Explicit cache-only storage; no fallback to source S3 configuration |
 
@@ -334,9 +334,9 @@ its own schema. The numbers in PostgreSQL identify storage layouts, not releases
 | Schema | Current | What the earlier layouts contained |
 | --- | --- | --- |
 | `git_rs` | 3 | Refs, permissions and pack metadata (1), durable maintenance (2), and direct and group grants with multiple write prefixes (3). |
-| `git_rs_cache` | 4 | Opaque payloads (1), blame builds and manifests (2), a retirement index (3), and explicit raw/zstd storage (4). |
+| `git_rs_cache` | 5 | Opaque payloads (1), blame builds and manifests (2), a retirement index (3), explicit raw/zstd storage (4) and larger complete bodies and read holds (5). |
 
-An empty cache installs layout 4 directly and registers the configured namespace.
+An empty cache installs layout 5 directly and registers the configured namespace.
 For an existing cache, retain its owner, namespace and object prefix. Under one
 transaction lock the migrator adds only missing structures and installs the current
 functions. A DDL failure rolls back to the starting layout. Building the index locks
@@ -807,11 +807,16 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-When upgrading to 0.1.14, drain source writers, readers, workers and maintenance,
-then run `git-rs migrate` on the writable primary even on layout 3. This refreshes
-the catalog guard, receive bounds and repository scheduling functions. Start
-compatible workers and readers before admitting new writes. Verify readiness,
-a native checkout and a fetch. No source or cache reset is required.
+When upgrading to 0.1.15, drain source writers, readers, workers and maintenance.
+Run `git-rs migrate` on the writable source primary, even on layout 3. For an
+existing derived cache, run `git-rs cache-migrate` as its owner, even on layout 4.
+Keep the same namespace, owner, object prefix and persistence policy. Then repeat
+`init-source` with the existing worker binding and `init-cache` where deployed.
+Where a repository warmer is configured, check `schema-ready` before restarting
+compatible readers. For source-only deployments check serving readiness. Then
+restart workers and writers. Do not mix older readers with extended manifests. Budget
+for a cold pass when the producer changes. Verify a native checkout, fetch and
+blame. No source or cache reset is required.
 
 For installations older than 0.1.11, upgrade in two operations:
 
@@ -849,6 +854,23 @@ Unknown fields, incompatible limits and out-of-range values fail startup.
 | `decode_bytes` (fetch decoder) | 256 MiB | 8 GiB |
 | `warm_commits` (repository census) | 2,000,000 | 8,000,000 |
 | `blame_commits` (large-v1 history per path) | 1,000,000 | 8,000,000 |
+| `blame_output_bytes` (large-v1 complete annotation) | 256 MiB | 2 GiB |
+
+For example, set `capacityLimits.blame_output_bytes: 2147483648` with
+`haCache.serving: true`, `haCache.memoryBytes: 3221225472` and
+`haCache.readSeconds: 3600`. The last two settings correspond to
+`GIT_RS_CACHE_MEMORY_BYTES` and `GIT_RS_CACHE_READ_SECONDS`. Use at least
+`max(120, operationSeconds)` for the read hold: it covers both retrieval and
+delivery. An abandoned hold can delay collection for up to that lifetime.
+Large responses require at least 4 MiB per cache payload and enough signed-cache
+RAM for the body plus 64 MiB after reserving a quarter for group projections.
+The adaptive warmer caps this RAM at one eighth of its container limit; allow
+at least 24 GiB of warmer memory for this example. If using a bounded namespace,
+allow at least the logical body size plus 64 KiB, and six rows per 4 MiB chunk
+plus eight more. Other stored artifacts and simultaneous readers also consume
+quota. Account for the decoded working set and request timeout separately. The client also has
+[its own output ceiling](docs/rblame.md). Baseline output, maximum source blob
+size and the checkpoint and mapping limits are unchanged.
 
 Use integers in bytes, not unit strings. For example, `{"index_bytes":536870912,
 "pack_objects":8000000,"bootstrap_objects":5000000}` allows five million incoming

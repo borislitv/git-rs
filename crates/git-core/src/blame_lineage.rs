@@ -965,10 +965,20 @@ impl<'a> Replay<'a> {
         mut self,
         session: &SnapshotSession<P>,
         request: BlameRequest<'_>,
+        max_bytes: usize,
     ) -> Result<CompletePorcelain, BlameError> {
+        if max_bytes > BlameOptions::MAX_OUTPUT_LIMIT {
+            return Err(BlameError::InvalidRequest);
+        }
         let (data, full) = self.resolve(session, request)?;
         let groups = full.0.as_slice().iter().map(|row| row.group(request.path));
-        indexed_body(data.as_slice(), groups, &self.control, &self.budget)
+        indexed_body(
+            data.as_slice(),
+            groups,
+            &self.control,
+            &self.budget,
+            max_bytes,
+        )
     }
 
     pub fn groups<P: VerifiedObjectProvider>(
@@ -976,8 +986,11 @@ impl<'a> Replay<'a> {
         session: &SnapshotSession<P>,
         request: BlameRequest<'_>,
         selection: (u32, u32),
+        max_bytes: usize,
     ) -> Result<IndexedGroups, BlameError> {
-        Ok(self.groups_with_table(session, request, selection, None)?.0)
+        Ok(self
+            .groups_with_table(session, request, selection, max_bytes, None)?
+            .0)
     }
 
     /// Resolve once. Optional reader-local acceleration gets separate admission
@@ -987,11 +1000,22 @@ impl<'a> Replay<'a> {
         session: &SnapshotSession<P>,
         request: BlameRequest<'_>,
         selection: (u32, u32),
+        max_bytes: usize,
         resident: Option<&CapacityBudget>,
     ) -> Result<(IndexedGroups, Option<GroupTable>), BlameError> {
+        if max_bytes > BlameOptions::MAX_OUTPUT_LIMIT {
+            return Err(BlameError::InvalidRequest);
+        }
         let (data, full) = self.resolve(session, request)?;
         let groups = || full.0.as_slice().iter().map(|row| row.group(request.path));
-        let response = indexed_groups(data, groups(), selection, &self.control, &self.budget)?;
+        let response = indexed_groups(
+            data,
+            groups(),
+            selection,
+            &self.control,
+            &self.budget,
+            max_bytes,
+        )?;
         let table =
             resident.and_then(|budget| GroupTable::build(groups(), budget, &self.control).ok());
         self.control.check()?;

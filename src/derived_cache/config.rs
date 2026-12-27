@@ -112,15 +112,15 @@ impl CacheConfig {
             || !uuid(&self.owner)
             || !(1..=8 * 1024 * 1024).contains(&self.max_payload_bytes)
             || self.inline_bytes > self.max_payload_bytes
-            || !(self.max_payload_bytes * 6 + 65536..=1024 * 1024 * 1024)
-                .contains(&self.memory_bytes)
+            || self.memory_bytes < self.max_payload_bytes * 6 + 65536
+            || self.memory_bytes as u64 > 4 * 1024 * 1024 * 1024
             || !(self.max_payload_bytes as i64..=1_099_511_627_776).contains(&self.namespace_bytes)
             || !(16..=1_000_000).contains(&self.namespace_rows)
             || !(1..=8).contains(&self.connections)
             || !(1..=86400).contains(&self.ttl_seconds)
             || !(1..=60).contains(&self.lease_seconds)
             || !(self.lease_seconds..=120).contains(&self.job_seconds)
-            || !(1..=120).contains(&self.read_seconds)
+            || !(1..=3600).contains(&self.read_seconds)
             || !(1..=86400).contains(&self.grace_seconds)
             || !(1..=100).contains(&self.batch_rows)
         {

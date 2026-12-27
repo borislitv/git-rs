@@ -66,6 +66,12 @@ fn publication_time(seconds: u64, total: Option<Duration>, adaptive: bool) -> Re
 fn runtime(once: bool, discover: bool) -> Result<()> {
     let seconds = setting("GIT_RS_WARM_JOB_SECONDS", 120, 300)?;
     let interval = setting("GIT_RS_WARM_INTERVAL_SECONDS", 60, 3600)?;
+    if !discover
+        && (std::env::var_os("GIT_RS_WARM_GRAPH_SECONDS").is_some()
+            || std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some())
+    {
+        return Err(invalid("graph warm requires warm-repository"));
+    }
     let selected = std::env::var_os("GIT_RS_BLAME_RESOURCE_PROFILE");
     let resources = ResourceProfile::from_os_value(selected.as_deref())?;
     resources.validate_capacity(1, 0)?;
@@ -90,13 +96,28 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
         if !discover {
             return Err(invalid("adaptive limits require repository discovery"));
         }
-        config.memory_bytes = (limits.range_bytes / 8).min(1 << 30);
+        if limits.graph.is_some() && !config.persistent {
+            return Err(invalid("graph warm requires a persistent signed cache"));
+        }
+        config.memory_bytes = if resources.output_limit() > super::MAX_OUTPUT as usize {
+            config.memory_bytes.min(limits.range_bytes / 2)
+        } else if limits.graph.is_some() {
+            // A full default body, its descriptor and codec workspace must
+            // fit even in the smallest (8 GiB) graph worker.
+            config
+                .memory_bytes
+                .max(512 << 20)
+                .min(limits.range_bytes / 2)
+        } else {
+            (limits.range_bytes / 8).min(1 << 30)
+        };
         config.validate()?;
         eprintln!(
             "warm_limits lanes={} job_bytes={} source_bytes={} cache_bytes={}",
             limits.lanes, limits.bytes, limits.range_bytes, config.memory_bytes
         );
     }
+    resources.check_signed_cache(&config)?;
     let key_file = std::env::var_os("GIT_RS_BLAME_CHECKPOINT_KEY_FILE")
         .ok_or_else(|| invalid("warm reconciliation requires a protected blame signing file"))?;
     let writer = WriterProof::load(&config, Path::new(&key_file))?;

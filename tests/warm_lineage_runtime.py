@@ -34,9 +34,12 @@ class Adaptive(Repository):
         schema = 'SELECT version FROM git_rs.schema_version'
         require(self.admin(schema) == '3', 'expected a populated v3 source')
         before = self.source_state()
-        self.admin('DROP FUNCTION git_rs.warm_pending(),git_rs.warm_claim(uuid),'
+        lane = 'git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer)'
+        self.admin(f'DROP FUNCTION {lane},git_rs.warm_pending(),git_rs.warm_claim(uuid),'
                    'git_rs.warm_renew(uuid,uuid),git_rs.warm_finish(uuid,uuid,integer);'
-                   'DROP VIEW git_rs.warm_due; DROP TABLE git_rs.warm_progress;')
+                   'DROP VIEW git_rs.warm_live_scope,git_rs.warm_due; DROP TABLE git_rs.warm_progress;'
+                   'ALTER TABLE git_rs.warm_reader_holds DROP COLUMN claim,DROP COLUMN delivery,'
+                   'DROP COLUMN generation,DROP COLUMN storage_epoch,DROP COLUMN tip;')
         if hasattr(self, 'baseline'):
             self.admin(self.baseline)
         init = [self.cli, 'init-source', self.login, self.slug, 'alice']
@@ -48,6 +51,8 @@ class Adaptive(Repository):
         require(before == self.source_state(), 'migration changed source')
         require(self.sql(self.reader, "SELECT NOT has_table_privilege('git_rs.warm_progress',"
                          "'SELECT,INSERT,UPDATE,DELETE')") == 't', 'worker has direct queue access')
+        require(self.sql(self.reader, f"SELECT has_function_privilege('{lane}','EXECUTE')") == 't',
+                'missing repository lane grant after upgrade')
 
     def queue(self):
         check = lambda query: self.sql(self.reader, query)
@@ -244,6 +249,34 @@ class Adaptive(Repository):
                     'unexpected linear attribution on generated DAG')
         self.drain()
         print('Generated merge, rename, mode, delete/re-add, symlink and gitlink-to-file parity')
+
+        # A distinct two-parent tip, not previously served, must be readable by
+        # a cold observer without executing attribution or any fixed path slots.
+        mixed = self.native('commit-tree', 'synth-4^{tree}', '-p', 'synth-2', '-p', 'synth-3',
+                            '-m', 'another mixed merge').decode().strip()
+        self.native('push', '--quiet', remote, f'{mixed}:refs/heads/mixed')
+        old = self.warmer
+        self.warmer = dict(old, GIT_RS_WARM_MEMORY_LIMIT_BYTES=str(16 << 30),
+                           GIT_RS_WARM_GRAPH_SECONDS='240', GIT_RS_WARM_GRAPH_LANES='2',
+                           GIT_RS_WARM_MIN_COMMITS='2')
+        first = None
+        for label in ('graph.log', 'graph-restart.log'):
+            self.expire()
+            with self.worker(label):
+                eventually(lambda: 'failures=0' in (self.directory / label).read_text()
+                           and path in self.artifacts(mixed, BODY_KIND),
+                           'missing authenticated DAG result', seconds=180)
+            self.drain()
+            current = self.artifacts(mixed, BODY_KIND)[path]
+            if first is not None:
+                require(current == first, 'graph restart republished a usable body')
+            first = current
+        self.warmer = old
+        with self.service('graph-reader', self.observer_args(seconds=90), self.foreground) as (metrics, port):
+            self.parity(port, mixed, [path])
+            require(b'git_rs_fixture_body_hits_total 1\n' in http(metrics, '/metrics')[1],
+                    'merge attribution was recomputed instead of served from the graph body')
+        self.drain()
 
     def rotation(self, push, base):
         # A single real worker, no sleeps to manufacture ordering. Make three

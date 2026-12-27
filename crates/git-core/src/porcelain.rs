@@ -57,6 +57,7 @@ impl Drop for CompletePorcelain {
 }
 
 impl Porcelain {
+    /// The caller can tighten, but never raise, the limit bound to this result.
     pub fn encode_complete(
         blame: &CompleteBlame,
         control: &Control,
@@ -65,7 +66,7 @@ impl Porcelain {
     ) -> Result<CompletePorcelain, BlameError> {
         control.check()?;
         ProducerVersion::verified()?;
-        if max_bytes > MAX_BODY_BYTES {
+        if max_bytes > blame.output_limit() {
             return Err(BlameError::InvalidRequest);
         }
         // Output belongs to this admitted job, not a freshly reset deadline or
@@ -230,11 +231,12 @@ pub(crate) fn indexed_groups<'a>(
     (first, last): (u32, u32),
     control: &Control,
     budget: &CapacityBudget,
+    max_bytes: usize,
 ) -> Result<IndexedGroups, BlameError> {
     if first == 0 || last < first {
         return Err(BlameError::InvalidRequest);
     }
-    let mut writer = ChunkWriter::new(budget, control, MAX_BODY_BYTES)?;
+    let mut writer = ChunkWriter::new(budget, control, max_bytes)?;
     let mut target = 0;
     for (origin, source, count) in groups {
         control.check()?;
@@ -365,8 +367,9 @@ pub(crate) fn indexed_body<'a>(
     groups: impl Iterator<Item = (RenderOrigin<'a>, u32, u32)>,
     control: &Control,
     budget: &CapacityBudget,
+    max_bytes: usize,
 ) -> Result<CompletePorcelain, BlameError> {
-    let mut writer = ChunkWriter::new(budget, control, MAX_BODY_BYTES)?;
+    let mut writer = ChunkWriter::new(budget, control, max_bytes)?;
     let mut cursor = 0;
     let mut target = 0;
     for (origin, start, count) in groups {

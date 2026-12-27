@@ -38,12 +38,38 @@ fn zero_context_shared_tail_matches_native_blame() {
         let block = session.lineage_block(req, 2).unwrap().unwrap();
         let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
         assert_eq!(replay.authenticated(block.bytes()).unwrap(), None);
-        let actual = replay.render(&session, req).unwrap();
+        let actual = replay.render(&session, req, MAX_BODY_BYTES).unwrap();
         assert!(
             actual.chunks().flatten().copied().eq(expected),
             "tail={size}, lf={lf}"
         );
     }
+}
+
+#[test]
+fn short_lineage_can_render_beyond_the_index_budget() {
+    use git_rs_core::blame::lineage::Replay;
+    let mut repo = Fixture::new();
+    let path = b"rows";
+    // A compact origin expands its summary once per output line.
+    let rows = b"x\n".repeat(32_768);
+    let summary = vec![b's'; 8192];
+    let tip = repo.commit(&[(path, &rows, "100644")], &[], 1, &summary, None);
+    let budget = CapacityBudget::new(384 << 20);
+    let control = control();
+    let session = repo.session(budget.clone(), control.clone());
+    let req = BlameRequest { commit: &tip, path };
+    let block = session.lineage_block(req, 1).unwrap().unwrap();
+    let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
+    assert_eq!(replay.authenticated(block.bytes()).unwrap(), None);
+    let options = BlameOptions::default()
+        .with_output_limit(512 << 20)
+        .unwrap();
+    let actual = replay
+        .render(&session, req, options.output_limit())
+        .unwrap();
+    assert!(actual.len() > MAX_BODY_BYTES as u64);
+    assert!(actual.chunks().last().unwrap().ends_with(b"\tx\n"));
 }
 
 #[test]
@@ -99,7 +125,7 @@ fn shared_window_handles_shifts_long_lines_and_memory_pressure() {
         assert_eq!(block.steps(), 12);
         let mut replay = Replay::new(tip.as_slice().try_into().unwrap(), &control, &budget);
         assert_eq!(replay.authenticated(block.bytes()).unwrap(), None);
-        let actual = replay.render(&session, req).unwrap();
+        let actual = replay.render(&session, req, MAX_BODY_BYTES).unwrap();
         assert!(actual.chunks().flatten().copied().eq(expected));
     }
     assert_eq!(budget.used(), 0);
@@ -184,7 +210,7 @@ fn compact_spans_match_git_at_historical_tips() {
         }
         assert_eq!(replay.steps(), i + 1);
         let actual: Vec<u8> = replay
-            .render(&session, request)
+            .render(&session, request, MAX_BODY_BYTES)
             .unwrap()
             .chunks()
             .flatten()
@@ -353,13 +379,27 @@ fn physical_suffix_joins_only_the_matching_compact_base_within_the_job_limits() 
             limits,
         )
         .unwrap();
-        assert!(compose().render(&tight, request).is_err());
-        let body = compose().render(&session, request).unwrap();
-        assert!(body.chunks().flatten().copied().eq(repo.native(tip, path)));
+        assert!(compose().render(&tight, request, MAX_BODY_BYTES).is_err());
+        let expected = repo.native(tip, path);
+        let selection = (1, u32::MAX);
+        let headers = compose()
+            .groups(&session, request, selection, MAX_BODY_BYTES)
+            .unwrap()
+            .header_bytes();
+        assert!(matches!(
+            compose().groups(&session, request, selection, headers as usize - 1),
+            Err(BlameError::OutputTooLarge)
+        ));
+        assert!(matches!(
+            compose().render(&session, request, expected.len() - 1),
+            Err(BlameError::OutputTooLarge)
+        ));
+        let body = compose().render(&session, request, expected.len()).unwrap();
+        assert!(body.chunks().flatten().copied().eq(expected));
         let pending = compose();
         control.cancel();
         assert!(matches!(
-            pending.render(&session, request),
+            pending.render(&session, request, MAX_BODY_BYTES),
             Err(BlameError::Stopped(StopReason::Cancelled))
         ));
     }
@@ -428,7 +468,9 @@ fn independent_segments_match_flat_and_native_porcelain() {
         for record in &records {
             replay.authenticated(record).unwrap();
         }
-        let recovered = replay.render(&session, request).unwrap();
+        let recovered = replay
+            .render(&session, request, options.output_limit())
+            .unwrap();
         assert_eq!(
             recovered.chunks().flatten().copied().collect::<Vec<_>>(),
             expected,

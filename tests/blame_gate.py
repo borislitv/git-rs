@@ -291,14 +291,18 @@ def prepare_bundle(args):
     legacy = ROOT / ".local/cache-v1"
     revision = checkout_identity(ROOT)
     checkout_identity(legacy, LEGACY_COMMIT)
-    # The compiled migration contracts pin each input's SHA-256. Only the
-    # three historical SQL files travel to the execution environment.
+    # The migration contracts pin each input's SHA-256. Only historical SQL
+    # travels to the execution environment, not entire source worktrees.
     layouts = bundle / "legacy-sql"
     layouts.mkdir()
     for name in ("001.sql", "002.sql", "003.sql"):
         target = layouts / name
         shutil.copyfile(ROOT / ".local/cache-layouts/migrations/cache" / name, target)
         target.chmod(0o444)
+    v4 = ROOT / ".local/cache-v4/migrations/cache"
+    files = ("schema.sql", "blame_tables.sql", "retirement_index.sql", "payload_encoding.sql", "functions.sql")
+    (layouts / "004.sql").write_bytes(b"\n".join((v4 / name).read_bytes() for name in files))
+    (layouts / "004.sql").chmod(0o444)
     layouts.chmod(0o555)
     builder = image_id(args.builder_image)
     from runtime_process import inspect_image

@@ -66,16 +66,32 @@ def exercise(binary, directory):
             git("config", "rblame.anonymous", "true")
             assert git("rblame", "--require-server", *flags, "--", path) == expected
             args = (*flags, "-L", "2,2", "HEAD", "--", path)
-            assert git("rblame", "--require-server", *args) == git("blame", *args)
-            url = f"/team/project.git/blame/{commit.decode()}?path=name%20%2B%20space"
-            assert requests == [(url, None), (url, "2-2")]
-            wire = wire[:-1]
-            git("rblame", "--require-server", *args, fail=True)
+            key = "rblame.maxOutputBytes"
+            for value in ("", "268435455", "2147483649", "+268435456", "268435456 ", "2g"):
+                git("config", key, value)
+                git("rblame", "--require-server", *args, fail=True)
             assert git("rblame", *args) == git("blame", *args)
+            url = f"/team/project.git/blame/{commit.decode()}?path=name%20%2B%20space"
+            assert requests == [(url, None)], "invalid output limit reached the network"
+            git("config", key, "268435456")
+            for value in ("0", "3601", "1.5"):
+                git("config", "rblame.timeoutSeconds", value)
+                git("rblame", "--require-server", *args, fail=True)
+            assert requests == [(url, None)], "invalid timeout reached the network"
+            git("config", "rblame.timeoutSeconds", "3600")
+            for value in ("268435456", "2147483648"):
+                git("config", key, value)
+                assert git("rblame", "--require-server", *args) == git("blame", *args)
+            assert requests == [(url, None), (url, "2-2"), (url, "2-2")]
+            # Even a complete gzip with a correct blob binding can fail after
+            # the first valid group. Neither failure may leak a prefix.
+            for wire in (wire[:-1], gzip.compress(group + group + b"end\n" + digest)):
+                git("rblame", "--require-server", *args, fail=True)
+                assert git("rblame", *args) == git("blame", *args)
             (directory / path).write_bytes(b"not published\n")
             assert git("rblame", *flags, "--", path) == git("blame", *flags, "--", path)
             git("rblame", "--require-server", "--", path, fail=True)
-            assert len(requests) == 4, "dirty working tree reached the network"
+            assert len(requests) == 7, "dirty working tree reached the network"
         finally:
             server.shutdown()
             thread.join()

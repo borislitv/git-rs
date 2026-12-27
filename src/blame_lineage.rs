@@ -460,6 +460,7 @@ impl<'a> Store<'a> {
                 commit: &gix_hash::ObjectId::from(id),
                 path: self.path,
             },
+            self.env.options.output_limit(),
         )?;
         self.source.check()?;
         Ok(result)
@@ -567,8 +568,13 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
                 let capacity = admission
                     .as_ref()
                     .map(|(limit, _)| CapacityBudget::new(*limit));
-                let (groups, table) =
-                    replay.groups_with_table(session, request, selection, capacity.as_ref())?;
+                let (groups, table) = replay.groups_with_table(
+                    session,
+                    request,
+                    selection,
+                    store.env.options.output_limit(),
+                    capacity.as_ref(),
+                )?;
                 if let (Some(table), Some(capacity), Some(workspace)) = (table, capacity, admission)
                 {
                     let mut digest = openssl::sha::Sha256::new();
@@ -594,7 +600,11 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
                 }
                 super::Bytes::Groups(groups)
             }
-            None => super::Bytes::Local(replay.render(session, request)?),
+            None => super::Bytes::Local(replay.render(
+                session,
+                request,
+                store.env.options.output_limit(),
+            )?),
         })
     };
     match render() {

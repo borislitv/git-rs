@@ -64,6 +64,15 @@ pub(crate) fn pending() -> Result<bool> {
     Ok(sql("SELECT git_rs.warm_pending();")?.trim() == "t")
 }
 
+// Unlike paged discovery, warm_heads never exposes a wildcard binding.
+pub(crate) fn single_repository() -> Result<bool> {
+    let query = "SELECT EXISTS (SELECT FROM git_rs.warm_heads())
+        AND has_function_privilege(
+            'git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer)',
+            'EXECUTE');";
+    Ok(sql(query)?.trim() == "t")
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Head {
     pub repo: String,
@@ -142,6 +151,7 @@ pub(crate) fn heads(repository: &str) -> Result<Vec<Head>> {
 pub(crate) enum Target<'a> {
     Slot(u8),
     Head(&'a Head, &'a [u8]),
+    Lane(&'a Head, &'a [u8], u8),
 }
 
 pub(crate) fn slots() -> Result<Vec<u8>> {
@@ -169,15 +179,9 @@ pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
     {
         renew(&head.repo, token)?;
     }
-    // Create the cleanup guard even before a possibly ambiguous implicit
-    // commit. A failed release remains safe until the DB-clock expiry.
-    let mut lease = Barrier {
-        id: scratch::identifier()?,
-        repo: String::new(),
-        scoped_warm: true,
-    };
     let seconds = lease_seconds(process::remaining()?)?;
-    let id = format!("{}::uuid", text(&lease.id));
+    let lease_id = scratch::identifier()?;
+    let id = format!("{}::uuid", text(&lease_id));
     let query = match target {
         Target::Slot(slot) => format!("SELECT git_rs.warm_acquire({slot},{id},{seconds});"),
         Target::Head(head, path) => format!(
@@ -189,11 +193,45 @@ pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
             bytes(&head.tip.0),
             bytes(path)
         ),
+        Target::Lane(head, path, lane) => {
+            if !(1..=64).contains(&lane) {
+                return Err(invalid("invalid warm lane"));
+            }
+            let token = head
+                .claim
+                .as_deref()
+                .ok_or_else(|| invalid("warm lane requires a queue claim"))?;
+            // Renewal and the hold are committed together for claimed lanes.
+            format!(
+                "SELECT git_rs.warm_acquire_lane({}::uuid,{},{},{},{},{},{}::uuid,{lane},{id},{seconds});",
+                text(&head.repo),
+                text(&head.principal),
+                head.epoch,
+                bytes(&head.branch),
+                bytes(&head.tip.0),
+                bytes(path),
+                text(token)
+            )
+        }
+    };
+    // Create the cleanup guard even before a possibly ambiguous implicit
+    // commit. A failed release remains safe until the DB-clock expiry.
+    let mut lease = Barrier {
+        id: lease_id,
+        repo: String::new(),
+        scoped_warm: true,
     };
     let acquired = sql(&query)?;
     if acquired.trim().is_empty() {
         // NULL means the statement confirmed no hold was created.
         lease.id.clear();
+        if let Target::Lane(head, _, _) = target
+            && let Some(token) = &head.claim
+        {
+            // Distinguish SKIP LOCKED from a lost delivery before backing
+            // off under the shared lane enrollment lock.
+            renew(&head.repo, token)?;
+        }
         return Ok(None);
     }
     lease.repo = acquired.trim().to_owned();
@@ -213,7 +251,7 @@ pub(crate) fn acquire(target: Target<'_>) -> Result<Option<HeldTarget>> {
         return Err(invalid("warm repository lease mismatch"));
     }
     repository::ref_name(&snapshot.default_ref)?;
-    if let Target::Head(head, requested) = target
+    if let Target::Head(head, requested) | Target::Lane(head, requested, _) = target
         && (snapshot.id != head.repo
             || snapshot.storage_epoch != head.epoch
             || principal != head.principal

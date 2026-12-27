@@ -1,4 +1,24 @@
+{{- define "git-rs.warmerBytes" -}}
+{{- $m := dig "limits" "memory" "" .Values.repositoryWarmer.resources | toString -}}
+{{- $units := dict "" 1 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 -}}
+{{- $digits := regexFind "^[0-9]+" $m -}}
+{{- $unit := trimPrefix $digits $m -}}
+{{- if or (not $digits) (not (hasKey $units $unit)) -}}
+{{- fail "set an integer warmer memory limit in bytes or a supported unit such as Mi or Gi" -}}
+{{- end -}}
+{{- mul (int64 $digits) (index $units $unit) -}}
+{{- end -}}
+
 {{- $w := .Values.repositoryWarmer }}
+{{- if and $w.graphLanes (not $w.graphSeconds) }}
+{{- fail "repositoryWarmer.graphLanes requires graphSeconds" }}
+{{- end }}
+{{- if and $w.graphSeconds (not (and $w.adaptive $w.repository (not $w.allReadable) .Values.haCache .Values.haCache.persistent)) }}
+{{- fail "graphSeconds requires an adaptive single-repository warmer and persistent cache" }}
+{{- end }}
+{{- if and $w.enabled $w.graphSeconds (lt (include "git-rs.warmerBytes" . | int64) 8589934592) }}
+{{- fail "graphSeconds requires at least 8 GiB of warmer memory" }}
+{{- end }}
 {{- if and (not $w.adaptive) (gt (int $w.initialSegments) 4096) }}
 {{- fail "repositoryWarmer.initialSegments above 4096 requires adaptive mode" }}
 {{- end }}
@@ -57,6 +77,10 @@ spec:
             - {name: GIT_RS_WARM_SEGMENT_EDGES, value: {{ $w.segmentEdges | quote }}}
             - {name: GIT_RS_WARM_INITIAL_SEGMENTS, value: {{ $w.initialSegments | quote }}}
             {{- if $w.adaptive }}
+            {{- with $w.graphSeconds }}
+            - {name: GIT_RS_WARM_GRAPH_SECONDS, value: {{ . | quote }}}
+            - {name: GIT_RS_WARM_GRAPH_LANES, value: {{ default 1 $w.graphLanes | quote }}}
+            {{- end }}
             - name: GIT_RS_WARM_MEMORY_LIMIT_BYTES
               valueFrom: {resourceFieldRef: {containerName: warmer, resource: limits.memory, divisor: "1"}}
             - name: GIT_RS_WARM_CPU_LIMIT_MILLI
@@ -66,7 +90,7 @@ spec:
             - {name: GIT_RS_WARM_INITIAL_RANGE_MIB, value: {{ $w.rangeMiB | quote }}}
             {{- end }}
             - {name: GIT_RS_WARM_INITIAL_SECONDS, value: "7200"}
-            - {name: GIT_RS_WARM_JOB_SECONDS, value: "300"}
+            - {name: GIT_RS_WARM_JOB_SECONDS, value: {{ $w.jobSeconds | default 300 | quote }}}
           volumeMounts:
             {{- include "ha.signedMounts" . | nindent 12 }}
             - {name: pg-ca, mountPath: /etc/git-rs/pg-ca, readOnly: true}

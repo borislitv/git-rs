@@ -283,6 +283,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             path_digest: Sha256::digest(request.path).into(),
             live_scope: scopes.live,
             completed_use: CompletedUse::NotRequested,
+            output_limit: options.output_limit(),
             metadata: Metadata::new(0, &self.capacity, &self.control)?,
             control: self.control.clone(),
             capacity: self.capacity.clone(),

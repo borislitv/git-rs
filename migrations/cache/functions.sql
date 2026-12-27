@@ -152,7 +152,8 @@ BEGIN
     SELECT p.* INTO v FROM directory d JOIN jobs j USING(namespace,key_hash)
         JOIN payloads p ON p.namespace=d.namespace AND p.id=d.payload
         WHERE d.namespace=n AND d.key_hash=k AND j.canonical=c AND d.state='ready'
-        AND d.expires_at>clock_timestamp() AND p.state='live' AND p.size<=max_size AND p.encoding='raw-v1';
+        AND d.expires_at>clock_timestamp() AND p.state='live' AND p.size<=max_size AND p.encoding='raw-v1'
+        AND NOT EXISTS(SELECT FROM manifest_roots m WHERE m.namespace=n AND m.payload=p.id AND m.children>64);
     IF NOT FOUND THEN RETURN; END IF;
     PERFORM charge(n,1,0);
     expiry := clock_timestamp()+make_interval(secs=>seconds);
@@ -408,7 +409,8 @@ BEGIN
     RETURN QUERY SELECT true,j.generation;
 END $$;
 
-CREATE OR REPLACE FUNCTION pin_build_chunk(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,h bytea,s bigint) RETURNS boolean
+CREATE OR REPLACE FUNCTION pin_build_chunk(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,h bytea,s bigint,
+    large_body boolean) RETURNS boolean
 LANGUAGE plpgsql AS $$ BEGIN
     PERFORM guard(n,o);
     IF NOT valid_blame_build(n,k,t,g) THEN RETURN false; END IF;
@@ -416,13 +418,18 @@ LANGUAGE plpgsql AS $$ BEGIN
         AND size BETWEEN 1 AND 4194304)
         OR EXISTS(SELECT 1 FROM manifest_roots WHERE namespace=n AND payload=p) THEN RETURN false; END IF;
     IF NOT EXISTS(SELECT 1 FROM build_chunks WHERE namespace=n AND build_key=k AND token=t AND generation=g AND child=p) THEN
-        IF (SELECT count(*) FROM build_chunks WHERE namespace=n AND build_key=k AND token=t AND generation=g)>=64 THEN
+        IF (SELECT count(*) FROM build_chunks WHERE namespace=n AND build_key=k AND token=t AND generation=g)
+            >= (CASE WHEN large_body THEN 512 ELSE 64 END) THEN
             RAISE EXCEPTION 'blame-build chunk limit exceeded'; END IF;
         PERFORM charge(n,1,0);
         INSERT INTO build_chunks VALUES(n,k,t,g,p);
     END IF;
     RETURN true;
 END $$;
+
+-- Existing callers and checkpoint staging retain their original live-pin cap.
+CREATE OR REPLACE FUNCTION pin_build_chunk(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,h bytea,s bigint) RETURNS boolean
+LANGUAGE sql AS $$ SELECT pin_build_chunk(n,o,k,t,g,p,h,s,false); $$;
 
 CREATE OR REPLACE FUNCTION retained_child(n uuid,p uuid) RETURNS boolean LANGUAGE sql AS $$
     SELECT EXISTS(SELECT 1 FROM manifest_children e WHERE e.namespace=n AND e.child=p AND (
@@ -434,6 +441,24 @@ CREATE OR REPLACE FUNCTION retained_child(n uuid,p uuid) RETURNS boolean LANGUAG
             AND b.lease_until>clock_timestamp() AND b.hard_until>clock_timestamp());
 $$;
 
+-- Raw and encoded publications use the same flat descriptor and bounds.
+CREATE OR REPLACE FUNCTION manifest_total(artifact_kind integer,count_children integer,hashes bytea[],sizes bigint[])
+RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE total bigint;
+BEGIN
+    IF artifact_kind IS NULL OR artifact_kind NOT BETWEEN 1 AND 3 OR count_children IS NULL
+        OR count_children NOT BETWEEN 0 AND (CASE WHEN artifact_kind=1 THEN 512 ELSE 64 END)
+        OR cardinality(hashes) IS DISTINCT FROM count_children
+        OR cardinality(sizes) IS DISTINCT FROM count_children THEN
+        RAISE EXCEPTION 'invalid artifact manifest'; END IF;
+    IF EXISTS(SELECT 1 FROM unnest(sizes) AS s WHERE s IS NULL OR s NOT BETWEEN 1 AND 4194304) THEN
+        RAISE EXCEPTION 'invalid artifact sizes'; END IF;
+    SELECT coalesce(sum(s),0) INTO total FROM unnest(sizes) AS s;
+    IF total > (CASE WHEN artifact_kind=1 THEN 2147483648 ELSE 268435456 END) THEN
+        RAISE EXCEPTION 'invalid artifact sizes'; END IF;
+    RETURN total;
+END $$;
+
 CREATE OR REPLACE FUNCTION publish_manifest(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,value bytea,seconds integer,
     bk bytea,bt uuid,bg bigint,ids text[],hashes bytea[],sizes bigint[],artifact_kind integer) RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE total bigint; count_children integer; i integer;
@@ -441,11 +466,7 @@ BEGIN
     PERFORM guard(n,o);
     IF NOT valid_blame_build(n,bk,bt,bg) OR k<>bk OR NOT valid_job(n,k,t,g) THEN RETURN false; END IF;
     count_children := cardinality(ids);
-    IF count_children IS NULL OR count_children NOT BETWEEN 0 AND 64 OR cardinality(hashes)<>count_children
-        OR cardinality(sizes)<>count_children OR artifact_kind NOT BETWEEN 1 AND 3 THEN RAISE EXCEPTION 'invalid artifact manifest'; END IF;
-    SELECT coalesce(sum(s),0) INTO total FROM unnest(sizes) AS s;
-    IF total>268435456 OR EXISTS(SELECT 1 FROM unnest(sizes) AS s WHERE s IS NULL OR s NOT BETWEEN 1 AND 4194304) THEN
-        RAISE EXCEPTION 'invalid artifact sizes'; END IF;
+    total := manifest_total(artifact_kind,count_children,hashes,sizes);
     FOR i IN 1..count_children LOOP
         IF NOT EXISTS(SELECT 1 FROM payloads child JOIN build_chunks c ON c.namespace=child.namespace AND c.child=child.id
             WHERE child.namespace=n AND child.id=ids[i]::uuid AND child.state='live' AND child.digest=hashes[i] AND child.size=sizes[i]
@@ -514,11 +535,12 @@ RETURNS TABLE(payload text,digest bytea,size bigint,object_key text,lifetime_ms 
 DECLARE child payloads; expiry timestamptz;
 BEGIN
     PERFORM guard(n,o);
-    IF seconds NOT BETWEEN 1 AND 120 OR child_position NOT BETWEEN 0 AND 63 OR max_size NOT BETWEEN 1 AND 8388608 THEN
+    IF seconds NOT BETWEEN 1 AND 120 OR child_position NOT BETWEEN 0 AND 511 OR max_size NOT BETWEEN 1 AND 8388608 THEN
         RAISE EXCEPTION 'invalid manifest read limits'; END IF;
     SELECT h.lease_until INTO expiry FROM read_holds h WHERE h.namespace=n AND h.payload=p AND h.reader=r AND h.lease_until>clock_timestamp();
     IF NOT FOUND THEN RETURN; END IF;
     SELECT v.* INTO child FROM manifest_children e JOIN payloads v ON v.namespace=e.namespace AND v.id=e.child
+        JOIN manifest_roots m ON m.namespace=e.namespace AND m.payload=e.parent AND e.ordinal<m.children
         WHERE e.namespace=n AND e.parent=p AND e.ordinal=child_position AND e.size=expected_size AND e.digest=expected_digest
             AND v.state='live' AND v.size=e.size AND v.digest=e.digest AND v.size<=max_size AND v.encoding='raw-v1';
     IF NOT FOUND THEN RETURN; END IF;
@@ -558,18 +580,21 @@ BEGIN
     RETURN true;
 END $$;
 
-CREATE OR REPLACE FUNCTION acquire_read_v4(n uuid,o uuid,k bytea,c bytea,r uuid,seconds integer,max_size bigint)
+-- Previous readers treat an unsupported descriptor as corruption and retire
+-- it. Make extended manifests invisible to them before granting a read hold.
+CREATE OR REPLACE FUNCTION acquire_read_v5(n uuid,o uuid,k bytea,c bytea,r uuid,seconds integer,max_size bigint,extended boolean)
 RETURNS TABLE(payload text,digest bytea,size bigint,object_key text,lifetime_ms bigint,
     encoding text,stored_size bigint,stored_digest bytea) LANGUAGE plpgsql AS $$
 DECLARE v payloads; expiry timestamptz;
 BEGIN
     PERFORM guard(n,o);
-    IF seconds NOT BETWEEN 1 AND 120 OR max_size NOT BETWEEN 1 AND 8388608 THEN RAISE EXCEPTION 'invalid cache read limits'; END IF;
+    IF seconds NOT BETWEEN 1 AND 3600 OR max_size NOT BETWEEN 1 AND 8388608 THEN RAISE EXCEPTION 'invalid cache read limits'; END IF;
     SELECT p.* INTO v FROM directory d JOIN jobs j USING(namespace,key_hash)
         JOIN payloads p ON p.namespace=d.namespace AND p.id=d.payload
         WHERE d.namespace=n AND d.key_hash=k AND j.canonical=c AND d.state='ready'
         AND d.expires_at>clock_timestamp() AND p.state='live' AND p.size<=max_size
-        AND coalesce(p.stored_size,p.size)<=max_size;
+        AND coalesce(p.stored_size,p.size)<=max_size
+        AND (extended OR NOT EXISTS(SELECT FROM manifest_roots m WHERE m.namespace=n AND m.payload=p.id AND m.children>64));
     IF NOT FOUND THEN RETURN; END IF;
     PERFORM charge(n,1,0);
     expiry := clock_timestamp()+make_interval(secs=>seconds);
@@ -579,6 +604,12 @@ BEGIN
         v.encoding,coalesce(v.stored_size,v.size),coalesce(v.stored_digest,v.digest);
 END $$;
 
+CREATE OR REPLACE FUNCTION acquire_read_v4(n uuid,o uuid,k bytea,c bytea,r uuid,seconds integer,max_size bigint)
+RETURNS TABLE(payload text,digest bytea,size bigint,object_key text,lifetime_ms bigint,
+    encoding text,stored_size bigint,stored_digest bytea) LANGUAGE sql AS $$
+    SELECT * FROM acquire_read_v5(n,o,k,c,r,seconds,max_size,false)
+$$;
+
 CREATE OR REPLACE FUNCTION acquire_manifest_child_v4(n uuid,o uuid,p uuid,r uuid,child_position integer,reader_id uuid,
     seconds integer,max_size bigint,expected_size bigint,expected_digest bytea)
 RETURNS TABLE(payload text,digest bytea,size bigint,object_key text,lifetime_ms bigint,
@@ -586,11 +617,12 @@ RETURNS TABLE(payload text,digest bytea,size bigint,object_key text,lifetime_ms 
 DECLARE child payloads; expiry timestamptz;
 BEGIN
     PERFORM guard(n,o);
-    IF seconds NOT BETWEEN 1 AND 120 OR child_position NOT BETWEEN 0 AND 63 OR max_size NOT BETWEEN 1 AND 8388608 THEN
+    IF seconds NOT BETWEEN 1 AND 3600 OR child_position NOT BETWEEN 0 AND 511 OR max_size NOT BETWEEN 1 AND 8388608 THEN
         RAISE EXCEPTION 'invalid manifest read limits'; END IF;
     SELECT h.lease_until INTO expiry FROM read_holds h WHERE h.namespace=n AND h.payload=p AND h.reader=r AND h.lease_until>clock_timestamp();
     IF NOT FOUND THEN RETURN; END IF;
     SELECT v.* INTO child FROM manifest_children e JOIN payloads v ON v.namespace=e.namespace AND v.id=e.child
+        JOIN manifest_roots m ON m.namespace=e.namespace AND m.payload=e.parent AND e.ordinal<m.children
         WHERE e.namespace=n AND e.parent=p AND e.ordinal=child_position AND e.size=expected_size AND e.digest=expected_digest
             AND v.state='live' AND v.size=e.size AND v.digest=e.digest AND v.size<=max_size
             AND coalesce(v.stored_size,v.size)<=max_size;
@@ -642,16 +674,12 @@ END $$;
 
 CREATE OR REPLACE FUNCTION publish_manifest_v4(n uuid,o uuid,k bytea,t uuid,g bigint,p uuid,value bytea,seconds integer,
     bk bytea,bt uuid,bg bigint,ids text[],hashes bytea[],sizes bigint[],artifact_kind integer) RETURNS boolean LANGUAGE plpgsql AS $$
-DECLARE total bigint; count_children integer; i integer;
+DECLARE total bigint; count_children integer; i integer; released integer;
 BEGIN
     PERFORM guard(n,o);
     IF NOT valid_blame_build(n,bk,bt,bg) OR k<>bk OR NOT valid_job(n,k,t,g) THEN RETURN false; END IF;
     count_children := cardinality(ids);
-    IF count_children IS NULL OR count_children NOT BETWEEN 0 AND 64 OR cardinality(hashes)<>count_children
-        OR cardinality(sizes)<>count_children OR artifact_kind NOT BETWEEN 1 AND 3 THEN RAISE EXCEPTION 'invalid artifact manifest'; END IF;
-    SELECT coalesce(sum(s),0) INTO total FROM unnest(sizes) AS s;
-    IF total>268435456 OR EXISTS(SELECT 1 FROM unnest(sizes) AS s WHERE s IS NULL OR s NOT BETWEEN 1 AND 4194304) THEN
-        RAISE EXCEPTION 'invalid artifact sizes'; END IF;
+    total := manifest_total(artifact_kind,count_children,hashes,sizes);
     FOR i IN 1..count_children LOOP
         IF NOT EXISTS(SELECT 1 FROM payloads child JOIN build_chunks c ON c.namespace=child.namespace AND c.child=child.id
             WHERE child.namespace=n AND child.id=ids[i]::uuid AND child.state='live' AND child.digest=hashes[i] AND child.size=sizes[i]
@@ -664,8 +692,22 @@ BEGIN
     FOR i IN 1..count_children LOOP
         INSERT INTO manifest_children VALUES(n,p,i-1,ids[i]::uuid,hashes[i],sizes[i]);
     END LOOP;
+    IF artifact_kind=1 THEN
+        -- A complete body owns its children through the new edges. Transfer
+        -- only the corresponding pins; an omitted chunk still needs its pin.
+        DELETE FROM build_chunks c WHERE c.namespace=n AND c.build_key=bk AND c.token=bt AND c.generation=bg
+            AND EXISTS(SELECT FROM manifest_children e WHERE e.namespace=n AND e.parent=p AND e.child=c.child);
+        GET DIAGNOSTICS released = ROW_COUNT;
+        IF released>0 THEN PERFORM charge(n,-released,0); END IF;
+        -- Never declare success with no room to read the root and one child.
+        IF EXISTS(SELECT FROM namespaces WHERE id=n AND used_rows+least(2,count_children+1)>max_rows) THEN
+            RAISE EXCEPTION 'cache row quota insufficient for manifest read holds';
+        END IF;
+    END IF;
     IF NOT valid_blame_build(n,bk,bt,bg) OR NOT EXISTS(SELECT 1 FROM jobs WHERE namespace=n AND key_hash=k
-        AND token=t AND generation=g AND hard_until>clock_timestamp() AND lease_until>clock_timestamp()) THEN
+        AND token=t AND generation=g AND hard_until>clock_timestamp() AND lease_until>clock_timestamp())
+        OR NOT EXISTS(SELECT FROM directory WHERE namespace=n AND key_hash=k AND payload=p AND state='ready'
+            AND expires_at>clock_timestamp()) THEN
         RAISE EXCEPTION 'blame-build expired during manifest publication';
     END IF;
     RETURN true;

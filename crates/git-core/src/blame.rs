@@ -36,6 +36,7 @@ pub use gix_blame::native::CompletedUse;
 pub use gix_blame::Tuning as BlameTuning;
 
 pub const MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
+/// Default complete porcelain limit and fixed ceiling for auxiliary encodings.
 pub const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 // Match the pinned vendor's total-object bound, not its per-name metadata bound.
 const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
@@ -132,15 +133,17 @@ pub struct BlameRequest<'a> {
 pub struct BlameOptions {
     tuning: gix_blame::Tuning,
     commit_limit: usize,
+    output_limit: usize,
     canonical: [u8; 32],
 }
 
 impl BlameOptions {
     pub const DEFAULT_COMMIT_LIMIT: usize = 1_000_000;
     pub const MAX_COMMIT_LIMIT: usize = 8_000_000;
+    pub const MAX_OUTPUT_LIMIT: usize = 2usize << 30;
 
     pub fn native_root(tuning: BlameTuning) -> Self {
-        Self::new(tuning, Self::DEFAULT_COMMIT_LIMIT)
+        Self::new(tuning, Self::DEFAULT_COMMIT_LIMIT, MAX_BODY_BYTES)
     }
 
     /// Opt in to a deeper, separately cache-keyed history. The caller must
@@ -149,14 +152,27 @@ impl BlameOptions {
         if !(Self::DEFAULT_COMMIT_LIMIT..=Self::MAX_COMMIT_LIMIT).contains(&commits) {
             return Err(BlameError::InvalidRequest);
         }
-        Ok(Self::new(self.tuning, commits))
+        Ok(Self::new(self.tuning, commits, self.output_limit))
+    }
+
+    /// Opt in to a larger, separately cache-keyed complete porcelain body.
+    /// This does not raise the job budget or any intermediate format limits.
+    pub fn with_output_limit(self, bytes: usize) -> Result<Self, BlameError> {
+        if !(MAX_BODY_BYTES..=Self::MAX_OUTPUT_LIMIT).contains(&bytes) {
+            return Err(BlameError::InvalidRequest);
+        }
+        Ok(Self::new(self.tuning, self.commit_limit, bytes))
+    }
+
+    pub fn output_limit(&self) -> usize {
+        self.output_limit
     }
 
     fn max_commits(&self, limits: ReadLimits) -> usize {
         self.commit_limit.min(limits.max_graph_objects)
     }
 
-    fn new(tuning: BlameTuning, commit_limit: usize) -> Self {
+    fn new(tuning: BlameTuning, commit_limit: usize, output_limit: usize) -> Self {
         let mut canonical = [0; 32];
         canonical[..8].copy_from_slice(b"GRCBLM01");
         canonical[8] = 1; // NativeRootV1
@@ -172,11 +188,12 @@ impl BlameOptions {
         canonical[17] = 1; // fixed quotePath=true, UTF-8 metadata output
         canonical[18..22].copy_from_slice(&(commit_limit as u32).to_be_bytes());
         canonical[22..26].copy_from_slice(&(MAX_BLOB_BYTES as u32).to_be_bytes());
-        canonical[26..30].copy_from_slice(&(MAX_BODY_BYTES as u32).to_be_bytes());
+        canonical[26..30].copy_from_slice(&(output_limit as u32).to_be_bytes());
         canonical[30] = 2; // native iconv, atomic original-message fallback
         Self {
             tuning,
             commit_limit,
+            output_limit,
             canonical,
         }
     }
@@ -751,6 +768,7 @@ pub struct CompleteBlame {
     path_digest: [u8; 32],
     live_scope: [u8; 32],
     completed_use: CompletedUse,
+    output_limit: usize,
     metadata: Metadata,
     control: Control,
     capacity: CapacityBudget,
@@ -776,6 +794,9 @@ impl CompleteBlame {
 
     pub fn producer(&self) -> &'static ProducerVersion {
         ProducerVersion::current()
+    }
+    pub(crate) fn output_limit(&self) -> usize {
+        self.output_limit
     }
     pub(crate) fn trace(&self) -> &[gix_blame::native::NativeOrigin] {
         self.admitted
@@ -1060,6 +1081,7 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             path_digest: Sha256::digest(request.path).into(),
             live_scope: scopes.live,
             completed_use,
+            output_limit: options.output_limit(),
             metadata: Metadata::new(0, &self.capacity, &self.control)?,
             control: self.control.clone(),
             capacity: self.capacity.clone(),
