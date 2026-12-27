@@ -2061,6 +2061,147 @@ fn range_verification_journal_only_reuses_exact_physical_inputs() {
 }
 
 #[test]
+fn blob_journal_reserves_proofs_for_evicted_blob_chains() -> CoreResult<()> {
+    use git_rs_core::pack::ranges::RangePackSet;
+    use git_rs_core::{SnapshotIdentity, StopReason, VerifiedObjectProvider};
+    use gix_object::Kind;
+    use std::cell::Cell;
+
+    let dir = Directory::new();
+    let base = blob(b"hello");
+    let child = blob(b"hello!");
+    // Only physical verification is under test. Give metadata frames the
+    // same payloads as the blobs, including a delta with an inherited kind.
+    fn metadata(kind: Kind, bytes: &[u8]) -> gix_hash::ObjectId {
+        gix_object::compute_hash(gix_hash::Kind::Sha1, kind, bytes).unwrap()
+    }
+    let tree = metadata(Kind::Tree, b"hello");
+    let commit = metadata(Kind::Commit, b"hello");
+    let next = metadata(Kind::Commit, b"hello!");
+    let wrong = metadata(Kind::Tree, b"other");
+    let tree_entry = [vec![0x25], compressed(b"hello")].concat();
+    let path = dir.write(
+        "blob-journal",
+        &[
+            (base, full_hello()),
+            (child, ref_delta(base)),
+            (tree, tree_entry.clone()),
+            (commit, [vec![0x15], compressed(b"hello")].concat()),
+            (next, ref_delta(commit)),
+            (wrong, tree_entry),
+        ],
+    );
+    let pack = std::fs::read(path.with_extension("pack"))?;
+    let index = std::fs::read(path)?;
+    let changed = full_blob(b"other");
+    let mutate = Cell::new(false);
+    let control = Control::new(Instant::now() + Duration::from_secs(20));
+    let budget = CapacityBudget::new(96 * 1024 * 1024);
+    let limits = ReadLimits::default();
+    let packs = RangePackSet::new(
+        SlicePack {
+            pack: &pack,
+            index: &index,
+            after_read: |offset, output: &mut [u8], _: &Control| {
+                if mutate.get() && offset == 12 && output.len() == changed.len() {
+                    output.copy_from_slice(&changed);
+                }
+            },
+        },
+        SnapshotIdentity {
+            source: b"blob-journal".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: gix_hash::Kind::Sha1,
+        },
+        budget.clone(),
+        limits,
+        DecoderOptions {
+            cache_slots: 1,
+            cache_bytes: 64,
+            max_cache_entry_bytes: 64,
+            ..Default::default()
+        },
+        &control,
+    )?
+    .with_verification_journal(&control)?;
+    let read = |packs: &RangePackSet<_>, id: &gix_hash::ObjectId| {
+        packs
+            .verified_object(id, &control, &budget, limits)
+            .map(|value| value.unwrap())
+    };
+    assert_eq!(read(&packs, &tree)?.header().kind, Kind::Tree);
+    let initial = packs.verification_stats();
+    assert_eq!(initial.journal_records, 1);
+    let packs = packs.with_blob_verification_journal(&control)?;
+    assert_eq!(read(&packs, &next)?.as_slice(), b"hello!");
+    assert_eq!(read(&packs, &tree)?.as_slice(), b"hello");
+    let stats = packs.verification_stats();
+    assert_eq!(stats.journal_records, initial.journal_records);
+    assert_eq!(stats.journal_hits, 0);
+    assert_eq!(stats.unrecorded_sha1_calls, 3);
+    assert_eq!(stats.sha256_bytes, initial.sha256_bytes);
+    assert!(
+        read(&packs, &wrong)
+            .unwrap_err()
+            .to_string()
+            .contains("physical pack object hash mismatch")
+    );
+
+    assert_eq!(read(&packs, &child)?.as_slice(), b"hello!");
+    assert_eq!(read(&packs, &tree)?.as_slice(), b"hello"); // evict child
+    let before = packs.verification_stats();
+    assert_eq!(before.journal_records, initial.journal_records + 2);
+    let foreign_budget = CapacityBudget::new(96 * 1024 * 1024);
+    assert!(
+        packs
+            .verified_object(&child, &control, &foreign_budget, limits)
+            .is_err()
+    );
+    let strict = ReadLimits {
+        max_decode_bytes: 16, // 5 + 6 + 6 required
+        ..limits
+    };
+    assert!(
+        packs
+            .verified_object(&child, &control, &budget, strict)
+            .is_err()
+    );
+    assert_eq!(read(&packs, &child)?.as_slice(), b"hello!");
+    let replay = packs.verification_stats();
+    assert_eq!(replay.journal_hits, 2);
+    assert_eq!(replay.sha1_calls, before.sha1_calls);
+    drop(read(&packs, &tree)?);
+    mutate.set(true);
+    assert!(
+        read(&packs, &child)
+            .unwrap_err()
+            .to_string()
+            .contains("physical pack object hash mismatch")
+    );
+    assert_eq!(packs.verification_stats().journal_mismatches, 1);
+    mutate.set(false);
+    let other = Control::new(control.deadline());
+    control.cancel();
+    assert!(matches!(
+        read(&packs, &child),
+        Err(err) if err.downcast_ref::<StopReason>() == Some(&StopReason::Cancelled)
+    ));
+    let before = packs.verification_stats();
+    assert_eq!(
+        packs
+            .verified_object(&child, &other, &budget, limits)?
+            .unwrap()
+            .as_slice(),
+        b"hello!"
+    );
+    assert_eq!(packs.verification_stats().sha1_calls, before.sha1_calls + 2);
+    assert_eq!(packs.verification_stats().journal_hits, replay.journal_hits);
+    drop(packs);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn invalid_delta_identity_is_never_published_even_with_a_verified_warm_base() {
     let root = Directory::new();
     let base = blob(b"hello");

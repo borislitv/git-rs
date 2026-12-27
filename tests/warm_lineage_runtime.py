@@ -257,8 +257,12 @@ class Adaptive(Repository):
         self.native('push', '--quiet', remote, f'{mixed}:refs/heads/mixed')
         old = self.warmer
         self.warmer = dict(old, GIT_RS_WARM_MEMORY_LIMIT_BYTES=str(16 << 30),
-                           GIT_RS_WARM_GRAPH_SECONDS='240', GIT_RS_WARM_GRAPH_LANES='2',
+                           GIT_RS_WARM_GRAPH_SECONDS='604800', GIT_RS_WARM_GRAPH_LANES='2',
                            GIT_RS_WARM_MIN_COMMITS='2')
+        for seconds in ('1', '604801'):
+            invalid = dict(self.warmer, GIT_RS_BLAME_RESOURCE_PROFILE='large-v1', GIT_RS_WARM_GRAPH_SECONDS=seconds)
+            run([self.cli, 'warm-repository'], invalid, 'invalid graph budget',
+                failure=b'GIT_RS_WARM_GRAPH_SECONDS must be in 2..=604800')
         first = None
         for label in ('graph.log', 'graph-restart.log'):
             self.expire()

@@ -807,7 +807,13 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-When upgrading to 0.1.15, drain source writers, readers, workers and maintenance.
+From 0.1.15 to 0.1.16 the schemas and grants are unchanged. Upgrade the readers
+and workers together. Budget for a cold blame pass with the new producer. For
+[dedicated graph warming](docs/warm-reconcile-runtime.md#deep-merge-histories)
+set `repositoryWarmer.graphSeconds` to the required path budget, up to 604800.
+This does not raise the reader hold cap or authorize stale results.
+
+From 0.1.14 or earlier, drain source writers, readers, workers and maintenance.
 Run `git-rs migrate` on the writable source primary, even on layout 3. For an
 existing derived cache, run `git-rs cache-migrate` as its owner, even on layout 4.
 Keep the same namespace, owner, object prefix and persistence policy. Then repeat

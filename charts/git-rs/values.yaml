@@ -144,7 +144,7 @@ repositoryWarmer:
   enabled: false
   adaptive: false # Container-derived budgets, durable transitions, generation queue.
   # For deep merge histories, use one exact repository, adaptive mode and persistent cache.
-  # graphSeconds: 14400 # Total per path, not the lifetime of a read or cache lease.
+  # graphSeconds: 14400 # 2–604800 seconds per path, not the lifetime of a read or cache lease.
   # graphLanes: 4 # At most 32; further limited by CPU and memory.
   replicas: 1 # With adaptive mode, workers share work at repository granularity.
   repository: "" # Exact slug, or "/" for the repository at the HTTP origin root.

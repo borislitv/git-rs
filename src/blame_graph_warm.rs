@@ -358,7 +358,9 @@ impl Pin<'_> {
             None => open()?,
         }
         .with_prepared_reads()
-        .with_verification_journal(control)?;
+        // Long walks can exhaust the proof journal on commits and trees
+        // before the next large delta. Reverify metadata on every miss.
+        .with_blob_verification_journal(control)?;
         let session = SnapshotSession::open(
             provider,
             &self.identity,

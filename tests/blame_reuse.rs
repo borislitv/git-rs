@@ -603,7 +603,8 @@ fn child(fixture: &source_support::Fixture, config: &CacheConfig, tip: &str, mod
 fn real_cross_process_partial_checkpoint_reduces_actual_diff_work_and_import_fence_discards() {
     let fixture = source_support::Fixture::new(Blame::default(), 10);
     let native_root = fixture.root.join("native");
-    let tip = history(&native_root, 2000, &fixture.commit);
+    let changes = 2000;
+    let tip = history(&native_root, changes, &fixture.commit);
     publish_history(&fixture, &tip);
     fs::write(
         fixture.root.join("expected"),
@@ -626,9 +627,15 @@ fn real_cross_process_partial_checkpoint_reduces_actual_diff_work_and_import_fen
     println!(
         "ROOT_REUSE tuning=all tip={tip} fields=[hits,computations,completed,commits,edges,objects,imported_objects,imported_mapping_loads,attribution_ms,request_ms] off={off:?} warm={warm:?}"
     );
-    assert_eq!(off[3], 2001);
-    assert_eq!(off[4], 2000);
-    assert_eq!(warm[4], 2000);
+    // The first generated revision replaces every line of the fixture.
+    // Its parent is compared on the last edge but needs no attribution work.
+    let expected = changes as u64;
+    let check_walk = |stats: &[u64]| {
+        assert_eq!(stats[3], expected, "commits with attribution work");
+        assert_eq!(stats[4], expected, "all mapping edges, including the base");
+    };
+    check_walk(&off);
+    check_walk(&warm);
     assert_eq!(off[6], 0);
     assert!(warm[6] > 0, "no persisted physical object was reused");
     assert_eq!(
@@ -639,10 +646,6 @@ fn real_cross_process_partial_checkpoint_reduces_actual_diff_work_and_import_fen
         warm[0] > 0 && warm[1] < off[1],
         "actual reused hits/computations: off={off:?} warm={warm:?}"
     );
-    assert_eq!(
-        warm[3], off[3],
-        "reuse must preserve full graph traversal semantics"
-    );
     // Independently qualify a complete bounded workset, not only its first batch.
     let full_config = self::config();
     child(&fixture, &full_config, &tip, "cold");
@@ -650,16 +653,16 @@ fn real_cross_process_partial_checkpoint_reduces_actual_diff_work_and_import_fen
     let full = numbers("warm-full");
     let cold = numbers("cold");
     println!("ROOT_FULL_REUSE tuning=all tip={tip} cold={cold:?} full={full:?}");
-    assert_eq!(cold[1], 2000);
-    assert_eq!(full[0], 2000);
+    check_walk(&cold);
+    check_walk(&full);
+    assert_eq!(cold[1], expected);
+    assert_eq!(full[0], expected);
     assert_eq!(
         full[1], 0,
         "full reuse must bypass every actual fresh diff computation"
     );
-    assert_eq!(full[3], 2001);
-    assert_eq!(full[4], 2000);
     assert!(full[6] > 0);
-    assert_eq!(full[7], 2000);
+    assert_eq!(full[7], expected);
     child(&fixture, &config, &tip, "fence");
     assert_eq!(
         fixture.leases(),
