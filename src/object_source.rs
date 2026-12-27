@@ -374,7 +374,7 @@ pub(crate) struct RangeStore {
 }
 
 impl RangeStore {
-    fn new(source: Arc<Source>, store: Store, cache: Arc<Cache>) -> Self {
+    pub(crate) fn new(source: Arc<Source>, store: Store, cache: Arc<Cache>) -> Self {
         // The catalog and cache capacity are immutable for this reader. Do
         // not scan every pack again for each entry or delta header.
         let max = cache.dense_limit();
@@ -457,6 +457,35 @@ impl RangeStore {
         )
     }
 
+    pub(crate) fn held(&self) -> &Arc<Source> {
+        &self.source
+    }
+
+    /// Keep ordinal accounting and physical decoder identity across bounded,
+    /// overlapping holds. No previous authority may stay in a decoder.
+    pub(crate) fn handoff(&mut self, next: Arc<Source>) -> Result<()> {
+        if self.source.identity() != next.identity()
+            || self.source.snapshot.packs != next.snapshot.packs
+        {
+            return Err(invalid("graph source changed during handoff"));
+        }
+        self.source.check()?;
+        next.check()?;
+        self.source = next;
+        Ok(())
+    }
+
+    pub(crate) fn is_dense(&self) -> bool {
+        self.dense_catalog
+    }
+
+    pub(crate) fn dense_key(id: &str, pack: &metadata::Pack) -> String {
+        format!(
+            "{id}:{}:{}:{}:full",
+            pack.pack_key, pack.pack_digest, pack.pack_size
+        )
+    }
+
     /// One verified, pinned copy per immutable pack for a dense history scan.
     /// A sparse client never opts in. Do not repeatedly fetch a catalog that
     /// cannot fit as a whole; the regular range path handles it instead.
@@ -468,10 +497,7 @@ impl RangeStore {
         if !self.dense_catalog {
             return Ok(None);
         }
-        let key = format!(
-            "{}:{}:{}:{}:full",
-            self.source.snapshot.id, pack.pack_key, pack.pack_digest, pack.pack_size
-        );
+        let key = Self::dense_key(&self.source.snapshot.id, pack);
         self.cache
             .get_or_load_controlled(&key, pack.pack_size.try_into()?, control, |output| {
                 self.store

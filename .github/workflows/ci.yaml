@@ -314,6 +314,14 @@ jobs:
           sparse-checkout: migrations/cache
           path: .local/cache-layouts
           persist-credentials: false
+      - name: Get the cache layout shipped in 0.1.14
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: borislitv/git-rs
+          ref: 09dde4126f1227a69e5a851589736821452dd56e
+          sparse-checkout: migrations/cache
+          path: .local/cache-v4
+          persist-credentials: false
       - name: Require the producer's image archive ID
         env:
           ARCHIVE_ID: ${{ needs.blame-images.outputs.artifact_id }}

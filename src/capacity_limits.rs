@@ -18,6 +18,7 @@ pub(crate) struct Limits {
     pub decode_bytes: usize,
     pub warm_commits: usize,
     pub blame_commits: usize,
+    pub blame_output_bytes: usize,
 }
 
 const DEFAULT: Limits = Limits {
@@ -31,6 +32,7 @@ const DEFAULT: Limits = Limits {
     decode_bytes: 256 << 20,
     warm_commits: 2_000_000,
     blame_commits: BlameOptions::DEFAULT_COMMIT_LIMIT,
+    blame_output_bytes: git_rs_core::blame::MAX_BODY_BYTES,
 };
 
 impl Default for Limits {
@@ -61,6 +63,8 @@ impl Limits {
             || v.object_bytes > v.decode_bytes
             || !(DEFAULT.warm_commits..=8_000_000).contains(&v.warm_commits)
             || !(DEFAULT.blame_commits..=BlameOptions::MAX_COMMIT_LIMIT).contains(&v.blame_commits)
+            || !(DEFAULT.blame_output_bytes..=BlameOptions::MAX_OUTPUT_LIMIT)
+                .contains(&v.blame_output_bytes)
         {
             return Err(invalid("inconsistent or excessive GIT_RS_CAPACITY_LIMITS"));
         }
@@ -116,6 +120,8 @@ mod tests {
             r#"{"object_bytes":536870912}"#,
             r#"{"warm_commits":8000001}"#,
             r#"{"blame_commits":0}"#,
+            r#"{"blame_output_bytes":268435455}"#,
+            r#"{"blame_output_bytes":2147483649}"#,
             r#"{"export_edges":10000000,"export_edges":20000000}"#,
             r#"{"index_byte":536870912}"#,
             "[]",

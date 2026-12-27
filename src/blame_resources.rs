@@ -64,8 +64,49 @@ impl ResourceProfile {
         }
     }
 
+    pub fn output_limit(self) -> usize {
+        match self {
+            Self::BaselineV1 => super::MAX_OUTPUT as usize,
+            Self::LargeV1 => crate::capacity_limits::get().blame_output_bytes,
+        }
+    }
+
     pub(super) fn blame_options(self) -> Result<BlameOptions> {
-        Ok(BlameOptions::default().with_commit_limit(self.commit_limit())?)
+        Ok(BlameOptions::default()
+            .with_commit_limit(self.commit_limit())?
+            .with_output_limit(self.output_limit())?)
+    }
+
+    pub(super) fn check_signed_cache(
+        self,
+        cache: &crate::derived_cache::CacheConfig,
+    ) -> Result<()> {
+        // A resident group projection can pin a quarter of the budget. Leave
+        // space for the complete decoded body, one codec workspace and its root.
+        let bytes = self.output_limit();
+        // Namespace accounting uses logical bytes, even for compressed rows.
+        // Include the signed descriptor, per-chunk job, payload, optional intent,
+        // directory, pin and edge, plus the build, root and two read holds.
+        let chunks = bytes.div_ceil(crate::derived_cache::MAX_CHUNK_BYTES);
+        if bytes > super::MAX_OUTPUT as usize
+            && !cache.persistent
+            && (cache.namespace_bytes < (bytes + 65536) as i64
+                || cache.namespace_rows < (6 * chunks + 8) as i32)
+        {
+            return Err(invalid(
+                "large blame_output_bytes requires quota for a full body, descriptor and read holds",
+            ));
+        }
+        if bytes > super::MAX_OUTPUT as usize
+            && (cache.memory_bytes - cache.memory_bytes / 4 < bytes + (64 << 20)
+                || cache.max_payload_bytes < crate::derived_cache::MAX_CHUNK_BYTES
+                || cache.read_seconds < 120)
+        {
+            return Err(invalid(
+                "large blame_output_bytes requires sufficient signed-cache RAM, 4 MiB payloads and GIT_RS_CACHE_READ_SECONDS >= 120",
+            ));
+        }
+        Ok(())
     }
 
     pub fn read_limits(self, options: &BlameOptions) -> ReadLimits {
@@ -126,7 +167,7 @@ impl ResourceProfile {
             limits.max_delta_depth,
             limits.max_decode_bytes,
             super::MAX_BLOB as usize,
-            super::MAX_OUTPUT as usize,
+            self.output_limit(),
             super::batch::WORK_BYTES,
             super::batch::OBJECT_BYTES,
         ] {

@@ -14,7 +14,7 @@ pub(crate) mod warm;
 // Bump when the semantics of bootstrap or ordinary receive closure change.
 const RECEIVE_CLOSURE_VALIDATOR: u32 = 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pack {
     pub hash: String,
     pub pack_key: String,
@@ -247,6 +247,7 @@ pub fn initialize_repository_warmer(role: Option<&str>, slug: &str, principal: &
         ON CONFLICT(worker) DO UPDATE SET slug=EXCLUDED.slug,principal=EXCLUDED.principal;
         GRANT USAGE ON SCHEMA git_rs TO \"{role}\";
         GRANT EXECUTE ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer),
+          git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer),
           git_rs.warm_repository_page(uuid),git_rs.warm_heads_for(uuid),
           git_rs.warm_claim(uuid),git_rs.warm_renew(uuid,uuid),git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending(),
           git_rs.warm_identity(uuid),git_rs.warm_snapshot(uuid),git_rs.warm_release(uuid),
@@ -316,7 +317,8 @@ pub fn require_repository_warmer() -> Result<()> {
            AND to_regclass('git_rs.warm_progress') IS NOT NULL
            AND to_regprocedure('git_rs.warm_repository_page(uuid)') IS NOT NULL
            AND to_regprocedure('git_rs.warm_heads_for(uuid)') IS NOT NULL
-           AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL";
+           AND to_regprocedure('git_rs.warm_claim(uuid)') IS NOT NULL
+           AND to_regprocedure('git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer)') IS NOT NULL";
     if !source_initialized()? || sql(DISCOVERY_SQL)?.trim() != "t" {
         return Err(invalid(
             "run git-rs migrate on the writable primary before configuring repository discovery",

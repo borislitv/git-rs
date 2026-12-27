@@ -478,7 +478,7 @@ pub(super) fn cold(
         };
         let mut encoding = BlameSegmentStage::Encode.start(control);
         let started = Instant::now();
-        let body = encode_complete(&blame, control, budget);
+        let body = encode_complete(&blame, control, budget, &env.options);
         stats.encode = started.elapsed();
         stats.sampled_capacity_bytes = stats.sampled_capacity_bytes.max(budget.used());
         let body = match body {

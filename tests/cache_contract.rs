@@ -177,7 +177,7 @@ fn canonical_keys_bind_every_scope_and_preserve_field_boundaries() {
 fn invalid_limits_and_namespace_paths_are_rejected_before_io() {
     let base = config();
     base.validate().unwrap();
-    for index in 0..8 {
+    for index in 0..9 {
         let mut c = base.clone();
         match index {
             0 => c.namespace = "../repos/source".into(),
@@ -187,10 +187,24 @@ fn invalid_limits_and_namespace_paths_are_rejected_before_io() {
             4 => c.connections = 0,
             5 => c.job_seconds = c.lease_seconds - 1,
             6 => c.batch_rows = 101,
+            7 => c.read_seconds = 3601,
             _ => c.inline_bytes = c.max_payload_bytes + 1,
         }
         assert!(c.validate().is_err(), "invalid limit {index}");
     }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn larger_memory_budget_does_not_widen_payload_admission() {
+    let mut c = config();
+    c.memory_bytes = 4 * 1024 * 1024 * 1024;
+    c.validate().unwrap();
+    c.memory_bytes += 1;
+    assert!(c.validate().is_err());
+    c.memory_bytes -= 1;
+    c.max_payload_bytes = 8 * 1024 * 1024 + 1;
+    assert!(c.validate().is_err());
 }
 
 #[test]

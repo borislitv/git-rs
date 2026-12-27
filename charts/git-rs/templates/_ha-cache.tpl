@@ -14,7 +14,10 @@
 - {name: GIT_RS_CACHE_OWNER, value: {{ $c.owner | quote }}}
 - {name: GIT_RS_CACHE_INLINE_BYTES, value: "8388608"}
 - {name: GIT_RS_CACHE_MAX_PAYLOAD_BYTES, value: "8388608"}
-- {name: GIT_RS_CACHE_MEMORY_BYTES, value: "402653184"}
+- {name: GIT_RS_CACHE_MEMORY_BYTES, value: {{ default 402653184 $c.memoryBytes | int64 | quote }}}
+{{- with $c.readSeconds }}
+- {name: GIT_RS_CACHE_READ_SECONDS, value: {{ . | quote }}}
+{{- end }}
 {{- if $c.persistent }}
 {{- if or (hasKey $c "namespaceBytes") (hasKey $c "namespaceRows") (hasKey $c "ttlSeconds") }}
 {{- fail "haCache.persistent conflicts with namespaceBytes, namespaceRows or ttlSeconds" }}

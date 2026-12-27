@@ -21,7 +21,10 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
-const CACHE_LAYOUT: i32 = 4;
+// Older migrators must reject the new manifest envelope, not reinstall
+// their smaller publication and child-read functions over a live cache.
+const CACHE_LAYOUT: i32 = 5;
+const CACHE_VERSION: &str = "SELECT version FROM git_rs_cache.schema_version WHERE singleton";
 
 pub(crate) struct Postgres {
     runtime: Runtime,
@@ -150,6 +153,16 @@ impl Postgres {
         })
     }
 
+    pub fn check_version(&self) -> Result<()> {
+        let rows = self.query(CACHE_VERSION, &[], 1, 24)?;
+        if let Some(row) = rows.first()
+            && row.try_get::<_, i32>(0)? == CACHE_LAYOUT
+        {
+            return Ok(());
+        }
+        Err(invalid("cache schema needs explicit cache-migrate"))
+    }
+
     pub fn migrate(&self, persistent: bool) -> Result<()> {
         // Keep ownership outside the interruptible future. Dropping that future
         // and the last pool/runtime owner together can abort Checkout's spawned
@@ -177,16 +190,13 @@ impl Postgres {
                 .await
                 .map_err(sql_error)?
                 .try_get(0)?;
-            let version: i32 = if exists {
-                let stored = connection
+            let version = if exists {
+                let row = connection
                     .client()
-                    .query_one(
-                        "SELECT version FROM git_rs_cache.schema_version WHERE singleton",
-                        &[],
-                    )
+                    .query_one(CACHE_VERSION, &[])
                     .await
-                    .map_err(sql_error)?
-                    .try_get(0)?;
+                    .map_err(sql_error)?;
+                let stored: i32 = row.try_get(0)?;
                 if !(1..=CACHE_LAYOUT).contains(&stored) {
                     return Err(invalid("unsupported cache schema version"));
                 }
@@ -194,18 +204,18 @@ impl Postgres {
             } else {
                 0
             };
-            // Explicit cache-migrate refreshes the functions even on an
-            // existing bounded v4 installation, without repeating table DDL.
+            // Explicit cache-migrate also refreshes functions on current layouts.
             let scripts = [
                 (version == 0, include_str!("../../migrations/cache/schema.sql")),
                 (version < 2, include_str!("../../migrations/cache/blame_tables.sql")),
                 (version < 3, include_str!("../../migrations/cache/retirement_index.sql")),
                 (version < 4, include_str!("../../migrations/cache/payload_encoding.sql")),
+                (version < 5, include_str!("../../migrations/cache/manifest_limits.sql")),
                 (version < CACHE_LAYOUT || persistent, "ALTER TABLE namespaces ALTER COLUMN max_bytes DROP NOT NULL, ALTER COLUMN max_rows DROP NOT NULL;"),
                 (true, include_str!("../../migrations/cache/functions.sql")),
-                (version != 0 && version < 4, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
-                    UPDATE schema_version SET version=4 WHERE singleton;
-                    ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=4);"),
+                (version != 0 && version < CACHE_LAYOUT, "ALTER TABLE schema_version DROP CONSTRAINT schema_version_version_check;
+                    UPDATE schema_version SET version=5 WHERE singleton;
+                    ALTER TABLE schema_version ADD CONSTRAINT schema_version_version_check CHECK (version=5);"),
             ];
             for (needed, sql) in scripts {
                 if needed {

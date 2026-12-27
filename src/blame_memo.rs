@@ -142,6 +142,7 @@ impl Profile {
             include_bytes!("blame_segments.rs").as_slice(),
             include_bytes!("blame_reconcile.rs").as_slice(),
             include_bytes!("blame_initial_warm.rs").as_slice(),
+            include_bytes!("blame_graph_warm.rs").as_slice(),
             include_bytes!("blame_lineage.rs").as_slice(),
             include_bytes!("blame_hot.rs").as_slice(),
             include_bytes!("blame_lineage_warm.rs").as_slice(),

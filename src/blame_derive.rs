@@ -29,9 +29,10 @@ fn encode_complete(
     blame: &CompleteBlame,
     control: &Control,
     budget: &CapacityBudget,
+    options: &BlameOptions,
 ) -> std::result::Result<CompletePorcelain, BlameError> {
     let timer = Timer::start(Metric::Stage(Stage::BlameEncode));
-    let result = Porcelain::encode_complete(blame, control, budget, super::MAX_OUTPUT as usize);
+    let result = Porcelain::encode_complete(blame, control, budget, options.output_limit());
     timer.finish(result.is_ok());
     result
 }
@@ -694,7 +695,7 @@ fn run_attempt(
                     statistics.elapsed = started.elapsed().saturating_sub(segment_stats.encode);
                     let encoded = match segment_body {
                         Some(body) => body,
-                        None => match encode_complete(&blame, control, budget) {
+                        None => match encode_complete(&blame, control, budget, options) {
                             Ok(body) => Some(body),
                             Err(BlameError::OutputTooLarge) => None,
                             Err(error) => return Err(error.into()),

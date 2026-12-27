@@ -129,6 +129,7 @@ fn container_limits_and_pressure_bound_parallelism() {
         bytes: 0,
         range_bytes: 0,
         adaptive: false,
+        graph: None,
         pause: Duration::ZERO,
     };
     assert!(limits.scale(3 << 30, 2000, 8).is_err());

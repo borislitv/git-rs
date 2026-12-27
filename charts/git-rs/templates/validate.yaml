@@ -24,6 +24,25 @@
 {{- end }}
 {{- end }}
 {{- with .Values.capacityLimits }}
+{{- if gt (int64 .blame_output_bytes) 268435456 }}
+{{- if not (and $.Values.haCache $.Values.haCache.serving) }}
+{{- fail "capacityLimits.blame_output_bytes above 256 MiB requires large-v1 serving" }}
+{{- end }}
+{{- if not $.Values.haCache.persistent }}
+{{- $chunks := div (add (int64 .blame_output_bytes) 4194303) 4194304 }}
+{{- if or (lt (int64 (default 1073741824 $.Values.haCache.namespaceBytes)) (add (int64 .blame_output_bytes) 65536)) (lt (int64 (default 10000 $.Values.haCache.namespaceRows)) (add (mul 6 $chunks) 8)) }}
+{{- fail "large blame_output_bytes requires quota for a full body, descriptor and read holds" }}
+{{- end }}
+{{- end }}
+{{- $cache := int64 (default 402653184 $.Values.haCache.memoryBytes) }}
+{{- if and $.Values.repositoryWarmer.enabled $.Values.repositoryWarmer.adaptive }}
+{{- $memory := include "git-rs.warmerBytes" $ | int64 }}
+{{- $cache = min $cache (div $memory 8) }}
+{{- end }}
+{{- if or (lt (sub $cache (div $cache 4)) (add 67108864 (int64 .blame_output_bytes))) (lt (int $.Values.haCache.readSeconds) (max 120 $.Values.operationSeconds)) }}
+{{- fail "large blame_output_bytes requires sufficient haCache.memoryBytes, warmer memory and haCache.readSeconds >= max(120, operationSeconds)" }}
+{{- end }}
+{{- end }}
 {{- $entries := int64 (default 600000 .bootstrap_objects) }}
 {{- if or (gt $entries (int64 (default 4000000 .pack_objects))) (gt (add 1072 (mul 36 $entries)) (int64 (default 134217728 .index_bytes))) }}
 {{- fail "capacityLimits.bootstrap_objects must fit pack_objects and the worst-case index_bytes" }}

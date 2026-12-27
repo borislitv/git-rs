@@ -17,7 +17,8 @@ use std::{
 };
 
 const MEDIA: &str = "application/vnd.git-rs.blame-groups-v1+gzip";
-const MAX: usize = 256 << 20;
+const DEFAULT_OUTPUT: usize = 256 << 20;
+const MAX_OUTPUT: usize = 2 << 30;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Default)]
@@ -108,6 +109,29 @@ fn config(name: &str) -> Result<String> {
         .map_err(|_| "invalid configuration")
 }
 
+fn number(
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+    error: &'static str,
+) -> Result<usize> {
+    // Let Git distinguish an absent setting from an empty or malformed one.
+    let bytes = line(&[
+        "config".as_ref(),
+        "--get".as_ref(),
+        "--default".as_ref(),
+        OsStr::new(&default.to_string()),
+        name.as_ref(),
+    ])?;
+    std::str::from_utf8(&bytes)
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (min..=max).contains(n))
+        .ok_or(error)
+}
+
 fn endpoint(raw: &str) -> Result<Url> {
     let bad = "expected a clean https://host/repo.git or https://host/ URL";
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) || raw.contains(['%', '@', '\\']) {
@@ -159,6 +183,8 @@ async fn request(
     commit: &str,
     path: &[u8],
     range: Option<(usize, usize)>,
+    limit: usize,
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
     let anonymous = url.scheme() == "http" && config("rblame.anonymous").as_deref() == Ok("true");
     let auth = if anonymous {
@@ -178,7 +204,7 @@ async fn request(
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(120))
+        .timeout(timeout)
         .build()
         .map_err(|_| "HTTP initialization failed")?;
     let mut get = client.get(url).header(header::ACCEPT, MEDIA);
@@ -204,7 +230,7 @@ async fn request(
     }
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "incomplete response")? {
-        if chunk.len() > MAX - data.len() {
+        if chunk.len() > limit - data.len() {
             return Err("oversized response");
         }
         data.extend_from_slice(&chunk);
@@ -212,9 +238,23 @@ async fn request(
     Ok(data)
 }
 
-fn remote(args: &[OsString]) -> Result<Vec<u8>> {
+fn remote(args: &[OsString]) -> Result<groups::Answer> {
     let options = Options::parse(args)?;
     let url = endpoint(&config("rblame.url").map_err(|_| "configure rblame.url in this clone")?)?;
+    let limit = number(
+        "rblame.maxOutputBytes",
+        DEFAULT_OUTPUT,
+        DEFAULT_OUTPUT,
+        MAX_OUTPUT,
+        "rblame.maxOutputBytes must be decimal bytes from 268435456 to 2147483648",
+    )?;
+    let timeout = number(
+        "rblame.timeoutSeconds",
+        120,
+        1,
+        3600,
+        "rblame.timeoutSeconds must be decimal seconds from 1 to 3600",
+    )?;
     let mut revision = options.revision.clone().unwrap_or_else(|| "HEAD".into());
     revision.push("^{commit}");
     let id = String::from_utf8(line(&[
@@ -256,8 +296,15 @@ fn remote(args: &[OsString]) -> Result<Vec<u8>> {
         .enable_all()
         .build()
         .map_err(|_| "runtime unavailable")?
-        .block_on(request(url, &id, &path, options.range))?;
-    groups::render(&wire, &blob, &id, &path, &options)
+        .block_on(request(
+            url,
+            &id,
+            &path,
+            options.range,
+            limit,
+            Duration::from_secs(timeout as u64),
+        ))?;
+    groups::prepare(&wire, blob, &id, &path, &options, limit)
 }
 
 fn main() -> io::Result<()> {
@@ -269,7 +316,10 @@ fn main() -> io::Result<()> {
     }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!(
-            "git rblame [--require-server] [--line-porcelain] [-L START,END] [REV] [--] FILE\nSet git config --local rblame.url https://host/repo.git to enable server assistance."
+            "git rblame [--require-server] [--line-porcelain] [-L START,END] [REV] [--] FILE\n\
+             Set git config --local rblame.url https://host/repo.git to enable server assistance.\n\
+             rblame.maxOutputBytes: decimal bytes from {DEFAULT_OUTPUT} (default) to {MAX_OUTPUT}.\n\
+             rblame.timeoutSeconds: 1 to 3600 seconds (default 120)."
         );
         return Ok(());
     }
@@ -278,7 +328,11 @@ fn main() -> io::Result<()> {
         args = &args[1..];
     }
     match remote(args) {
-        Ok(bytes) => io::stdout().lock().write_all(&bytes),
+        Ok(answer) => {
+            let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+            answer.write_to(&mut out)?;
+            out.flush()
+        }
         Err(reason) if strict => {
             eprintln!("git-rblame: {reason}");
             std::process::exit(1)

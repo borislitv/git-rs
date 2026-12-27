@@ -21,6 +21,14 @@ CREATE TABLE IF NOT EXISTS git_rs.warm_reader_holds (
     branch bytea NOT NULL,
     path bytea NOT NULL
 );
+-- Only negative slots carry immutable queue and head coordinates. No FK
+-- to the queue: losing a turn revokes authority, never the storage fence.
+ALTER TABLE git_rs.warm_reader_holds
+    ADD COLUMN IF NOT EXISTS claim uuid,
+    ADD COLUMN IF NOT EXISTS delivery uuid,
+    ADD COLUMN IF NOT EXISTS generation bigint,
+    ADD COLUMN IF NOT EXISTS storage_epoch bigint,
+    ADD COLUMN IF NOT EXISTS tip bytea;
 CREATE INDEX IF NOT EXISTS warm_reader_holds_target ON git_rs.warm_reader_holds(worker,slot);
 REVOKE ALL ON git_rs.warm_targets, git_rs.warm_reader_holds FROM PUBLIC;
 
@@ -43,6 +51,24 @@ WHERE w.worker=session_user AND w.principal <> 'anonymous:'
     AND EXISTS (SELECT FROM git_rs.permissions p WHERE p.repo_id=r.id AND p.principal=w.principal);
 REVOKE ALL ON git_rs.warm_repository_heads FROM PUBLIC;
 
+-- repositories.generation is the transactional event sequence. A push already
+-- advances it with refs. Independent consumers track their own acknowledged
+-- generation. No trigger, cache connection, or notification on the push path.
+CREATE TABLE IF NOT EXISTS git_rs.warm_progress (
+    worker name NOT NULL REFERENCES git_rs.warm_repositories(worker) ON DELETE CASCADE,
+    repo_id uuid NOT NULL REFERENCES git_rs.repositories(id) ON DELETE CASCADE,
+    observed bigint NOT NULL,
+    principal text NOT NULL,
+    due timestamptz NOT NULL,
+    claim uuid,
+    lease_until timestamptz NOT NULL,
+    PRIMARY KEY (worker,repo_id)
+);
+-- The worker supplies the claim token and can reuse it. A new delivery
+-- must not revive holds from an earlier turn, even at the same generation.
+ALTER TABLE git_rs.warm_progress ADD COLUMN IF NOT EXISTS delivery uuid;
+REVOKE ALL ON git_rs.warm_progress FROM PUBLIC;
+
 CREATE OR REPLACE VIEW git_rs.warm_live_scope AS
 SELECT l.id, l.repo_id, r.generation, r.storage_epoch, h.principal, h.branch, h.path, f.oid
 FROM git_rs.warm_reader_holds h
@@ -58,7 +84,18 @@ SELECT l.id,l.repo_id,s.generation,s.storage_epoch,h.principal,h.branch,h.path,s
 FROM git_rs.warm_reader_holds h
 JOIN git_rs.repository_leases l ON l.id=h.lease_id
 JOIN git_rs.warm_repository_heads s ON s.repo_id=l.repo_id AND s.branch=h.branch AND s.principal=h.principal
-WHERE h.slot=0 AND h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp();
+WHERE h.slot=0 AND h.worker=session_user AND NOT l.exclusive AND l.expires_at>clock_timestamp()
+UNION ALL
+SELECT l.id,l.repo_id,s.generation,s.storage_epoch,h.principal,h.branch,h.path,s.oid
+FROM git_rs.warm_reader_holds h
+JOIN git_rs.repository_leases l ON l.id=h.lease_id
+JOIN git_rs.warm_repository_heads s ON s.repo_id=l.repo_id AND s.branch=h.branch AND s.principal=h.principal
+    AND s.generation=h.generation AND s.storage_epoch=h.storage_epoch AND s.oid=h.tip
+JOIN git_rs.warm_repositories w ON w.worker=h.worker AND w.slug<>'*'
+JOIN git_rs.warm_progress p ON p.worker=h.worker AND p.repo_id=l.repo_id AND p.principal=h.principal
+    AND p.observed=h.generation AND p.claim=h.claim AND p.delivery=h.delivery
+WHERE h.slot BETWEEN -64 AND -1 AND h.worker=session_user AND NOT l.exclusive
+    AND l.expires_at>clock_timestamp() AND p.lease_until>clock_timestamp();
 REVOKE ALL ON git_rs.warm_live_scope FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION git_rs.warm_slots() RETURNS SETOF integer
@@ -91,7 +128,8 @@ BEGIN
     ) THEN RETURN NULL; END IF;
     INSERT INTO git_rs.repository_leases(id,repo_id,exclusive,expires_at)
     VALUES (p_lease,locked,false,clock_timestamp()+make_interval(secs=>p_seconds));
-    INSERT INTO git_rs.warm_reader_holds VALUES (p_lease,session_user,p_slot,target.principal,target.branch,target.path);
+    INSERT INTO git_rs.warm_reader_holds(lease_id,worker,slot,principal,branch,path)
+    VALUES (p_lease,session_user,p_slot,target.principal,target.branch,target.path);
     RETURN locked;
 END;
 $$;
@@ -174,26 +212,12 @@ BEGIN
        OR EXISTS (SELECT FROM git_rs.warm_reader_holds h JOIN git_rs.repository_leases l ON l.id=h.lease_id
             WHERE h.worker=session_user AND h.slot=0 AND l.repo_id=p_repo AND l.expires_at>clock_timestamp()) THEN RETURN NULL; END IF;
     INSERT INTO git_rs.repository_leases VALUES (p_lease,p_repo,false,clock_timestamp()+make_interval(secs=>p_seconds));
-    INSERT INTO git_rs.warm_reader_holds VALUES (p_lease,session_user,0,p_principal,p_branch,p_path);
+    INSERT INTO git_rs.warm_reader_holds(lease_id,worker,slot,principal,branch,path)
+    VALUES (p_lease,session_user,0,p_principal,p_branch,p_path);
     RETURN p_repo;
 END;
 $$;
 REVOKE ALL ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer) FROM PUBLIC;
-
--- repositories.generation is the transactional event sequence. A push already
--- advances it with refs. Independent consumers track their own acknowledged
--- generation. No trigger, cache connection, or notification on the push path.
-CREATE TABLE IF NOT EXISTS git_rs.warm_progress (
-    worker name NOT NULL REFERENCES git_rs.warm_repositories(worker) ON DELETE CASCADE,
-    repo_id uuid NOT NULL REFERENCES git_rs.repositories(id) ON DELETE CASCADE,
-    observed bigint NOT NULL,
-    principal text NOT NULL,
-    due timestamptz NOT NULL,
-    claim uuid,
-    lease_until timestamptz NOT NULL,
-    PRIMARY KEY (worker,repo_id)
-);
-REVOKE ALL ON git_rs.warm_progress FROM PUBLIC;
 
 CREATE OR REPLACE VIEW git_rs.warm_due AS
 SELECT DISTINCT s.repo_id,s.generation,s.principal,
@@ -224,12 +248,12 @@ BEGIN
     WHERE p.claim IS NULL AND p.due>EXCLUDED.due;
 
     FOR item IN SELECT * FROM git_rs.warm_due ORDER BY due,repo_id LIMIT 128 LOOP
-        INSERT INTO git_rs.warm_progress AS p(worker,repo_id,observed,principal,due,claim,lease_until)
+        INSERT INTO git_rs.warm_progress AS p(worker,repo_id,observed,principal,due,claim,lease_until,delivery)
         VALUES(session_user,item.repo_id,item.generation,item.principal,clock_timestamp(),p_token,
-               clock_timestamp()+interval '330 seconds')
+               clock_timestamp()+interval '330 seconds',gen_random_uuid())
         ON CONFLICT(worker,repo_id) DO UPDATE
         SET observed=EXCLUDED.observed,principal=EXCLUDED.principal,claim=EXCLUDED.claim,
-            lease_until=EXCLUDED.lease_until,due=EXCLUDED.due
+            lease_until=EXCLUDED.lease_until,due=EXCLUDED.due,delivery=EXCLUDED.delivery
         WHERE (p.claim IS NULL OR p.lease_until<=clock_timestamp())
           AND (p.observed<>EXCLUDED.observed OR p.principal<>EXCLUDED.principal OR p.due<=clock_timestamp())
         RETURNING repo_id INTO result;
@@ -243,14 +267,61 @@ $$;
 -- remain separate, repository-local and subject to live ACL verification.
 CREATE OR REPLACE FUNCTION git_rs.warm_renew(p_repo uuid,p_token uuid) RETURNS boolean
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-    WITH updated AS (
+    -- A row-lock wait can outlive the delivery. Test the DB clock after
+    -- obtaining the lock, not just while searching for the row to update.
+    WITH locked AS MATERIALIZED (
+        SELECT worker,repo_id,lease_until FROM git_rs.warm_progress
+        WHERE worker=session_user AND repo_id=p_repo AND claim=p_token FOR NO KEY UPDATE
+    ), updated AS (
         UPDATE git_rs.warm_progress p SET lease_until=clock_timestamp()+interval '330 seconds'
-        WHERE p.worker=session_user AND p.repo_id=p_repo AND p.claim=p_token AND p.lease_until>clock_timestamp()
+        FROM locked q
+        WHERE p.worker=q.worker AND p.repo_id=q.repo_id AND p.claim=p_token AND q.lease_until>clock_timestamp()
           AND EXISTS (SELECT FROM git_rs.warm_repository_heads h WHERE h.repo_id=p.repo_id
                       AND h.generation=p.observed AND h.principal=p.principal)
         RETURNING 1
     ) SELECT EXISTS (SELECT FROM updated);
 $$;
+
+-- Short, overlapping reads for a single-repository queue consumer. Slot zero
+-- remains the census hold; positive slots are configured paths only.
+CREATE OR REPLACE FUNCTION git_rs.warm_acquire_lane(p_repo uuid,p_principal text,p_epoch bigint,
+    p_branch bytea,p_tip bytea,p_path bytea,p_token uuid,p_lane integer,p_lease uuid,p_seconds integer)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE turn uuid; observed_generation bigint;
+BEGIN
+    IF p_lease IS NULL OR p_seconds IS NULL OR p_seconds NOT BETWEEN 30 AND 330
+       OR p_lane IS NULL OR p_lane NOT BETWEEN 1 AND 64
+       OR p_path IS NULL OR octet_length(p_path) NOT BETWEEN 1 AND 4096 THEN
+        RAISE EXCEPTION 'invalid warm lane hold';
+    END IF;
+    -- Share the repository lock with other lanes but never wait behind
+    -- maintenance or publication. Serialize admission on the exact queue row
+    -- before testing occupancy, including leases from a previous delivery.
+    SELECT p.delivery,p.observed INTO turn,observed_generation
+    FROM git_rs.repositories r
+    JOIN git_rs.warm_repositories w ON w.worker=session_user AND w.slug=r.slug AND w.slug<>'*'
+    JOIN git_rs.warm_progress p ON p.worker=w.worker AND p.repo_id=r.id AND p.principal=w.principal
+    JOIN git_rs.warm_repository_heads s ON s.repo_id=r.id AND s.principal=p.principal
+    WHERE r.id=p_repo AND w.principal=p_principal AND r.storage_epoch=p_epoch
+      AND s.branch=p_branch AND s.oid=p_tip AND p.observed=r.generation
+      AND p.claim=p_token AND p.delivery IS NOT NULL AND p.lease_until>clock_timestamp()
+    FOR SHARE OF r,w SKIP LOCKED FOR NO KEY UPDATE OF p;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF EXISTS (SELECT FROM git_rs.repository_leases WHERE repo_id=p_repo AND exclusive AND expires_at>clock_timestamp())
+       OR EXISTS (SELECT FROM git_rs.warm_reader_holds h JOIN git_rs.repository_leases l ON l.id=h.lease_id
+            WHERE h.worker=session_user AND h.slot=-p_lane AND l.repo_id=p_repo AND l.expires_at>clock_timestamp())
+       THEN RETURN NULL; END IF;
+    IF NOT git_rs.warm_renew(p_repo,p_token) THEN RETURN NULL; END IF;
+    INSERT INTO git_rs.repository_leases(id,repo_id,exclusive,expires_at)
+    VALUES (p_lease,p_repo,false,clock_timestamp()+make_interval(secs=>p_seconds));
+    INSERT INTO git_rs.warm_reader_holds(lease_id,worker,slot,principal,branch,path,
+        claim,delivery,generation,storage_epoch,tip)
+    VALUES (p_lease,session_user,-p_lane,p_principal,p_branch,p_path,
+        p_token,turn,observed_generation,p_epoch,p_tip);
+    RETURN p_repo;
+END;
+$$;
+REVOKE ALL ON FUNCTION git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION git_rs.warm_finish(p_repo uuid,p_token uuid,p_delay integer) RETURNS boolean
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

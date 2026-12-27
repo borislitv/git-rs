@@ -301,6 +301,7 @@ impl Blame {
         config: CacheConfig,
         key_file: &Path,
     ) -> Result<Self> {
+        self.resources.check_signed_cache(&config)?;
         let writer = batch::WriterProof::load(&config, key_file)?;
         self.cache = Some(DerivedCache::open(config)?);
         self.writer = Some(writer);
@@ -308,6 +309,7 @@ impl Blame {
     }
     /// Explicit in-process configuration/test counterpart; never an HTTP API.
     pub fn with_authenticated_cache_key(mut self, config: CacheConfig, key: &[u8]) -> Result<Self> {
+        self.resources.check_signed_cache(&config)?;
         let writer = batch::WriterProof::from_key(&config, key)?;
         self.cache = Some(DerivedCache::open(config)?);
         self.writer = Some(writer);
@@ -331,10 +333,11 @@ impl Blame {
     /// fixture measures core work rather than a ready final response.
     #[doc(hidden)]
     pub fn with_test_options(mut self, options: BlameOptions, reuse: bool) -> Self {
-        // Fixture tuning must not change the service's admitted history policy.
+        // Fixture tuning cannot change the service's history or output bounds.
         self.options = options
             .with_commit_limit(self.options.read_limits().max_graph_objects)
-            .expect("validated service commit limit");
+            .and_then(|o| o.with_output_limit(self.options.output_limit()))
+            .expect("validated service limits");
         self.reuse = reuse;
         self.body_lookup = false;
         self
@@ -624,8 +627,9 @@ const LARGE_BODY_READ_TIME: Duration = Duration::from_secs(24);
 
 fn body_stage_time(bytes: u64) -> Duration {
     // 4 MiB units; budget serial PUT + verified GET + PG pin round trips.
-    // The 64-chunk wire format is unchanged: no more than 34 seconds.
-    BODY_PROBE_TIME + Duration::from_millis(500 * bytes.div_ceil(MAX_CHUNK_BYTES as u64).min(64))
+    // Default-size bodies retain their 34s ceiling. A larger opted-in
+    // transaction is still bounded by the job, source and build deadlines.
+    BODY_PROBE_TIME + Duration::from_millis(500 * bytes.div_ceil(MAX_CHUNK_BYTES as u64))
 }
 
 /// Renew the *same* build through staging, root CAS and unknown-commit
@@ -696,8 +700,8 @@ fn publish_body(
 ) -> Result<bool> {
     observe(observer, Phase::Staging, control)?;
     ProducerVersion::verified()?;
-    let artifacts = BlameArtifacts::new(cache);
-    let mut chunks = Vec::with_capacity(64);
+    let artifacts = BlameArtifacts::new(cache).with_body_limit(body.len() as usize);
+    let mut chunks = Vec::with_capacity((body.len() as usize).div_ceil(MAX_CHUNK_BYTES));
     let mut buffer = budget.buffer(MAX_CHUNK_BYTES)?;
     for mut bytes in body.chunks() {
         while !bytes.is_empty() {

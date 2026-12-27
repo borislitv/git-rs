@@ -293,6 +293,38 @@ def repository_ha_contracts(helm, reject):
         assert not {"GIT_RS_WARM_INITIAL_LANES", "GIT_RS_WARM_INITIAL_RANGE_MIB"} & sizes.keys()
         assert resource(scaled, "Job") == job
         assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
+        graph = root_values | {
+            "repositoryWarmer": {"adaptive": True, "repository": "/", "graphSeconds": 86400, "graphLanes": 32,
+                                 "jobSeconds": 240,
+                                 "resources": {"limits": {"memory": "24Gi"}}},
+            "capacityLimits": {"blame_output_bytes": 2147483648},
+            "haCache": {"memoryBytes": 3221225472, "readSeconds": 120},
+        }
+        large = render(helm, graph, file=values, chart=package, release="git-rs")
+        for name in ("git-rs", "git-rs-warmer"):
+            target = resource(large, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+            bindings = {e["name"]: e.get("value") for e in target["env"]}
+            assert bindings["GIT_RS_CACHE_MEMORY_BYTES"] == "3221225472"
+            assert bindings["GIT_RS_CACHE_READ_SECONDS"] == "120"
+            assert json.loads(bindings["GIT_RS_CAPACITY_LIMITS"])["blame_output_bytes"] == 2147483648
+            if name == "git-rs-warmer":
+                assert bindings["GIT_RS_WARM_GRAPH_SECONDS"] == "86400"
+                assert bindings["GIT_RS_WARM_GRAPH_LANES"] == "32"
+                assert bindings["GIT_RS_WARM_JOB_SECONDS"] == "240"
+            else:
+                assert "GIT_RS_WARM_GRAPH_SECONDS" not in bindings
+        reject(graph | {"repositoryWarmer": graph["repositoryWarmer"] | {"resources": {"limits": {"memory": "16Gi"}}}},
+               file=values, chart=package, release="git-rs", error="sufficient haCache.memoryBytes")
+        reject(graph | {"operationSeconds": 300}, file=values, chart=package, release="git-rs",
+               error="haCache.readSeconds")
+        reject(graph | {"haCache": {"memoryBytes": 2147483648, "readSeconds": 120}},
+               file=values, chart=package, release="git-rs", error="sufficient haCache.memoryBytes")
+        bounded = graph | {"repositoryWarmer": root_values["repositoryWarmer"]}
+        for quota in ({"namespaceBytes": 2147483648}, {"namespaceBytes": 4294967296, "namespaceRows": 3000}):
+            reject(bounded | {"haCache": graph["haCache"] | {"persistent": False} | quota},
+                   file=values, chart=package, release="git-rs", error="requires quota")
+        reject(graph | {"repositoryWarmer": autosized | {"graphSeconds": 3600}},
+               file=values, chart=package, release="git-rs", error="single-repository")
         reject(root_values | {"repositoryWarmer": discovery | {"replicas": 2}}, file=values,
                chart=package, release="git-rs", error="multiple repository warmers require adaptive mode")
         reject({"repositoryWarmer": {"allReadable": True}}, file=values, chart=package,
@@ -718,6 +750,13 @@ def main():
         ({"capacityLimits": {"upload_job_bytes": 2147483648}}, "large-v1 serving"),
         ({"capacityLimits": {"object_bytes": 536870912}}, "exceeds decode_bytes"),
         ({"capacityLimits": {"pack_objects": 64000001}}, "pack_objects"),
+        ({"capacityLimits": {"blame_output_bytes": 2147483649}}, "blame_output_bytes"),
+        ({"capacityLimits": {"blame_output_bytes": 536870912}}, "large-v1 serving"),
+        ({"repositoryWarmer": {"graphSeconds": 86401}}, "graphSeconds"),
+        ({"repositoryWarmer": {"graphSeconds": 1}}, "graphSeconds"),
+        ({"repositoryWarmer": {"jobSeconds": 301}}, "jobSeconds"),
+        ({"repositoryWarmer": {"graphLanes": 33}}, "graphLanes"),
+        ({"repositoryWarmer": {"graphLanes": 2}}, "requires graphSeconds"),
         ({"packThreads": 0}, "packThreads"),
         ({"packThreads": 5}, "packThreads"),
         ({"packThreads": "auto"}, "packThreads"),

@@ -5,7 +5,7 @@ server. Linux amd64 builds target Ubuntu 24.04 with OpenSSL 3. Native Git must
 be on `PATH`. Download `SHA256SUMS` and the matching archive to a clean directory:
 
 ```sh
-version=0.1.14
+version=0.1.15
 archive=git-rblame-$version-linux-amd64.tar.gz
 gh release download "v$version" -R borislitv/git-rs -p "$archive" -p SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
@@ -43,6 +43,14 @@ git -C "$(git rev-parse --show-toplevel)" rblame --require-server HEAD -- src/li
 ```
 
 `git blame` itself stays local.
+
+For a server configured for larger annotations, raise the client limit explicitly:
+`git -c rblame.maxOutputBytes=2147483648 rblame --require-server --line-porcelain HEAD -- path`.
+Use decimal bytes from 268435456 (default) through 2147483648. The limit applies
+separately to the compressed response, decoded headers and rendered selection.
+Set `rblame.timeoutSeconds` to allow a longer server request (1–3600 seconds,
+default 120). The client validates the whole response and the rendered size
+before writing the first byte.
 
 If the file has uncommitted changes and no explicit revision was given, Git
 handles the working tree locally. Unsupported options, missing credentials,

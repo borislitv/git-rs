@@ -5,9 +5,9 @@ REVOKE ALL ON SCHEMA git_rs_cache FROM PUBLIC;
 SET LOCAL search_path = git_rs_cache, pg_catalog;
 CREATE TABLE schema_version (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    version integer NOT NULL CHECK (version = 4)
+    version integer NOT NULL CHECK (version = 5)
 );
-INSERT INTO schema_version VALUES (true, 4);
+INSERT INTO schema_version VALUES (true, 5);
 
 CREATE TABLE namespaces (
     id uuid PRIMARY KEY,

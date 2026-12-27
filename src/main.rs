@@ -432,13 +432,27 @@ fn serve(args: &[String]) -> Result<()> {
         receive,
         jobs_budget,
     )?;
+    let seconds = operation_seconds()?;
     if let Some(key_file) = std::env::var_os("GIT_RS_BLAME_CHECKPOINT_KEY_FILE") {
         let config = git_rs::derived_cache::CacheConfig::from_env()?;
+        // A root read hold covers loading and response consumption, including
+        // a slow receiver. A cache probe must not shorten the response window.
+        if resources.output_limit() > git_rs::blame::MAX_OUTPUT as usize
+            && (config.read_seconds as u64) < seconds
+        {
+            return Err(invalid(
+                "large blame output requires GIT_RS_CACHE_READ_SECONDS >= GIT_RS_OPERATION_SECONDS",
+            ));
+        }
         blame = blame.with_authenticated_cache(config, Path::new(&key_file))?;
     } else if std::env::var_os("GIT_RS_CACHE_NAMESPACE").is_some() {
         // The cache is optional. Invalid/unavailable cache configuration must not
         // remove the independently bounded local derivation path.
-        if let Ok(cache) = git_rs::derived_cache::DerivedCache::from_env() {
+        if let Ok(config) = git_rs::derived_cache::CacheConfig::from_env()
+            && (resources.output_limit() <= git_rs::blame::MAX_OUTPUT as usize
+                || config.read_seconds as u64 >= seconds)
+            && let Ok(cache) = git_rs::derived_cache::DerivedCache::open(config)
+        {
             blame = blame.with_cache(cache);
         }
     }
@@ -524,7 +538,7 @@ fn serve(args: &[String]) -> Result<()> {
             cache_bytes,
             resources == git_rs::blame::ResourceProfile::LargeV1,
         )),
-        operation_seconds: operation_seconds()?,
+        operation_seconds: seconds,
     });
     // Keep startup configuration failures on the bounded CLI diagnostic path;
     // service diagnostics intentionally emit only closed runtime events.

@@ -129,7 +129,7 @@ and history rewrites still retain index entries for their published packs.
 
 `derived_cache` is connected to complete blame bodies and, with an explicit signing
 key, authenticates both complete-body descriptors and completed-work checkpoints.
-`cache-migrate` installs layout 4 or upgrades an existing cache from layouts 1–3
+`cache-migrate` installs layout 5 or upgrades an existing cache from layouts 1–4
 in one transaction. It uses its own bounded pool; source `migrate` is independent.
 See [operations](../OPERATIONS.md#cache-schema-upgrade-and-rollback) for index-build
 locks, namespace ownership and rollback.

@@ -45,7 +45,7 @@ establish latency for other histories. See [benchmark methodology](benchmarking.
 
 The complete body is buffered before success headers are sent. A failed, cancelled or oversized
 worker cannot publish a partial successful annotation. A single query may annotate a blob up to
-128 MiB and produce up to 256 MiB of output. These are payload limits, not total-RSS bounds:
+128 MiB and produce up to 256 MiB of output by default. These are payload limits, not total-RSS bounds:
 allocation capacity, source ranges, caches and snapshot metadata need additional
 memory allowances. Serving does not create a bare repository or scratch pack bridge.
 
@@ -103,7 +103,7 @@ Tokio threads or create nested pack workers. It is not a memory/CPU isolation me
 Choose it against the pod's aggregate CPU/memory limits and shared capacity
 accounting, not the host core count. An individual source pack may be at most
 12 GiB, accessed in bounded immutable ranges rather than one allocation. Each
-query may buffer up to 256 MiB of output, in addition to its working set.
+query may buffer up to its configured output limit, in addition to its working set.
 Completed response buffers can coexist
 until their ordinary request admissions finish. Defaults deliberately preserve the old
 resource envelope; do not multiply large-worker budgets without aggregate headroom.
@@ -114,7 +114,7 @@ resource envelope; do not multiply large-worker budgets without aggregate headro
 | 400 | Malformed immutable target, query or path |
 | 401 | Missing or invalid HTTP credentials |
 | 404 | Missing/non-commit/unreachable object, missing path or non-blob path |
-| 413 | Uncompressed blob exceeds 128 MiB or annotation exceeds 256 MiB |
+| 413 | Uncompressed blob exceeds 128 MiB or annotation exceeds the configured output limit |
 | 500 | Repository authorization/dependency/worker failure |
 | 503 | Transport admitted the connection, but the blame scheduler is busy |
 
@@ -259,8 +259,9 @@ reserves a second worker solely for push. Neither foreground blame nor warming
 can borrow that slot. See [serving memory sizing](../OPERATIONS.md).
 Generic CPU admission remains 1 GiB. Receive/upload/history/backup/maintenance
 source adapters retain their existing decoder and read defaults; the selector is
-not read by admin CLI constructors. Object size (128 MiB), complete porcelain
-body size (256 MiB), metadata-header, graph, delta-depth and operation deadlines
+not read by admin CLI constructors. [Catalog capacity](../OPERATIONS.md#catalog-capacity)
+can separately raise the large-v1 history and complete porcelain output limits.
+Object size (128 MiB), metadata-header, delta-depth and operation deadlines
 are unchanged. The decoder quota is charged inside the live job budget, not on
 top of it. Optional WorkSet bounds remain 1 MiB per object and 16 MiB per batch.
 

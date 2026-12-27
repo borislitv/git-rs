@@ -19,6 +19,21 @@ fn cancellation_is_shared_but_request_local() {
 }
 
 #[test]
+fn scoped_io_shares_cancellation_and_cannot_extend_authority() {
+    let end = Instant::now() + Duration::from_secs(30);
+    let request = Control::new(end);
+    let read = request.bounded_by(end + Duration::from_secs(10));
+    assert_eq!(read.deadline(), end);
+    request.cancel();
+    assert_eq!(read.check(), Err(StopReason::Cancelled));
+
+    let request = Control::new(end);
+    let expired = request.bounded_by(Instant::now());
+    assert_eq!(expired.check(), Err(StopReason::Deadline));
+    assert_eq!(request.check(), Err(StopReason::Cancelled));
+}
+
+#[test]
 fn expired_deadline_sets_the_library_flag() {
     let control = Control::new(Instant::now());
     assert_eq!(control.remaining(), Duration::ZERO);

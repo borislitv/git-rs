@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Instant};
 
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CHUNKS: usize = 64;
+pub const MAX_COMPLETE_BODY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const HEADER: &[u8] = b"git-rs-complete-artifact\0\x01";
 const BODY_AUTH: &[u8] = b"git-rs-body-auth\0\x01";
 
@@ -23,6 +23,19 @@ pub enum ArtifactKind {
     CompleteCheckpoint,
 }
 impl ArtifactKind {
+    fn limits(self, body_limit: usize) -> (usize, usize) {
+        let bytes = match self {
+            Self::CompleteBody => body_limit,
+            Self::CompleteMappingBatch | Self::CompleteCheckpoint => MAX_BODY_BYTES,
+        };
+        let envelope = if bytes > MAX_BODY_BYTES {
+            MAX_COMPLETE_BODY_BYTES
+        } else {
+            MAX_BODY_BYTES
+        };
+        (bytes, envelope / MAX_CHUNK_BYTES)
+    }
+
     fn code(self) -> i32 {
         match self {
             Self::CompleteBody => 1,
@@ -61,6 +74,7 @@ impl StagedChunk {
 
 pub struct BlameArtifacts {
     cache: DerivedCache,
+    body_limit: usize,
 }
 
 /// Exact immutable root identity, not a progress counter or source authority.
@@ -112,7 +126,7 @@ impl CompleteCheckpoint {
 /// All children are verified before this owner exists. This does not allocate a
 /// second concatenated Vec; backing capacity remains charged until the last owner.
 /// The cache's RAM limit may reject a large body: callers use their bounded local
-/// result instead. Increasing the 256 MiB format limit does not increase RAM budget.
+/// result instead. Increasing the body limit does not increase the RAM budget.
 pub struct CompleteArtifact {
     root: Payload,
     chunks: Vec<Payload>,
@@ -153,7 +167,15 @@ impl BlameArtifacts {
     pub fn new(cache: &DerivedCache) -> Self {
         Self {
             cache: cache.clone(),
+            body_limit: MAX_BODY_BYTES,
         }
+    }
+
+    /// Opt in to a different complete-body envelope for staging, publication and
+    /// reads. Mapping batches and checkpoints always retain their original bounds.
+    pub fn with_body_limit(mut self, bytes: usize) -> Self {
+        self.body_limit = bytes.min(MAX_COMPLETE_BODY_BYTES);
+        self
     }
 
     /// Cache errors/pending claims are optional; callers retain their own complete
@@ -199,15 +221,31 @@ impl BlameArtifacts {
         })?;
         let id = payload.identity().expect("verified chunk hold").to_owned();
         let c = &self.cache.inner.config;
+        let sql = if self.body_limit > MAX_BODY_BYTES {
+            "SELECT git_rs_cache.pin_build_chunk($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6::text::uuid,$7,$8,true)"
+        } else {
+            "SELECT git_rs_cache.pin_build_chunk($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6::text::uuid,$7,$8)"
+        };
         let rows = self.cache.inner.pg.query(
-            "SELECT git_rs_cache.pin_build_chunk($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6::text::uuid,$7,$8)",
-            &[&c.namespace, &c.owner, &&build.key.hash[..], &build.token, &build.generation,
-                &id, &&digest[..], &(bytes.len() as i64)], 1, 64)?;
+            sql,
+            &[
+                &c.namespace,
+                &c.owner,
+                &&build.key.hash[..],
+                &build.token,
+                &build.generation,
+                &id,
+                &&digest[..],
+                &(bytes.len() as i64),
+            ],
+            1,
+            64,
+        )?;
         if !rows[0].try_get::<_, bool>(0)? {
             return Ok(None);
         }
         // The durable build pin replaces this transient per-chunk read hold.
-        // Batched owners must not accumulate 64 synchronous cleanup round trips
+        // Batched owners must not accumulate synchronous cleanup round trips
         // when their final consumer is cancelled or the cache is unavailable.
         drop(payload.hold.take());
         Ok(Some(StagedChunk {
@@ -219,8 +257,7 @@ impl BlameArtifacts {
     }
 
     /// One atomic ready descriptor, after every complete child is verified. Flat
-    /// manifests have at most 64 children; at 4 MiB each this covers 256 MiB without
-    /// unbounded graph traversal or recursively trusted manifest structures.
+    /// manifests allow 64 children by default or 512 for opted-in complete bodies.
     /// Requires the caller's bounded Operation, as stage_chunk does.
     pub fn publish(
         &self,
@@ -253,7 +290,7 @@ impl BlameArtifacts {
         process::remaining()?;
         build.check_cache(&self.cache)?;
         build.check_authority()?;
-        let mut bytes = encode(build, kind, chunks)?;
+        let mut bytes = encode(build, kind, chunks, self.body_limit)?;
         if let Some(sign) = sign {
             let tag = sign(&build.key, &bytes)?;
             bytes.extend_from_slice(BODY_AUTH);
@@ -296,7 +333,12 @@ impl BlameArtifacts {
         }) {
             return Err(invalid("checkpoint version belongs to another scope"));
         }
-        let bytes = encode(build, ArtifactKind::CompleteCheckpoint, chunks)?;
+        let bytes = encode(
+            build,
+            ArtifactKind::CompleteCheckpoint,
+            chunks,
+            self.body_limit,
+        )?;
         let Some(claim) = build.claim_checkpoint(
             &self.cache,
             expected.map(|version| (version.payload.as_str(), version.digest.as_slice())),
@@ -409,7 +451,7 @@ impl BlameArtifacts {
             return Ok(None);
         }
         let load = || -> Result<CompleteArtifact> {
-            let specs = root.with_bytes(|bytes| {
+            let descriptor = root.with_bytes(|bytes| {
                 let (manifest, tag) = manifest_bytes(bytes, kind)
                     .map_err(|_| corrupt("invalid complete-artifact manifest"))?;
                 if let Some(verify) = verify {
@@ -430,16 +472,24 @@ impl BlameArtifacts {
                         }
                     })?;
                 }
-                decode(manifest, kind).map_err(|_| corrupt("invalid complete-artifact descriptor"))
+                decode(manifest).map_err(|_| corrupt("invalid complete-artifact descriptor"))
             })?;
+            let (limit, count) = kind.limits(self.body_limit);
+            // A smaller reader must not invalidate another reader's valid root.
+            // Every logical child remains resident until the last consumer drops.
+            if descriptor.total > limit.min(self.cache.inner.config.memory_bytes)
+                || descriptor.specs.len() > count
+            {
+                return Err(invalid("complete artifact exceeds local limits"));
+            }
+            let Descriptor { specs, total } = descriptor;
             let mut chunks = Vec::with_capacity(specs.len());
-            let mut total = 0;
             let root_hold = root
                 .hold
                 .as_ref()
                 .ok_or_else(|| invalid("manifest has no read hold"))?;
             let c = &self.cache.inner.config;
-            let expected_total = specs.iter().map(|(size, _)| *size as i64).sum::<i64>();
+            let expected_total = total as i64;
             let rows = self.cache.inner.pg.query(
                 "SELECT git_rs_cache.check_manifest($1::text::uuid,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5,$6,$7)",
                 &[&c.namespace, &c.owner, &root_hold.payload, &root_hold.reader, &kind.code(), &(specs.len() as i32), &expected_total], 1, 64)?;
@@ -487,7 +537,6 @@ impl BlameArtifacts {
                 // if the root retires mid-read. Keep one hold for the complete
                 // result, not a destructor performing SQL for every chunk.
                 drop(chunk.hold.take());
-                total += *size;
                 chunks.push(chunk);
             }
             root.with_bytes(|_| Ok(()))?;
@@ -520,11 +569,19 @@ impl BlameArtifacts {
     }
 }
 
-fn encode(build: &BuildLease, kind: ArtifactKind, chunks: &[StagedChunk]) -> Result<Vec<u8>> {
-    if chunks.len() > MAX_CHUNKS {
+fn encode(
+    build: &BuildLease,
+    kind: ArtifactKind,
+    chunks: &[StagedChunk],
+    body_limit: usize,
+) -> Result<Vec<u8>> {
+    let (limit, count) = kind.limits(body_limit);
+    if chunks.len() > count {
         return Err(invalid("complete-artifact chunk count exceeded"));
     }
-    let mut bytes = HEADER.to_vec();
+    let capacity = HEADER.len() + 5 + chunks.len() * 36 + BODY_AUTH.len() + 32;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(HEADER);
     bytes.push(kind.code() as u8);
     bytes.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
     let mut size = 0usize;
@@ -532,17 +589,15 @@ fn encode(build: &BuildLease, kind: ArtifactKind, chunks: &[StagedChunk]) -> Res
         if chunk.root != build.key {
             return Err(invalid("chunk belongs to another artifact scope"));
         }
+        size = size
+            .checked_add(chunk.len())
+            .filter(|total| *total <= limit)
+            .ok_or_else(|| invalid("complete-artifact body limit exceeded"))?;
         if hash(&chunk.payload.data.bytes)? != chunk.digest {
             return Err(invalid("complete-artifact chunk mismatch"));
         }
-        size = size
-            .checked_add(chunk.len())
-            .ok_or_else(|| invalid("artifact size overflow"))?;
         bytes.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&chunk.digest);
-    }
-    if size > MAX_BODY_BYTES {
-        return Err(invalid("complete-artifact body limit exceeded"));
     }
     Ok(bytes)
 }
@@ -556,7 +611,7 @@ fn manifest_bytes(bytes: &[u8], kind: ArtifactKind) -> Result<(&[u8], Option<&[u
         return Err(invalid("unsupported complete-artifact manifest"));
     }
     let count = u32::from_be_bytes(bytes[HEADER.len() + 1..header].try_into()?) as usize;
-    if count > MAX_CHUNKS {
+    if count > kind.limits(MAX_COMPLETE_BODY_BYTES).1 {
         return Err(invalid("invalid complete-artifact manifest length"));
     }
     let length = header + count * 36;
@@ -575,14 +630,17 @@ fn manifest_bytes(bytes: &[u8], kind: ArtifactKind) -> Result<(&[u8], Option<&[u
     Err(invalid("invalid complete-artifact authentication envelope"))
 }
 
-fn decode(bytes: &[u8], kind: ArtifactKind) -> Result<Vec<(usize, [u8; 32])>> {
-    let (bytes, _) = manifest_bytes(bytes, kind)?;
-    let header = HEADER.len() + 5;
-    let count = u32::from_be_bytes(bytes[HEADER.len() + 1..header].try_into()?) as usize;
-    let mut specs = Vec::with_capacity(count);
+struct Descriptor {
+    specs: Vec<(usize, [u8; 32])>,
+    total: usize,
+}
+
+// manifest_bytes has checked the exact length and kind-specific count. With
+// at most 512 entries of at most 4 MiB each the sum also fits a 32-bit usize.
+fn decode(manifest: &[u8]) -> Result<Descriptor> {
+    let (entries, _) = manifest[HEADER.len() + 5..].as_chunks::<36>();
+    let mut specs = Vec::with_capacity(entries.len());
     let mut total = 0usize;
-    // The exact manifest length above already excludes a trailing partial entry.
-    let (entries, _) = bytes[header..].as_chunks::<36>();
     for entry in entries {
         let size = u32::from_be_bytes(entry[..4].try_into()?) as usize;
         if size == 0 || size > MAX_CHUNK_BYTES {
@@ -591,10 +649,7 @@ fn decode(bytes: &[u8], kind: ArtifactKind) -> Result<Vec<(usize, [u8; 32])>> {
         total += size;
         specs.push((size, entry[4..].try_into()?));
     }
-    if total > MAX_BODY_BYTES {
-        return Err(invalid("manifest body limit exceeded"));
-    }
-    Ok(specs)
+    Ok(Descriptor { specs, total })
 }
 
 pub(super) struct ManifestCommit<'a> {
@@ -612,11 +667,11 @@ impl ManifestCommit<'_> {
         inline: Option<&[u8]>,
     ) -> Result<Vec<tokio_postgres::Row>> {
         let c = &cache.inner.config;
-        let ids: Vec<_> = self.chunks.iter().map(|chunk| chunk.id.clone()).collect();
+        let ids: Vec<_> = self.chunks.iter().map(|chunk| chunk.id.as_str()).collect();
         let digests: Vec<_> = self
             .chunks
             .iter()
-            .map(|chunk| chunk.digest.to_vec())
+            .map(|chunk| chunk.digest.as_slice())
             .collect();
         let sizes: Vec<_> = self.chunks.iter().map(|chunk| chunk.len() as i64).collect();
         let sql = if self.checkpoint_payload.is_some() {
@@ -646,5 +701,40 @@ impl ManifestCommit<'_> {
             1,
             64,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_descriptor_limits_are_specific_to_the_artifact_kind() {
+        let digest = hash(&vec![0; MAX_CHUNK_BYTES]).unwrap();
+        let descriptor = |kind: ArtifactKind, count: u32, size: u32| {
+            let mut bytes = HEADER.to_vec();
+            bytes.push(kind.code() as u8);
+            bytes.extend_from_slice(&count.to_be_bytes());
+            for _ in 0..count {
+                bytes.extend_from_slice(&size.to_be_bytes());
+                bytes.extend_from_slice(&digest);
+            }
+            manifest_bytes(&bytes, kind).and_then(|(manifest, _)| decode(manifest))
+        };
+        let chunk = MAX_CHUNK_BYTES as u32;
+        let body = ArtifactKind::CompleteBody;
+        let maximum = descriptor(body, 512, chunk).unwrap();
+        assert_eq!(maximum.total, 2_147_483_648);
+        assert_eq!(maximum.specs.last(), Some(&(MAX_CHUNK_BYTES, digest)));
+        assert!(descriptor(body, 513, 1).is_err());
+        assert!(descriptor(body, 512, chunk + 1).is_err());
+        assert!(descriptor(body, 1, 0).is_err());
+        for kind in [
+            ArtifactKind::CompleteMappingBatch,
+            ArtifactKind::CompleteCheckpoint,
+        ] {
+            assert_eq!(descriptor(kind, 64, chunk).unwrap().total, 268_435_456);
+            assert!(descriptor(kind, 65, 1).is_err());
+        }
     }
 }

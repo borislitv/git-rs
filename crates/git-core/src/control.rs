@@ -114,6 +114,15 @@ impl Control {
         self.deadline
     }
 
+    /// A shorter operation on the same request. Observing expiry of this
+    /// deadline cancels the request too; use a separate control for retries.
+    pub fn bounded_by(&self, deadline: Instant) -> Self {
+        Self {
+            deadline: self.deadline.min(deadline),
+            ..self.clone()
+        }
+    }
+
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }

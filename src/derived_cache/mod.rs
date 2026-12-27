@@ -12,7 +12,7 @@ mod postgres;
 
 pub use artifacts::{
     ArtifactKind, BlameArtifacts, CheckpointVersion, CompleteArtifact, CompleteCheckpoint,
-    MAX_BODY_BYTES, MAX_CHUNK_BYTES, StagedChunk,
+    MAX_BODY_BYTES, MAX_CHUNK_BYTES, MAX_COMPLETE_BODY_BYTES, StagedChunk,
 };
 pub use build::{BlameBuilds, BuildLease, BuildLimits, BuildLookup};
 pub use config::CacheConfig;
@@ -56,6 +56,7 @@ impl Inner {
     // request's deadline. SQL guards still check owner and state on each use.
     fn ensure_policy(&self) -> Result<()> {
         if !self.policy_checked.load(Ordering::Acquire) {
+            self.pg.check_version()?;
             self.check_namespace(false)?;
             self.policy_checked.store(true, Ordering::Release);
         }
@@ -183,32 +184,12 @@ impl DerivedCache {
         if rows[0].try_get::<_, bool>(0)? {
             return self.migrate();
         }
-        self.check_version()?;
+        self.inner.pg.check_version()?;
         self.register_namespace(false)
     }
 
-    fn check_version(&self) -> Result<()> {
-        let rows = self.inner.pg.query(
-            "SELECT version FROM git_rs_cache.schema_version WHERE singleton",
-            &[],
-            1,
-            16,
-        )?;
-        if rows
-            .first()
-            .map(|row| row.try_get::<_, i32>(0))
-            .transpose()?
-            != Some(4)
-        {
-            return Err(invalid(
-                "cache schema needs explicit initialization or upgrade",
-            ));
-        }
-        Ok(())
-    }
-
     pub fn initialized(&self) -> Result<()> {
-        self.check_version()?;
+        self.inner.pg.check_version()?;
         self.inner.check_namespace(true)
     }
 
@@ -258,7 +239,7 @@ impl DerivedCache {
         let reader = config::identifier()?;
         let started = Instant::now();
         let rows = self.inner.pg.query(
-            "SELECT * FROM git_rs_cache.acquire_read_v4($1::text::uuid,$2::text::uuid,$3,$4,$5::text::uuid,$6,$7)",
+            "SELECT * FROM git_rs_cache.acquire_read_v5($1::text::uuid,$2::text::uuid,$3,$4,$5::text::uuid,$6,$7,true)",
             &[&c.namespace, &c.owner, &&key.hash[..], &key.canonical, &reader, &c.read_seconds, &(c.max_payload_bytes as i64)], 1, 1024)?;
         self.load_read(key, access, reader, started, rows)
     }

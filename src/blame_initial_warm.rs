@@ -30,13 +30,14 @@ mod lineage;
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub total: Duration,
-    quantum: Duration,
+    pub(super) quantum: Duration,
     slices: u64,
     edges: usize,
     pub(super) lanes: usize,
     pub(super) bytes: usize,
     pub range_bytes: usize,
     pub adaptive: bool,
+    pub(super) graph: Option<Duration>,
     pause: Duration,
 }
 
@@ -64,6 +65,7 @@ impl Limits {
             range_bytes: (setting("GIT_RS_WARM_INITIAL_RANGE_MIB", 32, 1024)? as usize) << 20,
             pause: Duration::from_millis(pause),
             adaptive: false,
+            graph: None,
         };
         if adaptive {
             let memory = setting("GIT_RS_WARM_MEMORY_LIMIT_BYTES", 0, isize::MAX as u64)? as usize;
@@ -83,6 +85,27 @@ impl Limits {
             )?;
         } else if std::env::var_os("GIT_RS_WARM_CPU_LIMIT_MILLI").is_some() {
             return Err(invalid("missing warmer memory limit"));
+        }
+        if std::env::var_os("GIT_RS_WARM_GRAPH_SECONDS").is_some() {
+            if !adaptive {
+                return Err(invalid("graph warm requires an adaptive repository worker"));
+            }
+            let seconds = setting("GIT_RS_WARM_GRAPH_SECONDS", 0, 86400)?;
+            if seconds < 2 {
+                return Err(invalid(
+                    "GIT_RS_WARM_GRAPH_SECONDS must leave at least one full second for publication",
+                ));
+            }
+            limits.graph = Some(Duration::from_secs(seconds));
+            let lanes = setting("GIT_RS_WARM_GRAPH_LANES", 1, 32)? as usize;
+            limits.lanes = limits.lanes.min(lanes).min(limits.bytes / (4usize << 30));
+            if limits.lanes == 0 {
+                return Err(invalid("graph warm needs at least 8 GiB container memory"));
+            }
+        } else if std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some() {
+            return Err(invalid(
+                "GIT_RS_WARM_GRAPH_LANES requires GIT_RS_WARM_GRAPH_SECONDS",
+            ));
         }
         Ok(limits)
     }
@@ -705,7 +728,7 @@ fn finalize(
                     &blame,
                     &control,
                     budget,
-                    super::super::MAX_OUTPUT as usize,
+                    env.options.output_limit(),
                 )?;
                 // Retain local attribution for the optional map only if the
                 // required body's staging buffer still fits.

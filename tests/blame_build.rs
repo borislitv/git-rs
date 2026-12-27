@@ -221,7 +221,7 @@ fn migration_preserves_existing_opaque_bytes_and_is_idempotent() {
         let cache = DerivedCache::open(config).unwrap();
         cache.migrate().unwrap();
         cache.migrate().unwrap();
-        assert_eq!(admin.scalar("SELECT version::text FROM git_rs_cache.schema_version WHERE singleton"),"4");
+        assert_eq!(admin.scalar("SELECT version::text FROM git_rs_cache.schema_version WHERE singleton"),"5");
         assert_eq!(admin.scalar("SELECT (i.indisvalid AND i.indisready AND pg_get_indexdef(i.indexrelid) LIKE '%(namespace, staged_payload)%' AND pg_get_expr(i.indpred,i.indrelid) = '((state = ''computing''::text) AND (staged_payload IS NOT NULL))')::text FROM pg_index i WHERE i.indexrelid='git_rs_cache.jobs_staged_payload'::regclass"),"true");
         cache.get_verified(&key,authority()).unwrap().unwrap().with_bytes(|bytes| {assert_eq!(bytes,b"opaque bytes before upgrade");Ok(())}).unwrap();
         cache.get_verified(&magic,authority()).unwrap().unwrap().with_bytes(|bytes| {assert_eq!(bytes,b"\x28\xb5\x2f\xfdlegacy literal, not compressed");Ok(())}).unwrap();
@@ -298,7 +298,7 @@ fn v2_index_migration_cancellation_and_failure_preserve_retryable_state() {
     });
     assert_eq!(
         admin.scalar("SELECT version::text FROM git_rs_cache.schema_version"),
-        "4"
+        "5"
     );
     // Source authority and the pre-upgrade cache namespace are unchanged.
     let cache = DerivedCache::open(config).unwrap();
@@ -386,7 +386,7 @@ fn v3_encoding_migration_cancel_ddl_failure_and_concurrent_retry_preserve_raw_by
     Operation::new(15).enter(|| {
         let cache = DerivedCache::open(config.clone()).unwrap();
         cache.migrate().unwrap();
-        assert_eq!(admin.scalar("SELECT version::text FROM git_rs_cache.schema_version"), "4");
+        assert_eq!(admin.scalar("SELECT version::text FROM git_rs_cache.schema_version"), "5");
         assert_eq!(admin.scalar("SELECT md5(string_agg(id::text||encode(body,'hex')||encode(digest,'hex')||size::text,'' ORDER BY id)) FROM git_rs_cache.payloads"), before);
         assert_eq!(admin.scalar("SELECT bool_and(encoding='raw-v1' AND stored_size IS NULL AND stored_digest IS NULL)::text FROM git_rs_cache.payloads"), "true");
         cache.get_verified(&key, authority()).unwrap().unwrap().with_bytes(|actual| { assert_eq!(actual, bytes); Ok(()) }).unwrap();

@@ -46,7 +46,8 @@ BEGIN
         RAISE EXCEPTION 'invalid live hold or duplicate per-target hold';
     END IF;
     IF has_table_privilege('git_rs.refs','INSERT, UPDATE, DELETE')
-       OR has_table_privilege('git_rs.warm_targets','SELECT, INSERT, UPDATE, DELETE') THEN
+       OR has_table_privilege('git_rs.warm_targets','SELECT, INSERT, UPDATE, DELETE')
+       OR has_function_privilege('git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer)','EXECUTE') THEN
         RAISE EXCEPTION 'worker has unexpected direct access';
     END IF;
     IF EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace='git_rs'::regnamespace
@@ -227,6 +228,140 @@ BEGIN
         RAISE EXCEPTION 'lost claim modified a replacement turn';
     END IF;
 END $$;
+RESET SESSION AUTHORIZATION;
+
+-- A fixed slot, census and two short lane holds must coexist. Even a valid
+-- queue delivery cannot be used for a lane with a wildcard binding.
+GRANT EXECUTE ON FUNCTION git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer),
+    git_rs.warm_acquire_lane(uuid,text,bigint,bytea,bytea,bytea,uuid,integer,uuid,integer) TO warm_fixture_a;
+UPDATE git_rs.repositories SET generation=10 WHERE slug='warm-example';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE repo CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000030';
+BEGIN
+    IF git_rs.warm_claim(token) IS DISTINCT FROM repo THEN RAISE EXCEPTION 'missing lane delivery'; END IF;
+    IF git_rs.warm_acquire_lane(repo,'warm-reader',1,convert_to('refs/heads/main','UTF8'),
+        decode(repeat('88',20),'hex'),decode('ff','hex'),token,1,'ac000000-0000-0000-0000-000000000031',90)
+        IS NOT NULL THEN RAISE EXCEPTION 'wildcard worker acquired a lane'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+UPDATE git_rs.warm_repositories SET slug='warm-example' WHERE worker='warm_fixture_a';
+UPDATE git_rs.warm_progress SET lease_until=clock_timestamp()+interval '60 seconds'
+WHERE worker='warm_fixture_a' AND repo_id='ac000000-0000-0000-0000-000000000001';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE repo CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000030';
+        first_hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000031';
+        last_hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000032';
+        other CONSTANT uuid := 'ac000000-0000-0000-0000-000000000033';
+        fixed CONSTANT uuid := 'ac000000-0000-0000-0000-000000000034';
+        census CONSTANT uuid := 'ac000000-0000-0000-0000-000000000035';
+        branch CONSTANT bytea := convert_to('refs/heads/main','UTF8');
+        tip CONSTANT bytea := decode(repeat('88',20),'hex');
+        raw_path CONSTANT bytea := decode('6469722fff','hex');
+        lane integer;
+BEGIN
+    FOREACH lane IN ARRAY ARRAY[-1,0,65] LOOP
+        BEGIN
+            PERFORM git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,lane,other,90);
+        EXCEPTION WHEN raise_exception THEN CONTINUE;
+        END;
+        RAISE EXCEPTION 'invalid lane % accepted',lane;
+    END LOOP;
+    IF git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,other,1,other,90) IS NOT NULL
+       OR git_rs.warm_acquire_lane(repo,'wrong',1,branch,tip,raw_path,token,1,other,90) IS NOT NULL
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',0,branch,tip,raw_path,token,1,other,90) IS NOT NULL
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,decode(repeat('55',20),'hex'),raw_path,token,1,other,90) IS NOT NULL
+       THEN RAISE EXCEPTION 'lane accepted mismatched delivery or head'; END IF;
+    IF git_rs.warm_acquire(1,fixed,90) IS DISTINCT FROM repo
+       OR git_rs.warm_acquire_head(repo,'warm-reader',1,branch,tip,''::bytea,census,90) IS DISTINCT FROM repo
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,1,first_hold,90) IS DISTINCT FROM repo
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,64,last_hold,90) IS DISTINCT FROM repo
+       THEN RAISE EXCEPTION 'independent warm holds collided'; END IF;
+    IF git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,decode('ff','hex'),token,1,other,90) IS NOT NULL
+       OR git_rs.warm_acquire_head(repo,'warm-reader',1,branch,tip,raw_path,other,90) IS NOT NULL
+       OR ARRAY(SELECT git_rs.warm_slots()) IS DISTINCT FROM ARRAY[1]
+       THEN RAISE EXCEPTION 'lane or census slot isolation failed'; END IF;
+    IF NOT git_rs.warm_check(first_hold,repo,10,1,tip) OR NOT git_rs.warm_check(last_hold,repo,10,1,tip)
+       OR NOT EXISTS (SELECT FROM git_rs.warm_identity(first_hold)
+                      WHERE principal='warm-reader' AND decode(path64,'base64')=raw_path)
+       OR NOT EXISTS (SELECT FROM git_rs.warm_snapshot(last_hold) s(line)
+                      WHERE line=concat_ws(chr(9),'ref',encode(branch,'hex'),encode(tip,'hex')))
+       THEN RAISE EXCEPTION 'wrong lane identity or snapshot'; END IF;
+    PERFORM git_rs.warm_release(fixed);
+    PERFORM git_rs.warm_release(census);
+END $$;
+RESET SESSION AUTHORIZATION;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM git_rs.warm_progress WHERE worker='warm_fixture_a'
+        AND repo_id='ac000000-0000-0000-0000-000000000001' AND lease_until>clock_timestamp()+interval '4 minutes')
+        THEN RAISE EXCEPTION 'lane admission did not renew delivery'; END IF;
+END $$;
+UPDATE git_rs.warm_progress SET lease_until='-infinity',due='-infinity'
+WHERE worker='warm_fixture_a' AND repo_id='ac000000-0000-0000-0000-000000000001';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE repo CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        token CONSTANT uuid := 'ac000000-0000-0000-0000-000000000030';
+        old_hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000031';
+        new_hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000033';
+        branch CONSTANT bytea := convert_to('refs/heads/main','UTF8');
+        tip CONSTANT bytea := decode(repeat('88',20),'hex');
+        raw_path CONSTANT bytea := decode('ff','hex');
+BEGIN
+    IF EXISTS (SELECT FROM git_rs.warm_identity(old_hold)) OR EXISTS (SELECT FROM git_rs.warm_snapshot(old_hold))
+       OR git_rs.warm_check(old_hold,repo,10,1,tip) OR git_rs.warm_renew(repo,token)
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,2,new_hold,90) IS NOT NULL
+       THEN RAISE EXCEPTION 'expired claim still authorized a lane'; END IF;
+    -- Deliberately reuse the caller-controlled token at the same generation.
+    IF git_rs.warm_claim(token) IS DISTINCT FROM repo THEN RAISE EXCEPTION 'missing redelivery'; END IF;
+    IF git_rs.warm_check(old_hold,repo,10,1,tip)
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,1,new_hold,90) IS NOT NULL
+       THEN RAISE EXCEPTION 'redelivery revived the old hold or removed its fence'; END IF;
+    PERFORM git_rs.warm_release(old_hold);
+    IF git_rs.warm_acquire_lane(repo,'warm-reader',1,branch,tip,raw_path,token,1,new_hold,90) IS DISTINCT FROM repo
+       THEN RAISE EXCEPTION 'released lane not reusable'; END IF;
+    PERFORM git_rs.warm_release(old_hold);
+    IF EXISTS (SELECT FROM git_rs.warm_identity(old_hold)) OR NOT git_rs.warm_check(new_hold,repo,10,1,tip)
+       THEN RAISE EXCEPTION 'lane reuse mixed up leases'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+DELETE FROM git_rs.acl_members WHERE group_id='group:warmers' AND principal='warm-reader';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000033';
+BEGIN
+    IF EXISTS (SELECT FROM git_rs.warm_identity(hold)) OR EXISTS (SELECT FROM git_rs.warm_snapshot(hold))
+       OR git_rs.warm_check(hold,'ac000000-0000-0000-0000-000000000001',10,1,decode(repeat('88',20),'hex'))
+       THEN RAISE EXCEPTION 'lane survived ACL revocation'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+INSERT INTO git_rs.acl_members VALUES ('group:warmers','warm-reader');
+UPDATE git_rs.repositories SET generation=11 WHERE slug='warm-example';
+SET SESSION AUTHORIZATION warm_fixture_a;
+DO $$
+DECLARE repo CONSTANT uuid := 'ac000000-0000-0000-0000-000000000001';
+        hold CONSTANT uuid := 'ac000000-0000-0000-0000-000000000033';
+        tip CONSTANT bytea := decode(repeat('88',20),'hex');
+BEGIN
+    IF EXISTS (SELECT FROM git_rs.warm_snapshot(hold)) OR git_rs.warm_check(hold,repo,11,1,tip)
+       OR git_rs.warm_acquire_lane(repo,'warm-reader',1,convert_to('refs/heads/main','UTF8'),tip,decode('ff','hex'),
+            'ac000000-0000-0000-0000-000000000030',2,'ac000000-0000-0000-0000-000000000036',90) IS NOT NULL
+       THEN RAISE EXCEPTION 'old delivery followed a new generation'; END IF;
+END $$;
+RESET SESSION AUTHORIZATION;
+DO $$ BEGIN
+    IF (SELECT array_agg(h.slot ORDER BY h.slot) FROM git_rs.repository_leases l
+        JOIN git_rs.warm_reader_holds h ON h.lease_id=l.id
+        WHERE l.repo_id='ac000000-0000-0000-0000-000000000001' AND NOT l.exclusive
+          AND l.expires_at>clock_timestamp() AND h.worker='warm_fixture_a') IS DISTINCT FROM ARRAY[-64,-1]
+        THEN RAISE EXCEPTION 'lost lane authority removed an active storage fence'; END IF;
+END $$;
+SET SESSION AUTHORIZATION warm_fixture_a;
+SELECT git_rs.warm_release('ac000000-0000-0000-0000-000000000032');
+SELECT git_rs.warm_release('ac000000-0000-0000-0000-000000000033');
 RESET SESSION AUTHORIZATION;
 
 -- Optional: same disposable instance with cache schema migrated separately.

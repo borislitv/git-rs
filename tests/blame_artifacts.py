@@ -474,6 +474,86 @@ class Fixture(OpaqueFixture):
             "scope": "synthetic durable metadata rows and source S3 sentinel; not attribution",
         }
 
+    def v4_manifest_upgrade(self):
+        # Install the shipped SQL, not a new layout with its version lowered.
+        sql = (self.args.legacy_sql / "004.sql").read_bytes()
+        assert hashlib.sha256(sql).hexdigest() == "7ef9a8af2e8f7242f191a97bad0f447b75f50926504a5b82c960504dadb6a4e8"
+        db = "blame_v4_" + uuid.uuid4().hex
+        self.sql(f"CREATE DATABASE {db}; GRANT CREATE ON DATABASE {db} TO git_rs_cache;")
+        admin = dict(self.env, PGDATABASE=db)
+        proof = self.prepare_source_proof(admin, "v4-upgrade")
+        ns, owner = uuid.uuid4(), uuid.uuid4()
+        env = dict(self.env, GIT_RS_CACHE_PGDATABASE=db, GIT_RS_CACHE_PERSISTENT="1",
+                   GIT_RS_CACHE_NAMESPACE=str(ns), GIT_RS_CACHE_OWNER=str(owner))
+        self.sql("BEGIN; SET LOCAL ROLE git_rs_cache;\n" + sql.decode() + """
+            ALTER TABLE namespaces ALTER COLUMN max_bytes DROP NOT NULL, ALTER COLUMN max_rows DROP NOT NULL;
+            COMMIT;
+        """, admin)
+
+        # Frozen artifact_process key and one raw body. Use the actual v4
+        # publisher so both the manifest edges and its build pin are present.
+        def field(value):
+            return len(value).to_bytes(4, "big") + value
+
+        key = b"git-rs-artifact-key\0\x01" + b"".join(map(field, (
+            b"synthetic/blame-cache", b"fixture-readers-v1", b"opaque", b"complete-body",
+            b"complete-v1", b"fixture-v1", b"native-root-v1"))) + (1).to_bytes(4, "big") + field(b"retained")
+        root = hashlib.sha256(key).digest()
+        data = bytes([57]) * 1024
+        digest = hashlib.sha256(data).digest()
+        child = b"git-rs-body-chunk\0\x01" + root + digest
+        manifest = b"git-rs-complete-artifact\0\x01\x01" + (1).to_bytes(4, "big") + len(data).to_bytes(4, "big") + digest
+        result = self.sql(f"""
+            BEGIN; SET LOCAL ROLE git_rs_cache; SET LOCAL search_path=git_rs_cache,pg_catalog;
+            DO $$
+            DECLARE n uuid:='{ns}'; o uuid:='{owner}'; b uuid:=gen_random_uuid(); t uuid:=gen_random_uuid();
+                p uuid:=gen_random_uuid(); r uuid:=gen_random_uuid(); u uuid:=gen_random_uuid();
+                k bytea:=decode('{root.hex()}','hex'); c bytea:=decode('{child.hex()}','hex');
+                v bytea:=decode('{data.hex()}','hex'); h bytea:=sha256(v);
+                m bytea:=decode('{manifest.hex()}','hex'); canonical bytea:=decode('{key.hex()}','hex');
+            BEGIN
+                PERFORM register_history(n,o,true);
+                PERFORM claim_blame_build(n,o,k,canonical,b,60,120);
+                PERFORM claim_blame_payload(n,o,sha256(c),c,t,60,120,k,b,1);
+                PERFORM prepare_payload(n,o,sha256(c),t,1,p,h,length(v),false);
+                PERFORM publish(n,o,sha256(c),t,1,p,v,3600);
+                PERFORM pin_build_chunk(n,o,k,b,1,p,h,length(v));
+                PERFORM claim_blame_payload(n,o,k,canonical,u,60,120,k,b,1);
+                PERFORM prepare_payload(n,o,k,u,1,r,sha256(m),length(m),false);
+                PERFORM publish_manifest_v4(n,o,k,u,1,r,m,3600,k,b,1,ARRAY[p::text],ARRAY[h],ARRAY[length(v)::bigint],1);
+            END $$;
+            SELECT version,(SELECT count(*) FROM manifest_roots),(SELECT count(*) FROM build_chunks)
+            FROM schema_version;
+            COMMIT;
+        """, admin)
+        assert result == "4|1|1", result
+        denied = self.artifact_process(env, "v4-unmigrated")
+        assert "cache-migrate" in denied.ask("build unsupported")
+        denied.close()
+        tables = ("namespaces", "blame_builds", "build_chunks", "jobs", "directory",
+                  "payloads", "manifest_roots", "manifest_children", "maintenance_claims")
+        state = "SELECT jsonb_build_array(" + ",".join(
+            f"(SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text) FROM git_rs_cache.{table} t)"
+            for table in tables) + ")::text"
+        before = self.sql(state, admin)
+        result = run([self.binary, "init-cache"], env=env, ok=False)
+        assert result.returncode != 0 and b"cache-migrate" in result.stderr
+        locker = SqlLocker(self, admin, "v4-edges", "LOCK TABLE git_rs_cache.manifest_children IN ACCESS SHARE MODE")
+        try:
+            result = run([self.binary, "cache-migrate"], env=env, ok=False)
+            assert result.returncode != 0 and b"55P03" in result.stderr
+        finally:
+            locker.close()
+        run([self.binary, "cache-migrate"], env=env)
+        run([self.binary, "init-cache"], env=env)
+        run([self.binary, "cache-migrate"], env=env)
+        assert self.sql(state, admin) == before, "v4 envelope upgrade changed cache data or ownership"
+        reader = self.artifact_process(env, "v4-reader")
+        self.assert_complete(reader.ask("get retained"), [(1024, 57)])
+        reader.close()
+        self.assert_source_proof(admin, "v4-upgraded", proof)
+        return admin
+
     def migrations(self):
         for path, expected in ((self.args.legacy_binary, self.args.legacy_sha256),
                                (self.args.legacy_process_binary, self.args.legacy_process_sha256)):
@@ -517,7 +597,7 @@ class Fixture(OpaqueFixture):
         functions = "SELECT md5(string_agg(pg_get_functiondef(p.oid),'' ORDER BY p.oid)) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='git_rs_cache'"
         before = self.sql(functions, admin)
         old = run([self.args.legacy_binary, "cache-migrate"], env=env, ok=False)
-        assert old.returncode != 0, "old migrator must reject v4 rather than replace its functions"
+        assert old.returncode != 0, "old migrator must reject v5 rather than replace its functions"
         assert self.sql(functions, admin) == before
         outcomes = self.concurrent_migrators(env, admin, "v2-migrators")
         run([self.binary, "cache-migrate"], env=env)
@@ -541,7 +621,7 @@ class Fixture(OpaqueFixture):
         assert self.sql("SELECT to_regclass('git_rs_cache.schema_version') IS NULL", fresh_admin) == "t"
         outcomes = self.concurrent_migrators(fresh_env, fresh_admin, "fresh-migrators")
         run([self.binary, "cache-migrate"], env=fresh_env)
-        assert self.sql("SELECT version FROM git_rs_cache.schema_version", fresh_admin) == "4"
+        assert self.sql("SELECT version FROM git_rs_cache.schema_version", fresh_admin) == "5"
         assert self.sql("SELECT count(*) FROM git_rs_cache.namespaces", fresh_admin) == "1"
         self.assert_source_proof(fresh_admin, "fresh-v2", fresh_source_before)
         self.results["migration_outcomes"] = [result.returncode for result in outcomes]
@@ -576,11 +656,13 @@ class Fixture(OpaqueFixture):
         fresh_schema = run(dump, env=fresh_admin).stdout
         for layout, database in ((1, admin), (2, v2_admin), (3, v3_admin)):
             assert run(dump, env=database).stdout == fresh_schema, f"layout {layout} upgrade differs from a fresh install"
+        v4_admin = self.v4_manifest_upgrade()
+        assert run(dump, env=v4_admin).stdout == fresh_schema, "existing v4 differs from a fresh install"
         if self.args.opaque_contract_binary:
             self.run_contracts()
         else:
-            raise AssertionError("migration gate requires existing opaque contracts against v4")
-        self.results["cases"]["fresh_v1_v2_v3_v4_concurrent_migrators_and_live_old_runtime"] = "passed"
+            raise AssertionError("migration gate requires existing opaque contracts against v5")
+        self.results["cases"]["fresh_v1_v2_v3_v4_v5_concurrent_migrators_and_live_old_runtime"] = "passed"
 
     def concurrent_migrators(self, env, admin, name):
         locker = SqlLocker(self, admin, name + "-lock", "DO $$ BEGIN PERFORM pg_advisory_xact_lock(91079170002); END $$")
