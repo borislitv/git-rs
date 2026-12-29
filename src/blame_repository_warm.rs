@@ -40,13 +40,14 @@ type Id = gix_hash::ObjectId;
 #[derive(Default)]
 struct Counts {
     changed: BTreeMap<Vec<u8>, u32>,
-    hot: BTreeSet<Vec<u8>>,
+    hot: BTreeMap<Vec<u8>, u32>,
     bytes: usize,
 }
 impl Counts {
     fn add(&mut self, path: Vec<u8>, n: u32, threshold: u32) -> Result<()> {
         use std::collections::btree_map::Entry;
-        if self.hot.contains(&path) {
+        if let Some(changes) = self.hot.get_mut(&path) {
+            *changes = changes.saturating_add(n);
             return Ok(());
         }
         // Counts can only increase in a proven continuation. On crossing the
@@ -55,7 +56,8 @@ impl Counts {
             Entry::Occupied(mut entry) => {
                 *entry.get_mut() = entry.get().saturating_add(n);
                 if *entry.get() > threshold {
-                    self.hot.insert(entry.remove_entry().0);
+                    let (path, changes) = entry.remove_entry();
+                    self.hot.insert(path, changes);
                 }
             }
             Entry::Vacant(entry) => {
@@ -64,7 +66,7 @@ impl Counts {
                     return Err(invalid("warm census path capacity exceeded"));
                 }
                 if n > threshold {
-                    self.hot.insert(entry.into_key());
+                    self.hot.insert(entry.into_key(), n);
                 } else {
                     entry.insert(n);
                 }
@@ -712,7 +714,9 @@ fn pass(
             .counts
             .changed
             .keys()
-            .filter(|k| !index.counts.changed.contains_key(*k) && !index.counts.hot.contains(*k))
+            .filter(|k| {
+                !index.counts.changed.contains_key(*k) && !index.counts.hot.contains_key(*k)
+            })
             .map(|k| k.len() + 96)
             .sum();
         if index.counts.bytes + extra > census::PATH_BYTES {
@@ -763,6 +767,9 @@ fn pass(
                 head,
                 claim.expect("dedicated graph claim"),
                 paths,
+                // On an interrupted pass preserve the wrap boundary and retry
+                // the discarded path last, even if it is the heaviest one.
+                cursor.stop.path.is_empty().then_some(&index.counts.hot),
                 limits,
                 duration,
             )?;
@@ -1096,6 +1103,32 @@ mod tests {
         assert!(census_room(4, 4, 7, true, "edges").is_err());
         assert!(census_room(4, 8, 7, false, "edges").is_err());
         assert!(census_room(0, 8, 7, true, "edges").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_starts_long_histories_first_without_losing_paths_or_ordinals() -> Result<()> {
+        let mut counts = Counts::default();
+        for (path, changes) in [(b'a', 3), (b'b', 6), (b'c', 6), (b'd', 2), (0xff, 3)] {
+            counts.add(vec![path], changes, 2)?;
+        }
+        // Incremental censuses can promote a cold path and reorder a hot one.
+        counts.add(vec![b'd'], 2, 2)?;
+        counts.add(vec![0xff], 50, 2)?;
+        let paths = counts.hot.keys().cloned().collect::<BTreeSet<_>>();
+        let order = |lanes, priorities| {
+            graph::schedule(paths.range::<[u8], _>(..), priorities, lanes)
+                .map(|(i, path)| (i, path[0]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(2, Some(&counts.hot)),
+            [(4, 0xff), (1, b'b'), (0, b'a'), (2, b'c'), (3, b'd')]
+        );
+        let original = [(0, b'a'), (1, b'b'), (2, b'c'), (3, b'd'), (4, 0xff)];
+        assert_eq!(order(2, None), original);
+        assert_eq!(order(1, Some(&counts.hot)), original);
+        assert_eq!(order(5, Some(&counts.hot)), original);
         Ok(())
     }
 

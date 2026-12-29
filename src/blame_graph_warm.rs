@@ -4,8 +4,8 @@
 use super::{Environment, Head, Source, Target, initial::Limits, warm::Claim};
 use crate::{
     Result,
-    blame::{Request, SourceAccess, artifact_key, lookup, publish_body, with_body_renewal},
-    derived_cache::{BlameBuilds, BuildLimits, BuildLookup},
+    blame::{Request, artifact_key, check_source, lookup, stage_body, with_body_renewal},
+    derived_cache::{Access, ArtifactKey, BlameBuilds, BuildLimits, BuildLookup},
     invalid,
     object_source::{RangeStore, WarmSource},
     process::Operation,
@@ -19,8 +19,9 @@ use git_rs_core::{
     porcelain::{CompletePorcelain, Porcelain},
 };
 use std::{
-    collections::btree_set::Range,
-    sync::{Arc, Mutex, mpsc},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, btree_set::Range},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -134,14 +135,46 @@ pub(super) fn preload(
     Ok(())
 }
 
+// Do not retain a computed body behind a long publication past its own
+// deadline. Cancellation can also come from a different lane's lost claim.
+#[derive(Default)]
+struct Gate {
+    busy: Mutex<bool>,
+    available: Condvar,
+}
+
+struct Permit<'a>(&'a Gate);
+
+impl Gate {
+    fn enter(&self, control: &Control) -> Result<Permit<'_>> {
+        let mut busy = self.busy.lock().expect("graph gate");
+        while *busy {
+            control.check()?;
+            let wait = control.remaining().min(Duration::from_millis(100));
+            (busy, _) = self.available.wait_timeout(busy, wait).expect("graph gate");
+        }
+        control.check()?;
+        *busy = true;
+        Ok(Permit(self))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().expect("graph gate") = false;
+        self.0.available.notify_one();
+    }
+}
+
 struct Batch<'a> {
     env: &'a Environment,
     head: &'a Head,
     quantum: Duration,
+    publication: Duration,
     // Serialize only competing SQL enrollment and whole-body I/O. Decoding,
     // diffing and rendering run concurrently within the per-lane budgets.
-    enroll: Mutex<()>,
-    io: Mutex<()>,
+    enroll: Gate,
+    io: Gate,
 }
 
 impl Batch<'_> {
@@ -152,8 +185,7 @@ impl Batch<'_> {
         budget: &CapacityBudget,
         control: &Control,
     ) -> Result<Arc<Source>> {
-        let _guard = self.enroll.lock().expect("graph enrollment");
-        control.check()?;
+        let _guard = self.enroll.enter(control)?;
         let deadline = control.deadline().min(Instant::now() + self.quantum);
         let slot = Target::Lane(self.head, path, slot);
         Ok(acquire(slot, budget, &Operation::until(deadline), Some(control))?.source)
@@ -179,10 +211,9 @@ impl Batch<'_> {
 
     fn publish(
         &self,
-        source: &Arc<Source>,
+        pin: &Pin<'_>,
         query: &Request,
         body: &CompletePorcelain,
-        budget: &CapacityBudget,
         control: &Control,
     ) -> Result<()> {
         let env = self.env;
@@ -194,22 +225,21 @@ impl Batch<'_> {
             .derived
             .as_ref()
             .ok_or_else(|| invalid("missing warm cache"))?;
-        let op = &source.operation;
-        op.enter(|| {
-            let control = control.bounded_by(op.deadline());
-            control.check()?;
-            source.check()?;
+        let op = Operation::until(control.deadline());
+        op.enter(|| pin.rotate(control))?;
+        let publish = |stop: &mut dyn FnMut() -> Result<()>| {
             let key = artifact_key(
-                &source.snapshot,
+                &pin.source().snapshot,
                 &self.head.principal,
                 query,
                 &env.options,
                 env.resources,
             )?;
             let seconds = control.remaining().as_secs() as i32;
-            let access = Arc::new(SourceAccess {
-                source: source.clone(),
+            let access = Arc::new(GraphAccess {
+                live: pin.live.clone(),
                 key: key.clone(),
+                control: control.clone(),
             });
             let limits = BuildLimits {
                 hard_seconds: seconds,
@@ -217,26 +247,40 @@ impl Batch<'_> {
             };
             match BlameBuilds::new(cache).claim(&key, access, limits)? {
                 BuildLookup::Claimed(build) => {
-                    if with_body_renewal(&build, op, || {
-                        publish_body(
-                            cache,
-                            &build,
-                            body,
-                            Some(writer),
-                            &control,
-                            budget,
-                            &env.observer,
-                        )
+                    if with_body_renewal(&build, &op, || {
+                        let Some(staged) =
+                            stage_body(cache, &build, body, control, pin.budget, &env.observer)?
+                        else {
+                            return Ok(false);
+                        };
+                        // No background handoff during the root CAS. Fence it
+                        // and unknown-commit confirmation with one live source
+                        // operation, never the longer multi-quantum budget.
+                        stop()?;
+                        if pin.source().operation.deadline() < control.deadline() {
+                            pin.rotate(control)?;
+                        }
+                        let source = pin.source();
+                        source.operation.enter(|| {
+                            control.check()?;
+                            source.check()?;
+                            staged.publish(&build, Some(writer), control, &env.observer)
+                        })
                     })? != Some(true)
                     {
                         return Err(invalid("graph publication incomplete"));
                     }
                 }
-                BuildLookup::Pending if self.ready(source, query, &control)? => {}
-                BuildLookup::Pending => return Err(invalid("graph publication busy")),
+                BuildLookup::Pending => {
+                    stop()?;
+                    if !self.ready(&pin.source(), query, control)? {
+                        return Err(invalid("graph publication busy"));
+                    }
+                }
             }
-            source.check()
-        })
+            pin.source().check()
+        };
+        op.enter(|| pin.with_renewal(control, publish))
     }
 
     fn render(
@@ -249,7 +293,7 @@ impl Batch<'_> {
     ) -> Result<Option<u64>> {
         let query = Request::from_raw(self.head.tip, path.to_vec())?;
         let source = {
-            let _guard = self.io.lock().expect("graph cache probe");
+            let _guard = self.io.enter(control)?;
             let source = self.hold(slot, path, budget, control)?;
             if self.ready(&source, &query, control)? {
                 return Ok(None);
@@ -261,22 +305,42 @@ impl Batch<'_> {
             path,
             budget,
             identity: source.identity(),
-            live: Mutex::new((
+            live: Arc::new(Mutex::new((
                 slot,
                 RangeStore::new(source, self.env.store.clone(), self.env.files.clone()),
-            )),
+            ))),
         };
-        let (body, _guard) = pin.with_renewal(control, || {
+        let (body, _guard) = pin.with_renewal(control, |_| {
             let body = pin.compute(&query, shared, control)?;
             // Keep rotating until the publication lane is actually available.
-            Ok((body, self.io.lock().expect("graph publication")))
+            Ok((body, self.io.enter(control)?))
         })?;
-        // Both attribution and the heartbeat have finished. Transfer once more
-        // to give staging a full quantum without extending the path deadline.
-        pin.rotate(control)?;
-        self.publish(&pin.source(), &query, &body, budget, control)?;
-        control.check()?;
+        // One finite build, even if staging spans multiple short source holds.
+        // Start its clock only after admission to the serialized I/O lane.
+        let publication = control.bounded_by(Instant::now() + self.publication);
+        self.publish(&pin, &query, &body, &publication)?;
+        publication.check()?;
         Ok(Some(body.len()))
+    }
+}
+
+type Live = Arc<Mutex<(u8, RangeStore)>>;
+
+// The cache lease must retain the actual overlapping source holds, not the
+// first snapshot or just its ID. Handoffs and ACL checks are mutually exclusive.
+struct GraphAccess {
+    live: Live,
+    key: ArtifactKey,
+    control: Control,
+}
+
+impl Access for GraphAccess {
+    fn check(&self, key: &ArtifactKey) -> Result<()> {
+        let live = self.live.lock().expect("graph publication");
+        self.control.check()?;
+        check_source(live.1.held(), &self.key, key)?;
+        self.control.check()?;
+        Ok(())
     }
 }
 
@@ -285,7 +349,7 @@ struct Pin<'a> {
     path: &'a [u8],
     budget: &'a CapacityBudget,
     identity: SnapshotIdentity,
-    live: Mutex<(u8, RangeStore)>,
+    live: Live,
 }
 
 impl Pin<'_> {
@@ -306,7 +370,19 @@ impl Pin<'_> {
         Ok(())
     }
 
-    fn with_renewal<T>(&self, control: &Control, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    // Stop and join before the final source-fenced CAS, or on every earlier
+    // return. The cache build heartbeat must span that handoff without a gap.
+    fn with_renewal<T>(
+        &self,
+        control: &Control,
+        work: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        if self.source().operation.deadline() >= control.deadline() {
+            let result = work(&mut || control.check().map_err(Into::into));
+            control.check()?;
+            return result;
+        }
+        let owner = Operation::current().ok_or_else(|| invalid("missing graph operation"))?;
         thread::scope(|scope| {
             let (done, finished) = mpsc::channel::<()>();
             let heartbeat = scope.spawn(move || -> Result<()> {
@@ -315,18 +391,37 @@ impl Pin<'_> {
                     if end >= control.deadline() {
                         return Ok(());
                     }
-                    let pause =
-                        end.saturating_duration_since(Instant::now() + self.batch.quantum * 2 / 5);
-                    if finished.recv_timeout(pause) != Err(mpsc::RecvTimeoutError::Timeout) {
-                        return Ok(());
+                    loop {
+                        let pause = end
+                            .saturating_duration_since(Instant::now() + self.batch.quantum * 2 / 5);
+                        let wait = pause.min(Duration::from_millis(100));
+                        if finished.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+                            return Ok(());
+                        }
+                        if let Err(stopped) = control.check() {
+                            owner.cancel();
+                            return Err(stopped.into());
+                        }
+                        if wait == pause {
+                            break;
+                        }
                     }
-                    self.rotate(control).inspect_err(|_| control.cancel())?;
+                    owner.enter(|| self.rotate(control)).inspect_err(|_| {
+                        control.cancel();
+                        owner.cancel();
+                    })?;
                 }
             });
-            let result = work();
-            drop(done);
-            heartbeat.join().expect("graph heartbeat")?;
-            control.check()?;
+            let mut active = Some((done, heartbeat));
+            let mut stop = || {
+                if let Some((done, heartbeat)) = active.take() {
+                    drop(done);
+                    heartbeat.join().expect("graph heartbeat")?;
+                }
+                control.check().map_err(Into::into)
+            };
+            let result = work(&mut stop);
+            stop()?;
             result
         })
     }
@@ -486,11 +581,47 @@ pub(super) struct Progress<'a> {
     wrote: bool,
 }
 
+// Start one wave of long histories before the lexical tail. Retain at most
+// one borrowed candidate per lane, not another list of all selected paths.
+// The original byte-order ordinal remains the stable diagnostic identifier.
+pub(super) fn schedule<'a>(
+    paths: Range<'a, Vec<u8>>,
+    changes: Option<&BTreeMap<Vec<u8>, u32>>,
+    width: usize,
+) -> impl Iterator<Item = (usize, &'a Vec<u8>)> + use<'a> {
+    let mut first = BinaryHeap::new();
+    if width > 1
+        && let Some(changes) = changes
+        && paths.clone().nth(width).is_some()
+    {
+        for (index, path) in paths.clone().enumerate() {
+            let item = (Reverse(changes[path]), index, path);
+            if first.len() < width {
+                first.push(item);
+            } else if item < *first.peek().expect("full first wave") {
+                *first.peek_mut().expect("full first wave") = item;
+            }
+        }
+    }
+    let mut promoted: Vec<_> = first.iter().map(|&(_, i, _)| i).collect();
+    promoted.sort_unstable();
+    let mut skip = promoted.into_iter().peekable();
+    let rest = paths
+        .enumerate()
+        .filter(move |(i, _)| skip.next_if_eq(i).is_none());
+    first
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, i, path)| (i, path))
+        .chain(rest)
+}
+
 pub(super) fn warm<'a>(
     env: &Environment,
     head: &Head,
     claim: &Claim,
     paths: Range<'a, Vec<u8>>,
+    changes: Option<&BTreeMap<Vec<u8>, u32>>,
     limits: Limits,
     duration: Duration,
 ) -> Result<Progress<'a>> {
@@ -502,14 +633,15 @@ pub(super) fn warm<'a>(
         env,
         head,
         quantum: limits.quantum,
-        enroll: Mutex::new(()),
-        io: Mutex::new(()),
+        publication: limits.graph_publish,
+        enroll: Gate::default(),
+        io: Gate::default(),
     };
     let width = limits.lanes.min(count);
     let bytes = limits.bytes / width;
     eprintln!("graph_start targets={count} lanes={width} lane_bytes={bytes}");
     let queue = Mutex::new((
-        paths.clone().enumerate(),
+        schedule(paths.clone(), changes, width),
         Progress::default(),
         vec![None; width],
     ));
@@ -589,4 +721,19 @@ pub(super) fn warm<'a>(
         eprintln!("graph_confirmed authenticated_bodies={count}");
     }
     Ok(progress)
+}
+
+#[test]
+fn expired_or_cancelled_lane_cannot_enter_the_publication_gate() {
+    let gate = Gate::default();
+    let live = Control::new(Instant::now() + Duration::from_secs(10));
+    let publishing = gate.enter(&live).unwrap();
+    let expired = Control::new(Instant::now());
+    assert!(gate.enter(&expired).is_err());
+    let cancelled = Control::new(live.deadline());
+    cancelled.cancel();
+    assert!(gate.enter(&cancelled).is_err());
+    drop(publishing);
+    assert!(gate.enter(&cancelled).is_err());
+    assert!(gate.enter(&live).is_ok());
 }

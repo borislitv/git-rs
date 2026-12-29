@@ -4,7 +4,7 @@ use git_rs_core::{Control, SnapshotSession, VerifiedObjectProvider, objects::Ver
 use gix_diff::tree;
 use gix_hash::ObjectId;
 use gix_object::{Kind, TreeRefIter, bstr::BStr, commit::ref_iter::Token};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Separate limits for two physical Git tree buffers, the breadth-first diff
 // queue and retained paths. Breaching one fails the pass, never takes a top N.
@@ -55,7 +55,7 @@ pub(super) fn commit<P: VerifiedObjectProvider>(
 pub(super) fn select<P: VerifiedObjectProvider>(
     s: &SnapshotSession<P>,
     root: ObjectId,
-    hot: &BTreeSet<Vec<u8>>,
+    hot: &BTreeMap<Vec<u8>, u32>,
     control: &Control,
     trees: &mut usize,
 ) -> Result<BTreeSet<Vec<u8>>> {
@@ -84,7 +84,7 @@ pub(super) fn select<P: VerifiedObjectProvider>(
                 if hot
                     .range::<[u8], _>((Included(path.as_slice()), Unbounded))
                     .next()
-                    .is_some_and(|candidate| candidate.starts_with(&path))
+                    .is_some_and(|(candidate, _)| candidate.starts_with(&path))
                 {
                     queued += path.len() + 96;
                     if queued > PATH_BYTES {
@@ -92,7 +92,7 @@ pub(super) fn select<P: VerifiedObjectProvider>(
                     }
                     pending.push((entry.oid.to_owned(), path.clone()));
                 }
-            } else if (entry.mode.is_blob() || entry.mode.is_link()) && hot.contains(&path) {
+            } else if (entry.mode.is_blob() || entry.mode.is_link()) && hot.contains_key(&path) {
                 selected.insert(path.clone());
             }
         }

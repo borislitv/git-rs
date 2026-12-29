@@ -13,6 +13,9 @@
 {{- if and $w.graphLanes (not $w.graphSeconds) }}
 {{- fail "repositoryWarmer.graphLanes requires graphSeconds" }}
 {{- end }}
+{{- if and $w.graphPublishSeconds (not $w.graphSeconds) }}
+{{- fail "repositoryWarmer.graphPublishSeconds requires graphSeconds" }}
+{{- end }}
 {{- if and $w.graphSeconds (not (and $w.adaptive $w.repository (not $w.allReadable) .Values.haCache .Values.haCache.persistent)) }}
 {{- fail "graphSeconds requires an adaptive single-repository warmer and persistent cache" }}
 {{- end }}
@@ -80,6 +83,9 @@ spec:
             {{- with $w.graphSeconds }}
             - {name: GIT_RS_WARM_GRAPH_SECONDS, value: {{ . | quote }}}
             - {name: GIT_RS_WARM_GRAPH_LANES, value: {{ default 1 $w.graphLanes | quote }}}
+            {{- with $w.graphPublishSeconds }}
+            - {name: GIT_RS_WARM_GRAPH_PUBLISH_SECONDS, value: {{ . | quote }}}
+            {{- end }}
             {{- end }}
             - name: GIT_RS_WARM_MEMORY_LIMIT_BYTES
               valueFrom: {resourceFieldRef: {containerName: warmer, resource: limits.memory, divisor: "1"}}
