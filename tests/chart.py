@@ -295,7 +295,7 @@ def repository_ha_contracts(helm, reject):
         assert resource(scaled, "Deployment", "git-rs") == resource(fleet, "Deployment", "git-rs")
         graph = root_values | {
             "repositoryWarmer": {"adaptive": True, "repository": "/", "graphSeconds": 604800, "graphLanes": 32,
-                                 "jobSeconds": 240,
+                                 "jobSeconds": 240, "graphPublishSeconds": 3600,
                                  "resources": {"limits": {"memory": "24Gi"}}},
             "capacityLimits": {"blame_output_bytes": 2147483648},
             "haCache": {"memoryBytes": 3221225472, "readSeconds": 120},
@@ -311,8 +311,13 @@ def repository_ha_contracts(helm, reject):
                 assert bindings["GIT_RS_WARM_GRAPH_SECONDS"] == "604800"
                 assert bindings["GIT_RS_WARM_GRAPH_LANES"] == "32"
                 assert bindings["GIT_RS_WARM_JOB_SECONDS"] == "240"
+                assert bindings["GIT_RS_WARM_GRAPH_PUBLISH_SECONDS"] == "3600"
             else:
                 assert "GIT_RS_WARM_GRAPH_SECONDS" not in bindings
+                assert "GIT_RS_WARM_GRAPH_PUBLISH_SECONDS" not in bindings
+        for seconds in (1, 3601):
+            reject(graph | {"repositoryWarmer": graph["repositoryWarmer"] | {"graphPublishSeconds": seconds}},
+                   file=values, chart=package, release="git-rs", error="graphPublishSeconds")
         for seconds in (1, 604801):
             reject(graph | {"repositoryWarmer": graph["repositoryWarmer"] | {"graphSeconds": seconds}},
                    file=values, chart=package, release="git-rs", error="graphSeconds")
@@ -758,6 +763,7 @@ def main():
         ({"repositoryWarmer": {"jobSeconds": 301}}, "jobSeconds"),
         ({"repositoryWarmer": {"graphLanes": 33}}, "graphLanes"),
         ({"repositoryWarmer": {"graphLanes": 2}}, "requires graphSeconds"),
+        ({"repositoryWarmer": {"graphPublishSeconds": 1800}}, "requires graphSeconds"),
         ({"packThreads": 0}, "packThreads"),
         ({"packThreads": 5}, "packThreads"),
         ({"packThreads": "auto"}, "packThreads"),

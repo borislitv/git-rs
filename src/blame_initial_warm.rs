@@ -38,6 +38,7 @@ pub(super) struct Limits {
     pub range_bytes: usize,
     pub adaptive: bool,
     pub(super) graph: Option<Duration>,
+    pub(super) graph_publish: Duration,
     pause: Duration,
 }
 
@@ -66,6 +67,7 @@ impl Limits {
             pause: Duration::from_millis(pause),
             adaptive: false,
             graph: None,
+            graph_publish: Duration::from_secs(seconds),
         };
         if adaptive {
             let memory = setting("GIT_RS_WARM_MEMORY_LIMIT_BYTES", 0, isize::MAX as u64)? as usize;
@@ -95,14 +97,27 @@ impl Limits {
                 return Err(invalid("GIT_RS_WARM_GRAPH_SECONDS must be in 2..=604800"));
             }
             limits.graph = Some(Duration::from_secs(seconds));
+            let publish = setting(
+                "GIT_RS_WARM_GRAPH_PUBLISH_SECONDS",
+                limits.quantum.as_secs(),
+                3600,
+            )?;
+            if publish < 2 {
+                return Err(invalid(
+                    "GIT_RS_WARM_GRAPH_PUBLISH_SECONDS must be at least 2",
+                ));
+            }
+            limits.graph_publish = Duration::from_secs(publish);
             let lanes = setting("GIT_RS_WARM_GRAPH_LANES", 1, 32)? as usize;
             limits.lanes = limits.lanes.min(lanes).min(limits.bytes / (4usize << 30));
             if limits.lanes == 0 {
                 return Err(invalid("graph warm needs at least 8 GiB container memory"));
             }
-        } else if std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some() {
+        } else if std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some()
+            || std::env::var_os("GIT_RS_WARM_GRAPH_PUBLISH_SECONDS").is_some()
+        {
             return Err(invalid(
-                "GIT_RS_WARM_GRAPH_LANES requires GIT_RS_WARM_GRAPH_SECONDS",
+                "graph lanes and publication require GIT_RS_WARM_GRAPH_SECONDS",
             ));
         }
         Ok(limits)

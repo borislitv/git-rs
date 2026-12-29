@@ -317,12 +317,20 @@ The worker first looks for each exact signed body. On a miss it runs ordinary
 blame across the graph instead of building linear summaries up to a merge.
 Each lane needs at least 4 GiB from the half of container memory available
 to jobs. CPU and memory can reduce the requested width. Large catalogs and
-outputs may need fewer lanes. Each source read still uses a short hold (at
-most 300 seconds plus cleanup). Set `repositoryWarmer.jobSeconds` high enough
-to stage one entire signed body in a single quantum. For large annotations use
-300 seconds. The path deadline includes the initial probe, attribution, waiting
-for the publication lane and publication itself. Raising `graphSeconds` does not
-raise the caps on individual holds or build leases. Pack preload uses the same configured
+outputs may need fewer lanes. With multiple lanes and more paths than lanes,
+the first wave starts with the paths changed by the most distinct commits in
+the census. Ties and the remaining work follow byte order. This never narrows
+the selection. An interrupted pass keeps its cursor order instead. Log target
+numbers still refer to byte order, not scheduling order.
+
+Each source read uses a short hold (`repositoryWarmer.jobSeconds`, at most
+300 seconds plus cleanup). For large annotations set `repositoryWarmer.graphPublishSeconds`
+(`GIT_RS_WARM_GRAPH_PUBLISH_SECONDS`, 2–3600, default `jobSeconds`) to allow
+one signed publication to span successive overlapping, rechecked source holds.
+The build deadline is fixed at publication admission. The path deadline includes
+the initial probe, attribution, waiting for the publication lane and publication
+itself. Raising `graphSeconds` does not raise the caps on individual holds or
+build leases. Pack preload uses the same configured
 time limit separately for each pack; the sweep has no single seven-day deadline.
 Replacement holds overlap for the same tip,
 generation, epoch and principal. A lost claim or changed source prevents

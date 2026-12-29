@@ -1,7 +1,7 @@
 //! Authenticated, immutable, complete Rust-core line-porcelain serving and reuse.
 use crate::derived_cache::{
     Access, ArtifactKey, ArtifactKind, BlameArtifacts, CacheConfig, CompleteArtifact, DerivedCache,
-    KeyParts, MAX_CHUNK_BYTES,
+    KeyParts, MAX_CHUNK_BYTES, StagedChunk,
 };
 use crate::repository::blame_source::Source;
 use crate::{Result, engine::Engine, invalid, process, protocol::Oid};
@@ -543,13 +543,16 @@ struct SourceAccess {
     source: Arc<Source>,
     key: ArtifactKey,
 }
+fn check_source(source: &Source, expected: &ArtifactKey, key: &ArtifactKey) -> Result<()> {
+    if key != expected {
+        return Err(invalid("blame cache authority scope mismatch"));
+    }
+    ProducerVersion::verified()?;
+    source.check()
+}
 impl Access for SourceAccess {
     fn check(&self, key: &ArtifactKey) -> Result<()> {
-        if key != &self.key {
-            return Err(invalid("blame cache authority scope mismatch"));
-        }
-        ProducerVersion::verified()?;
-        self.source.check()
+        check_source(&self.source, &self.key, key)
     }
 }
 pub(crate) fn artifact_key(
@@ -698,6 +701,25 @@ fn publish_body(
     budget: &CapacityBudget,
     observer: &Option<Arc<dyn Observer>>,
 ) -> Result<bool> {
+    let Some(staged) = stage_body(cache, build, body, control, budget, observer)? else {
+        return Ok(false);
+    };
+    staged.publish(build, writer, control, observer)
+}
+
+struct StagedBody {
+    artifacts: BlameArtifacts,
+    chunks: Vec<StagedChunk>,
+}
+
+fn stage_body(
+    cache: &DerivedCache,
+    build: &crate::derived_cache::BuildLease,
+    body: &CompletePorcelain,
+    control: &Control,
+    budget: &CapacityBudget,
+    observer: &Option<Arc<dyn Observer>>,
+) -> Result<Option<StagedBody>> {
     observe(observer, Phase::Staging, control)?;
     ProducerVersion::verified()?;
     let artifacts = BlameArtifacts::new(cache).with_body_limit(body.len() as usize);
@@ -715,7 +737,7 @@ fn publish_body(
             bytes = rest;
             if buffer.as_slice().len() == MAX_CHUNK_BYTES {
                 let Some(chunk) = artifacts.stage_chunk(build, buffer.as_slice())? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 chunks.push(chunk);
                 buffer.resize(0, 0)?;
@@ -724,18 +746,32 @@ fn publish_body(
     }
     if !buffer.as_slice().is_empty() {
         let Some(chunk) = artifacts.stage_chunk(build, buffer.as_slice())? else {
-            return Ok(false);
+            return Ok(None);
         };
         chunks.push(chunk);
     }
-    observe(observer, Phase::Publishing, control)?;
-    ProducerVersion::verified()?;
-    if let Some(writer) = writer {
-        artifacts.publish_body_authenticated(build, &chunks, |key, manifest| {
-            writer.body_tag(key, manifest, control)
-        })
-    } else {
-        artifacts.publish(build, ArtifactKind::CompleteBody, &chunks)
+    Ok(Some(StagedBody { artifacts, chunks }))
+}
+
+impl StagedBody {
+    fn publish(
+        self,
+        build: &crate::derived_cache::BuildLease,
+        writer: Option<&batch::WriterProof>,
+        control: &Control,
+        observer: &Option<Arc<dyn Observer>>,
+    ) -> Result<bool> {
+        observe(observer, Phase::Publishing, control)?;
+        ProducerVersion::verified()?;
+        if let Some(writer) = writer {
+            self.artifacts
+                .publish_body_authenticated(build, &self.chunks, |key, manifest| {
+                    writer.body_tag(key, manifest, control)
+                })
+        } else {
+            self.artifacts
+                .publish(build, ArtifactKind::CompleteBody, &self.chunks)
+        }
     }
 }
 

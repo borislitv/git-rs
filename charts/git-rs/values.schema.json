@@ -52,6 +52,7 @@
         "enabled":{"type":"boolean"},
         "adaptive":{"type":"boolean"},
         "graphSeconds":{"type":"integer","minimum":2,"maximum":604800},
+        "graphPublishSeconds":{"type":"integer","minimum":2,"maximum":3600},
         "graphLanes":{"type":"integer","minimum":1,"maximum":32},
         "replicas":{"type":"integer","minimum":1,"maximum":32},
         "repository":{"type":"string","maxLength":200,"pattern":"^($|/|[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*)$"},

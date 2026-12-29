@@ -68,7 +68,8 @@ fn runtime(once: bool, discover: bool) -> Result<()> {
     let interval = setting("GIT_RS_WARM_INTERVAL_SECONDS", 60, 3600)?;
     if !discover
         && (std::env::var_os("GIT_RS_WARM_GRAPH_SECONDS").is_some()
-            || std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some())
+            || std::env::var_os("GIT_RS_WARM_GRAPH_LANES").is_some()
+            || std::env::var_os("GIT_RS_WARM_GRAPH_PUBLISH_SECONDS").is_some())
     {
         return Err(invalid("graph warm requires warm-repository"));
     }
