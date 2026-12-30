@@ -807,11 +807,13 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-From 0.1.15 to 0.1.16 the schemas and grants are unchanged. Upgrade the readers
-and workers together. Budget for a cold blame pass with the new producer. For
-[dedicated graph warming](docs/warm-reconcile-runtime.md#deep-merge-histories)
+Upgrading from 0.1.15 or 0.1.16 to 0.1.17 does not change schemas or grants.
+Upgrade readers and workers together. Budget for a cold blame pass with the
+new producer. For [dedicated graph warming](docs/warm-reconcile-runtime.md#deep-merge-histories)
 set `repositoryWarmer.graphSeconds` to the required path budget, up to 604800.
-This does not raise the reader hold cap or authorize stale results.
+If large results time out during cache publication, set `repositoryWarmer.graphPublishSeconds`
+to 2–3600 seconds instead of the default `jobSeconds`. Publication must still
+finish within the path budget. Individual reader holds stay short.
 
 From 0.1.14 or earlier, drain source writers, readers, workers and maintenance.
 Run `git-rs migrate` on the writable source primary, even on layout 3. For an
