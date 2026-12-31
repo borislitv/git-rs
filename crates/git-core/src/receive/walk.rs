@@ -1,6 +1,6 @@
 use super::semantics::Edge;
-use super::storage::{ChargedVec, Map, Set};
-use super::{PriorClosure, ReceiveLimits, Warning, nonnull, semantics};
+use super::storage::{ChargedVec, Map, Set, sort_controlled};
+use super::{Command, PriorClosure, ReceiveLimits, Warning, nonnull, semantics};
 use crate::objects::{Result, VerifiedObject, invalid};
 use crate::{SnapshotSession, VerifiedObjectProvider};
 use gix_hash::ObjectId;
@@ -35,16 +35,31 @@ fn leaf_tree(id: &ObjectId, data: &[u8], control: &crate::Control) -> Result<boo
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+struct Completion {
+    kind: Kind,
+    warned: bool,
+}
+
+impl Completion {
+    fn clean(kind: Kind) -> Self {
+        Self {
+            kind,
+            warned: false,
+        }
+    }
+}
+
 pub(super) struct Work<'a, P> {
     snapshot: &'a SnapshotSession<P>,
+    prior: Option<&'a dyn PriorClosure>,
     limits: ReceiveLimits,
     decoded: u64,
     reads: usize,
     edges: usize,
-    complete: Set<ObjectId>,
-    warned: Set<ObjectId>,
-    packed_complete: Option<Map<ObjectId, Kind>>,
-    gitmodules_done: Set<ObjectId>,
+    visited: usize,
+    complete: Map<ObjectId, Completion>,
+    gitmodules: Map<ObjectId, bool>,
     warnings_seen: Set<(ObjectId, semantics::WarningKind)>,
     warnings: ChargedVec<Warning>,
 }
@@ -53,33 +68,54 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
     pub fn new(
         snapshot: &'a SnapshotSession<P>,
         limits: ReceiveLimits,
-        packed: bool,
+        prior: Option<&'a dyn PriorClosure>,
     ) -> Result<Self> {
+        // Proven boundaries are exempt from the new-object limit, but each
+        // still needs a verified read. Packed inventory has no prior source.
+        let max_complete = if prior.is_some() {
+            limits.max_object_reads
+        } else {
+            snapshot.limits.max_graph_objects
+        };
         Ok(Self {
             snapshot,
+            prior,
             limits,
             decoded: 0,
             reads: 0,
             edges: 0,
-            complete: Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?,
-            warned: Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?,
-            packed_complete: packed
-                .then(|| Map::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects))
-                .transpose()?,
-            gitmodules_done: Set::new(
-                snapshot.capacity.clone(),
-                snapshot.limits.max_graph_objects,
-            )?,
+            visited: 0,
+            complete: Map::new(snapshot.capacity.clone(), max_complete)?,
+            gitmodules: Map::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?,
             warnings_seen: Set::new(snapshot.capacity.clone(), limits.max_warnings)?,
             warnings: ChargedVec::new(snapshot.capacity.clone(), limits.max_warnings)?,
         })
     }
 
+    fn record(&mut self, id: ObjectId, result: Completion, prior: bool) -> Result<()> {
+        if !prior {
+            if self.visited >= self.snapshot.limits.max_graph_objects {
+                return Err(invalid("receive visited-object limit exceeded"));
+            }
+            self.visited += 1;
+        }
+        self.complete.insert(id, result, &self.snapshot.control)
+    }
+
     pub fn complete_packed_leaf(&mut self, id: ObjectId, kind: Kind) -> Result<()> {
-        if kind == Kind::Blob
-            && let Some(complete) = &mut self.packed_complete
-        {
-            complete.insert(id, kind, &self.snapshot.control)?;
+        if kind == Kind::Blob {
+            self.record(id, Completion::clean(kind), false)?;
+        }
+        Ok(())
+    }
+
+    pub fn complete_incoming_blob(&mut self, id: ObjectId) -> Result<()> {
+        if self.complete.get(&id).is_none() {
+            let proven = match self.prior {
+                Some(prior) => prior.contains_leaf(&id)?,
+                None => false,
+            };
+            self.record(id, Completion::clean(Kind::Blob), proven)?;
         }
         Ok(())
     }
@@ -152,39 +188,22 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
     }
 
     pub fn warning_free(&self, id: &ObjectId) -> bool {
-        !self.warned.contains(id)
+        self.complete.get(id).is_some_and(|result| !result.warned)
     }
 
-    pub fn closure(
-        &mut self,
-        root: ObjectId,
-        expected: Option<Kind>,
-        prior: Option<&dyn PriorClosure>,
-    ) -> Result<()> {
-        if let Some(kind) = self.packed_complete.as_ref().and_then(|map| map.get(&root)) {
-            self.snapshot.control.check()?;
-            if expected.is_some_and(|expected| expected != *kind) {
+    pub fn closure(&mut self, root: ObjectId, expected: Option<Kind>) -> Result<()> {
+        self.snapshot.control.check()?;
+        if let Some(result) = self.complete.get(&root) {
+            if expected.is_some_and(|expected| expected != result.kind) {
                 return Err(invalid("unexpected receive root object type"));
             }
             return Ok(());
         }
-        // An ordinary root needs a verified read to establish its type.
-        // Consume that same object on the first frame; never hold its bytes
-        // across the traversal of its children. Packed roots use headers.
-        let mut root_object = if self.packed_complete.is_none() {
-            Some(self.read(&root)?)
-        } else {
-            None
-        };
-        let kind = match &root_object {
-            Some(object) => object.header().kind,
-            None => {
-                self.snapshot
-                    .header(&root)?
-                    .ok_or_else(|| invalid("missing packed receive root"))?
-                    .kind
-            }
-        };
+        // Consume this read on the first frame; never hold its bytes across
+        // the traversal of its children or issue a separate header lookup.
+        let object = self.read(&root)?;
+        let kind = object.header().kind;
+        let mut root_object = Some(object);
         if expected.is_some_and(|expected| expected != kind) {
             return Err(invalid("unexpected receive root object type"));
         }
@@ -216,31 +235,24 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
             match frame {
                 Frame::Leave(id, kind, parent_warned) => {
                     active.remove(&id);
-                    if let Some(complete) = &mut self.packed_complete {
-                        complete.insert(id, kind, &snapshot.control)?;
-                    } else {
-                        self.complete.insert(id, &snapshot.control)?;
-                        if warned {
-                            self.warned.insert(id, &snapshot.control)?;
-                        }
-                    }
+                    self.record(id, Completion { kind, warned }, false)?;
                     warned |= parent_warned;
                 }
                 Frame::Enter(edge) => {
-                    if let Some(kind) = self
-                        .packed_complete
-                        .as_ref()
-                        .and_then(|map| map.get(&edge.id))
-                    {
-                        if *kind != edge.kind {
+                    let completed = self.complete.get(&edge.id).copied();
+                    if let Some(result) = completed {
+                        if result.kind != edge.kind {
                             return Err(invalid("receive graph edge type mismatch"));
                         }
-                        if !edge.gitmodules || self.gitmodules_done.contains(&edge.id) {
+                        warned |= result.warned;
+                        if !edge.gitmodules {
+                            continue;
+                        }
+                        if let Some(parse_warning) = self.gitmodules.get(&edge.id) {
+                            warned |= *parse_warning;
                             continue;
                         }
                     }
-                    // Check type even if a different typed edge visited this ID.
-                    // An OID-only visited fast path before this check is unsound.
                     let object = match root_object.take() {
                         Some(object) => {
                             debug_assert_eq!(edge.id, root);
@@ -251,48 +263,35 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                     if object.header().kind != edge.kind {
                         return Err(invalid("receive graph edge type mismatch"));
                     }
-                    // Filename-derived context must be checked before an OID-only
-                    // completion shortcut, including a previously ordinary blob.
-                    if edge.gitmodules
-                        && self.gitmodules_done.insert(edge.id, &snapshot.control)?
-                        && super::gitmodules::validate(
+                    // A .gitmodules warning belongs to each naming tree, not
+                    // to the same bytes reached through an ordinary blob edge.
+                    if edge.gitmodules {
+                        let parse_warning = super::gitmodules::validate(
                             object.as_slice(),
                             &snapshot.control,
                             &snapshot.capacity,
                             snapshot.limits.max_metadata_bytes,
-                        )?
-                    {
-                        let warning = Warning {
-                            object: edge.id,
-                            kind: semantics::WarningKind::GitmodulesParse,
-                        };
-                        if self
-                            .warnings_seen
-                            .insert((edge.id, warning.kind), &snapshot.control)?
-                        {
-                            self.warnings.push(warning, &snapshot.control)?;
+                        )?;
+                        self.gitmodules
+                            .insert(edge.id, parse_warning, &snapshot.control)?;
+                        if parse_warning {
+                            self.warnings.push(
+                                Warning {
+                                    object: edge.id,
+                                    kind: semantics::WarningKind::GitmodulesParse,
+                                },
+                                &snapshot.control,
+                            )?;
+                            warned = true;
                         }
-                    }
-                    // This diagnostic belongs to the naming tree, not to
-                    // the same bytes reached through an ordinary blob edge.
-                    if edge.gitmodules {
-                        warned |= self
-                            .warnings_seen
-                            .contains(&(edge.id, semantics::WarningKind::GitmodulesParse));
+                        if completed.is_some() {
+                            continue;
+                        }
                     }
                     if active.contains(&edge.id) {
                         return Err(invalid("receive object graph cycle"));
                     }
-                    if self.complete.contains(&edge.id)
-                        || self
-                            .packed_complete
-                            .as_ref()
-                            .is_some_and(|map| map.get(&edge.id).is_some())
-                    {
-                        warned |= self.warned.contains(&edge.id);
-                        continue;
-                    }
-                    if let Some(prior) = prior {
+                    if let Some(prior) = self.prior {
                         let leaf = edge.kind == Kind::Blob
                             || (edge.kind == Kind::Tree
                                 && leaf_tree(&edge.id, object.as_slice(), &snapshot.control)?);
@@ -302,6 +301,7 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
                             prior.contains(&edge.id)?
                         };
                         if closed {
+                            self.record(edge.id, Completion::clean(edge.kind), true)?;
                             continue;
                         }
                     }
@@ -316,19 +316,81 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
         Ok(())
     }
 
-    /// Called only after typed closure of the complete descendant graph.
-    pub fn is_fast_forward(
-        &mut self,
-        ancestor: ObjectId,
-        descendant: ObjectId,
-        branch: bool,
-    ) -> Result<bool> {
-        if self.read(&ancestor)?.header().kind != Kind::Commit {
-            if !branch {
-                return Ok(false);
+    /// Called only after typed closure of every new target. Group only the
+    /// ancestry queries; both result vectors stay in command order.
+    pub fn fast_forwards(&mut self, commands: &[Command]) -> Result<ChargedVec<bool>> {
+        let snapshot = self.snapshot;
+        let mut results = ChargedVec::new(snapshot.capacity.clone(), commands.len())?;
+        let mut queries = ChargedVec::new(snapshot.capacity.clone(), commands.len())?;
+        for (i, command) in commands.iter().enumerate() {
+            let trivial = command.old().is_null() || command.old() == command.new();
+            results.push(trivial, &snapshot.control)?;
+            if !trivial && !command.new().is_null() && !command.name().starts_with(b"refs/tags/") {
+                queries.push(i, &snapshot.control)?;
             }
-            return Err(invalid("old branch target is not a physical commit"));
         }
+        sort_controlled(
+            queries.as_mut_slice(),
+            &snapshot.capacity,
+            &snapshot.control,
+            |&a, &b| commands[a].new().cmp(&commands[b].new()),
+        )?;
+        let mut rest = queries.as_slice();
+        while let Some(&first) = rest.first() {
+            let tip = commands[first].new();
+            let end = rest.partition_point(|&i| commands[i].new() == tip);
+            let (group, tail) = rest.split_at(end);
+            rest = tail;
+            // Each unique old commit has a representative result slot.
+            // Non-commit old objects are legal only outside refs/heads/.
+            let mut wanted = Map::new(snapshot.capacity.clone(), group.len())?;
+            let mut remaining = 0;
+            for &i in group {
+                snapshot.control.check()?;
+                let old = commands[i].old();
+                let slot = match wanted.get(&old) {
+                    Some(&slot) => slot,
+                    None => {
+                        let kind = match self.complete.get(&old) {
+                            Some(result) => result.kind,
+                            None => self.read(&old)?.header().kind,
+                        };
+                        let slot = (kind == Kind::Commit).then_some(i);
+                        remaining += usize::from(slot.is_some());
+                        wanted.insert(old, slot, &snapshot.control)?;
+                        slot
+                    }
+                };
+                if slot.is_none() && commands[i].name().starts_with(b"refs/heads/") {
+                    return Err(invalid("old branch target is not a physical commit"));
+                }
+            }
+            if remaining == 0
+                || self
+                    .complete
+                    .get(&tip)
+                    .is_some_and(|r| r.kind != Kind::Commit)
+            {
+                continue;
+            }
+            self.mark_ancestors(tip, &wanted, remaining, results.as_mut_slice())?;
+            for &i in group {
+                snapshot.control.check()?;
+                if let Some(&Some(slot)) = wanted.get(&commands[i].old()) {
+                    results.as_mut_slice()[i] = results.as_slice()[slot];
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn mark_ancestors(
+        &mut self,
+        descendant: ObjectId,
+        wanted: &Map<ObjectId, Option<usize>>,
+        mut remaining: usize,
+        results: &mut [bool],
+    ) -> Result<()> {
         let snapshot = self.snapshot;
         let mut pending =
             ChargedVec::new(snapshot.capacity.clone(), snapshot.limits.max_graph_edges)?;
@@ -336,35 +398,35 @@ impl<'a, P: VerifiedObjectProvider> Work<'a, P> {
         pending.push(descendant, &snapshot.control)?;
         while let Some(id) = pending.pop() {
             snapshot.control.check()?;
-            if id == ancestor {
-                return Ok(true);
-            }
             if !seen.insert(id, &snapshot.control)? {
                 continue;
             }
             let object = self.read(&id)?;
             if object.header().kind != Kind::Commit {
-                if !branch && id == descendant {
-                    return Ok(false);
-                }
                 return Err(invalid("branch parent is not a commit"));
             }
-            let mut direct_parent = false;
             self.inspect(&id, Kind::Commit, object.as_slice(), |edge| {
                 if edge.parent {
-                    if edge.id == ancestor {
-                        direct_parent = true;
-                    } else {
+                    if let Some(slot) = wanted.get(&edge.id) {
+                        let slot = slot.ok_or_else(|| invalid("branch parent is not a commit"))?;
+                        if !results[slot] {
+                            results[slot] = true;
+                            remaining -= 1;
+                        }
+                    }
+                    // A match is not a traversal boundary: another requested
+                    // old commit may be farther back, even inside prior closure.
+                    if remaining != 0 {
                         pending.push(edge.id, &snapshot.control)?;
                     }
                 }
                 Ok(())
             })?;
-            if direct_parent {
-                return Ok(true);
+            if remaining == 0 {
+                break;
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     pub fn finish(self) -> ChargedVec<Warning> {

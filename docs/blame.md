@@ -241,7 +241,7 @@ fail startup. It is not an attribution/tuning selector or a qualification verdic
 | Live admitted blame job capacity | 1 GiB | 4 GiB |
 | Decoder object slots / header slots | 4096 / 4096 | 4096 / 4096 |
 | Decoder entry-capacity quota | 32 MiB | 512 MiB |
-| Maximum decoder entry | 1 MiB | 128 MiB |
+| Maximum decoder entry | 8 MiB | 128 MiB |
 | Retained mapped decoder workspace | 0 | 64 MiB |
 | Per-physical-chain expanded decode work | 256 MiB | 8 GiB |
 

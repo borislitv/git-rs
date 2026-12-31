@@ -41,7 +41,7 @@ pub(super) fn delete(job: &Job, store: &Store, batch: usize) -> Result<()> {
     job.check()?;
     store.require_unversioned()?;
     let rows = metadata::sql(&format!(
-        "BEGIN; DO $job$ BEGIN PERFORM maintenance_assert_job({}); END $job$; SELECT object_key FROM retired_objects t WHERE t.repo_id={}::uuid AND t.delete_after<=clock_timestamp() AND NOT EXISTS(SELECT 1 FROM packs p WHERE p.pack_key=t.object_key OR p.idx_key=t.object_key) ORDER BY t.delete_after,t.object_key LIMIT {batch}; COMMIT;",
+        "BEGIN; DO $job$ BEGIN PERFORM maintenance_assert_job({}); END $job$; SELECT object_key FROM retired_objects t WHERE t.repo_id={}::uuid AND t.delete_after<=(SELECT clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM packs p WHERE p.pack_key=t.object_key OR p.idx_key=t.object_key) ORDER BY t.delete_after,t.object_key LIMIT {batch}; COMMIT;",
         job.args(),
         text(&job.repo)
     ))?;

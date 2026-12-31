@@ -649,6 +649,17 @@ pub(crate) enum ReceiveEvidence {
     },
 }
 
+pub(crate) fn set_catalog_limit(transaction: &mut String) -> Result<()> {
+    // The trigger counts actual inserts under the repository lock. Scope the
+    // operator's bound to this transaction, never to a pooled connection.
+    write!(
+        transaction,
+        "SET LOCAL git_rs.catalog_index_bytes = '{}'; ",
+        crate::capacity_limits::get().index_bytes
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_receive(
     snapshot: &Snapshot,
@@ -675,13 +686,7 @@ pub(crate) fn publish_receive(
     // call range below is also the exact retry witness after an unknown COMMIT.
     let mut transaction = String::with_capacity(manifest.len() * 4 + 4096);
     transaction.push_str("BEGIN; SET LOCAL synchronous_commit=on; ");
-    // The trigger counts actual inserts under the repository lock. Scope the
-    // operator's bound to this transaction, never to a pooled connection.
-    write!(
-        transaction,
-        "SET LOCAL git_rs.catalog_index_bytes = '{}'; ",
-        crate::capacity_limits::get().index_bytes
-    )?;
+    set_catalog_limit(&mut transaction)?;
     let call_start = transaction.len();
     write!(
         transaction,

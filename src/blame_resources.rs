@@ -122,16 +122,15 @@ impl ResourceProfile {
     }
 
     pub fn decoder_options(self) -> DecoderOptions {
+        let cache_bytes = match self {
+            Self::BaselineV1 => 32 * 1024 * 1024,
+            Self::LargeV1 => 512 * 1024 * 1024,
+        };
         DecoderOptions {
             cache_slots: 4096,
-            cache_bytes: match self {
-                Self::BaselineV1 => 32 * 1024 * 1024,
-                Self::LargeV1 => 512 * 1024 * 1024,
-            },
-            max_cache_entry_bytes: match self {
-                Self::BaselineV1 => 1024 * 1024,
-                Self::LargeV1 => 128 * 1024 * 1024,
-            },
+            cache_bytes,
+            // Leave room for adjacent versions without raising the total quota.
+            max_cache_entry_bytes: cache_bytes / 4,
             header_slots: 4096,
             // Used by mapped PackSet only, not the serving RangePackSet path.
             retained_workspace_bytes: match self {

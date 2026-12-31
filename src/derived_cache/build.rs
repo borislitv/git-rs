@@ -46,7 +46,7 @@ pub enum BuildLookup {
 /// cleanup. A cache lease never extends a request's source lease or authorizes it.
 pub struct BuildLease {
     pub(super) cache: Arc<Inner>,
-    pub(super) key: ArtifactKey,
+    pub(super) key: Arc<ArtifactKey>,
     pub(super) token: String,
     pub(super) generation: i64,
     pub(super) access: Arc<dyn Access>,
@@ -94,7 +94,7 @@ impl BlameBuilds {
         let remaining = u64::try_from(rows[0].try_get::<_, i64>(2)?.max(0))?;
         let lease = BuildLease {
             cache: self.cache.inner.clone(),
-            key: key.clone(),
+            key: Arc::new(key.clone()),
             token,
             generation: rows[0].try_get(1)?,
             access,
@@ -148,16 +148,14 @@ impl BuildLease {
 
     /// Executes on the caller's already-admitted execution thread, with one
     /// scoped I/O heartbeat. This creates neither a CPU pool nor suspended-DAG
-    /// state. One waiter's cancellation must not cancel this independently owned
-    /// job; callers arrange source/permit ownership before invoking it.
+    /// state. Inherit the executing job's operation, not the waiter that claimed
+    /// the lease. A standalone job is bounded by the exact build deadline.
     pub fn run_with_renewal<T: Send>(&self, work: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         self.check_local()?;
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let operation =
-            Operation::new(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0));
+        let operation = Operation::bounded(self.deadline);
         operation.enter(|| {
             self.check_authority()?;
-            std::thread::scope(|scope| {
+            let value = std::thread::scope(|scope| {
                 let (done, finished) = mpsc::channel();
                 let operation = operation.clone();
                 scope.spawn(move || {
@@ -170,6 +168,7 @@ impl BuildLease {
                     }
                 });
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.check_local()?;
                     let value = work(self)?;
                     // Losing optional cache authority forbids further durable
                     // publication, not use of a complete local result. Source
@@ -182,7 +181,10 @@ impl BuildLease {
                 .unwrap_or_else(|_| Err(invalid("blame-build callback panicked")));
                 let _ = done.send(());
                 result
-            })
+            })?;
+            // The final source check and a heartbeat join can both block.
+            self.check_local()?;
+            Ok(value)
         })
     }
 
@@ -251,7 +253,7 @@ impl BuildLease {
         }
         Ok(Some(Claim {
             cache: self.cache.clone(),
-            key: self.key.clone(),
+            key: self.key().clone(),
             token,
             generation: rows[0].try_get(1)?,
         }))

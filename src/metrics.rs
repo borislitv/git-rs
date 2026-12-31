@@ -28,6 +28,7 @@ pub enum ServiceEvent {
     HttpOperationFailed,
     SshOperationFailed,
     HttpAcceptFailed,
+    SshAcceptFailed,
     HealthAcceptFailed,
     RequestThreadStartFailed,
     HookRejected,
@@ -46,6 +47,7 @@ impl ServiceEvent {
             Self::HttpOperationFailed => b"git_rs_error event=http_operation_failed\n",
             Self::SshOperationFailed => b"git_rs_error event=ssh_operation_failed\n",
             Self::HttpAcceptFailed => b"git_rs_error event=http_accept_failed\n",
+            Self::SshAcceptFailed => b"git_rs_error event=ssh_accept_failed\n",
             Self::HealthAcceptFailed => b"git_rs_error event=health_accept_failed\n",
             Self::RequestThreadStartFailed => b"git_rs_error event=request_thread_start_failed\n",
             Self::HookRejected => b"git_rs_error event=hook_rejected\n",
@@ -113,6 +115,36 @@ pub fn service_event(event: ServiceEvent) -> bool {
     };
     let _ = logs.writer.clone().write_all(event.record());
     true
+}
+
+/// Startup handshakes share the ordered, bounded service queue. Only bound
+/// addresses, never command-line strings or request data, enter these records.
+pub enum Startup {
+    Health(std::net::SocketAddr),
+    Http(std::net::SocketAddr),
+    DevelopmentHttp(std::net::SocketAddr),
+    AnonymousHttp(std::net::SocketAddr),
+    Ssh,
+}
+
+impl Startup {
+    pub fn announce(self) {
+        let Some(Ok(logs)) = SERVICE_LOGS.get() else {
+            return;
+        };
+        let mut writer = logs.writer.clone();
+        let (label, address) = match self {
+            Self::Health(address) => ("health", address),
+            Self::Http(address) => ("HTTP", address),
+            Self::DevelopmentHttp(address) => ("development HTTP", address),
+            Self::AnonymousHttp(address) => ("anonymous HTTP", address),
+            Self::Ssh => {
+                let _ = writer.write_all(b"SSH bridge ready\n");
+                return;
+            }
+        };
+        let _ = writer.write_all(format!("{label} {address}\n").as_bytes());
+    }
 }
 
 /// Only for the process-exit reporter, after the service guard has been

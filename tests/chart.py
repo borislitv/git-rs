@@ -280,6 +280,9 @@ def repository_ha_contracts(helm, reject):
                     "1000", "64", "4096", "4", "128"]
         autosized = discovery | {"adaptive": True, "replicas": 2, "initialSegments": 65536,
                                  "resources": {"limits": {"cpu": "32", "memory": "64Gi"}}}
+        low = autosized | {"resources": {"limits": {"cpu": "1", "memory": "3Gi"}}}
+        reject(root_values | {"repositoryWarmer": low}, file=values, chart=package, release="git-rs",
+               error="adaptive warming requires at least 4 GiB")
         scaled = render(helm, root_values | {"repositoryWarmer": autosized}, file=values, chart=package,
                         release="git-rs")
         deployment = resource(scaled, "Deployment", "git-rs-warmer")["spec"]

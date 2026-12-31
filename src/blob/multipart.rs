@@ -100,7 +100,12 @@ impl git_rs_core::receive::packed::PackRanges for StagedPack {
                 .map_err(|_| invalid("staged range cache stopped"))?;
             if slot.as_ref().is_none_or(|(id, _)| *id != block) {
                 let length = usize::try_from((self.size - start).min(PART_BYTES as u64))?;
-                let mut page = self.budget.buffer(length)?;
+                // Unpublish before overwriting. Release the old charge when
+                // switching between a full block and the shorter final block.
+                let mut page = match slot.take().filter(|(_, page)| page.capacity() == length) {
+                    Some((_, page)) => page,
+                    None => self.budget.buffer(length)?,
+                };
                 page.resize_controlled(length, 0, control)?;
                 // OFS lanes run on scoped threads. Enter the original operation
                 // there too, so each range observes the same cancellation owner.

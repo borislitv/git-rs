@@ -80,26 +80,37 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
         });
     }
 
-    let mut forbidden = Set::new(snapshot.capacity.clone(), max)?;
-    for id in request.deepen_not.as_slice() {
-        if snapshot
-            .header(id)?
-            .is_none_or(|header| header.kind != Kind::Commit)
-        {
-            return Err(invalid("deepen-not ref must peel to a commit"));
+    let forbidden = if request.deepen_not.as_slice().is_empty() {
+        None
+    } else {
+        let mut excluded = Set::new(snapshot.capacity.clone(), max)?;
+        for id in request.deepen_not.as_slice() {
+            if excluded.insert(*id, &snapshot.control)?
+                && snapshot
+                    .header(id)?
+                    .is_none_or(|header| header.kind != Kind::Commit)
+            {
+                return Err(invalid("deepen-not ref must peel to a commit"));
+            }
         }
-        let history = snapshot.reachable_from_refs([(b"excluded".as_slice(), *id)])?;
-        for id in history.iter() {
-            forbidden.insert(id, &snapshot.control)?;
-        }
-    }
+        Some(snapshot.excluded_commits(&excluded)?)
+    };
     let mut roots = ChargedVec::new(snapshot.capacity.clone(), max)?;
+    let mut unique = Set::new(snapshot.capacity.clone(), max)?;
     for id in request.wants.as_slice() {
-        let (id, kind) = snapshot.peel_tags(*id, SnapshotSession::transfer_header)?;
-        if kind == Kind::Commit {
-            roots.push(id, &snapshot.control)?;
+        snapshot.control.check()?;
+        let index = session
+            .advertised
+            .get(id)
+            .ok_or_else(|| invalid("want was not an authorized advertised object"))?;
+        let reference = &session.refs.as_slice()[*index];
+        if reference.target_kind == Kind::Commit
+            && unique.insert(reference.target(), &snapshot.control)?
+        {
+            roots.push(reference.target(), &snapshot.control)?;
         }
     }
+    drop(unique);
     let mut included = Set::new(snapshot.capacity.clone(), max)?;
     let mut ordered = ChargedVec::new(snapshot.capacity.clone(), max)?;
     let mut pending = ChargedVec::new(snapshot.capacity.clone(), snapshot.limits.max_graph_edges)?;
@@ -143,7 +154,9 @@ pub(super) fn compute<P: VerifiedObjectProvider>(
         snapshot.control.check()?;
         // FIFO parent edges have unit cost: the first visit has minimal depth,
         // including when one commit has several paths through a merge.
-        if !seen.insert(id, &snapshot.control)? || forbidden.contains(&id) {
+        if !seen.insert(id, &snapshot.control)?
+            || forbidden.as_ref().is_some_and(|set| set.contains(&id))
+        {
             continue;
         }
         let commit = links(snapshot, id)?;

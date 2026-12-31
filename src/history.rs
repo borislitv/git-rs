@@ -512,6 +512,7 @@ fn publish_truncation(principal: &str, prepared: &TruncateReady) -> Result<()> {
         text(&pack.pack_key),
         text(&pack.idx_key)
     );
+    metadata::set_catalog_limit(&mut query)?;
     query.push_str(&format!("INSERT INTO retired_objects(repo_id,object_key,retired_epoch,retirement_operation,reason) SELECT repo_id,pack_key,{},{}::uuid,'owner-truncation' FROM packs WHERE repo_id={id}::uuid UNION ALL SELECT repo_id,idx_key,{},{}::uuid,'owner-truncation' FROM packs WHERE repo_id={id}::uuid ON CONFLICT DO NOTHING; DELETE FROM packs WHERE repo_id={id}::uuid; DELETE FROM refs WHERE repo_id={id}::uuid; DELETE FROM ref_updates WHERE operation_id IN (SELECT id FROM operations WHERE repo_id={id}::uuid); DELETE FROM operations WHERE repo_id={id}::uuid; UPDATE repositories SET generation=generation+1,storage_epoch=storage_epoch+1 WHERE id={id}::uuid;", snapshot.storage_epoch + 1,text(operation), snapshot.storage_epoch + 1,text(operation)));
     for (name, oid) in refs {
         query.push_str(&format!(

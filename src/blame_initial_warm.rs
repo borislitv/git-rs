@@ -200,6 +200,8 @@ pub(super) enum Completion {
 
 #[derive(Default)]
 pub(super) struct Resume {
+    // Belongs to the unfinished path, not its evictable producer state.
+    remaining: Option<Duration>,
     lineage: Option<Box<lineage::Checkpoint>>,
     lineage_floor: usize,
     segment: Option<Box<Segment>>,
@@ -215,7 +217,6 @@ struct Segment {
     next: gix_hash::ObjectId,
     traversed: usize,
     segments: u64,
-    remaining: Duration,
 }
 
 struct Rotation<'a> {
@@ -224,6 +225,10 @@ struct Rotation<'a> {
 }
 
 impl Resume {
+    fn deadline(&mut self, now: Instant, total: Duration) -> Instant {
+        now + self.remaining.take().unwrap_or(total)
+    }
+
     pub(super) fn cost(&self) -> usize {
         self.lineage.as_ref().map_or(0, |prefix| prefix.cost())
             + self.segment.as_ref().map_or(0, |s| s.budget.used() + 8192)
@@ -237,6 +242,43 @@ impl Resume {
     }
 }
 
+#[test]
+fn evicted_segment_replay_spends_only_the_unfinished_paths_time() -> Result<()> {
+    let next = gix_hash::ObjectId::from([1; 20]);
+    let mut resume = Resume {
+        remaining: Some(Duration::from_millis(12)),
+        segment_floor: 2,
+        segment: Some(Box::new(Segment {
+            budget: CapacityBudget::new(1024),
+            receipt: LocalSegmentRun::default(),
+            target: Target {
+                repo: "repo".into(),
+                branch: b"refs/heads/main".to_vec(),
+                principal: "reader".into(),
+                query: Request::from_raw(crate::protocol::Oid([1; 20]), b"path".to_vec())?,
+                generation: 1,
+                epoch: 1,
+            },
+            next,
+            traversed: 2,
+            segments: 1,
+        })),
+        ..Resume::default()
+    };
+    assert!(resume.evict() > 0);
+    assert_eq!(resume.cost(), 0);
+    assert_eq!(resume.segment_floor, 2);
+    let now = Instant::now();
+    let total = Duration::from_secs(60);
+    assert_eq!(resume.deadline(now, total), now + Duration::from_millis(12));
+    // Completion consumes the saved allowance; the next path has its own.
+    assert_eq!(resume.deadline(now, total), now + total);
+    resume.remaining = Some(Duration::ZERO);
+    resume.evict();
+    assert_eq!(resume.deadline(now, total), now);
+    Ok(())
+}
+
 // Only repository discovery has a durable, authenticated continuation. The
 // fixed-slot warmer and the local segmented fallback keep their own deadlines.
 pub(super) fn run_head(
@@ -248,13 +290,7 @@ pub(super) fn run_head(
     resume: &mut Resume,
     mut yield_after_progress: impl FnMut() -> Result<bool>,
 ) -> Result<Completion> {
-    let remaining = resume
-        .lineage
-        .as_ref()
-        .map(|p| p.remaining)
-        .or_else(|| resume.segment.as_ref().map(|s| s.remaining))
-        .unwrap_or(limits.total);
-    let end = Instant::now() + remaining;
+    let end = resume.deadline(Instant::now(), limits.total);
     if limits.adaptive
         && resume.segment_floor == 0
         && let Some(status) = lineage::build(
@@ -526,6 +562,7 @@ fn segmented(
                         && (r.poll)()?
                     {
                         r.resume.segment_floor = traversed;
+                        r.resume.remaining = Some(end.saturating_duration_since(Instant::now()));
                         r.resume.segment = Some(Box::new(Segment {
                             budget,
                             receipt,
@@ -533,7 +570,6 @@ fn segmented(
                             next,
                             traversed,
                             segments,
-                            remaining: end.saturating_duration_since(Instant::now()),
                         }));
                         return Ok(Completion::Suspended);
                     }

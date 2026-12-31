@@ -3,6 +3,7 @@
 
 use crate::{
     SnapshotSession, VerifiedObjectProvider,
+    executor::CapacityError,
     objects::{Result, invalid, metadata_header_end},
     storage::{ChargedVec, Map, Set},
 };
@@ -81,6 +82,57 @@ enum Frame {
     Leave(ObjectId),
 }
 
+type TagCandidate = std::result::Result<(ObjectId, ObjectId), crate::StopReason>;
+
+// include-tag prepends eligible tag closures in reverse ref order (the walk is
+// LIFO). A tag can point into *any* shared subtree. Preserve the exact pack
+// order without re-probing objects or decoding that subtree a second time.
+struct TagOrder {
+    children: ChargedVec<ObjectId>,
+    ranges: Map<ObjectId, (usize, usize)>,
+}
+
+impl TagOrder {
+    // Replay is a small incremental-fetch optimization, not an inventory of
+    // every edge in a clone. Larger graphs keep just the live DFS stack.
+    const MAX_EDGES: usize = 4096;
+
+    fn apply<P: VerifiedObjectProvider>(
+        self,
+        session: &SnapshotSession<P>,
+        selection: &mut ObjectSelection,
+        mut tags: ChargedVec<ObjectId>,
+    ) -> Result<()> {
+        let control = &session.control;
+        let mut ordered = ChargedVec::new(session.capacity.clone(), selection.len())?;
+        let mut seen = Set::new(session.capacity.clone(), session.limits.max_graph_objects)?;
+        while let Some(id) = tags.pop() {
+            if !seen.insert(id, control)? {
+                continue;
+            }
+            if selection.contains(&id) {
+                ordered.push(id, control)?;
+            }
+            // An omitted shallow commit can still lead to included parents.
+            if let Some(&(start, end)) = self.ranges.get(&id) {
+                for child in &self.children.as_slice()[start..end] {
+                    tags.push(*child, control)?;
+                }
+            }
+        }
+        // Every node reached above has all its descendants visited. Removing
+        // those from the original DFS leaves exactly the remaining root order.
+        for id in selection.iter() {
+            control.check()?;
+            if !seen.contains(&id) {
+                ordered.push(id, control)?;
+            }
+        }
+        selection.ids = ordered;
+        Ok(())
+    }
+}
+
 impl<P: VerifiedObjectProvider> SnapshotSession<P> {
     /// Select roots, all typed tag/tree/blob edges and all commit parents except
     /// explicit shallow boundaries. Excluded objects must come from a separately
@@ -91,6 +143,89 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         excluded: Option<&ObjectSelection>,
         shallow: &[ObjectId],
     ) -> Result<ObjectSelection> {
+        self.select_with(roots, excluded, shallow, false, std::iter::empty())
+            .map(|(selection, _)| selection)
+    }
+
+    pub(crate) fn select_upload(
+        &self,
+        roots: impl Iterator<Item = ObjectId> + Clone,
+        common: &[ObjectId],
+        client_shallow: &[ObjectId],
+        boundaries: &[ObjectId],
+        tags: impl Iterator<Item = (ObjectId, Option<ObjectId>)> + Clone,
+    ) -> Result<ObjectSelection> {
+        // Only a closure built here, with these exact transfer limits and no
+        // client frontier, proves we may stop at an omitted commit.
+        let excluded = self.select_objects(common.iter().copied(), None, client_shallow)?;
+        // Borrow the catalog even if thousands of tags are unrelated. Poll
+        // while filtering too, including a long run of non-annotated refs.
+        let candidates = tags.filter_map(|(id, peeled)| {
+            if let Err(stop) = self.control.check() {
+                return Some(Err(stop));
+            }
+            let target = peeled?;
+            (!excluded.contains(&target)).then_some(Ok((id, target)))
+        });
+        let complete = client_shallow.is_empty();
+        let selection = match self.select_with(
+            roots.clone(),
+            Some(&excluded),
+            boundaries,
+            complete,
+            candidates.clone(),
+        ) {
+            Ok((selection, false)) => return Ok(selection),
+            Ok((selection, true)) => selection,
+            // Even a small replay can contend with the provider's workspace.
+            // Only budget exhaustion can disable it, never a validation,
+            // allocation, cancellation or I/O error.
+            Err(error)
+                if error.downcast_ref() == Some(&CapacityError::Exhausted)
+                    && candidates.clone().next().is_some() =>
+            {
+                self.select_with(
+                    roots.clone(),
+                    Some(&excluded),
+                    boundaries,
+                    complete,
+                    std::iter::empty(),
+                )?
+                .0
+            }
+            Err(error) => return Err(error),
+        };
+        // Original bounded two-pass order: only retain eligible tag roots
+        // across the second pass, not the first closure or any edge index.
+        let mut tags = ChargedVec::new(self.capacity.clone(), crate::MAX_REFS)?;
+        for candidate in candidates {
+            let (id, target) = candidate?;
+            if selection.contains(&target) {
+                tags.push(id, &self.control)?;
+            }
+        }
+        if tags.as_slice().is_empty() {
+            return Ok(selection);
+        }
+        drop(selection);
+        self.select_with(
+            roots.chain(tags.as_slice().iter().copied()),
+            Some(&excluded),
+            boundaries,
+            complete,
+            std::iter::empty(),
+        )
+        .map(|(selection, _)| selection)
+    }
+
+    fn select_with(
+        &self,
+        roots: impl IntoIterator<Item = ObjectId>,
+        excluded: Option<&ObjectSelection>,
+        shallow: &[ObjectId],
+        complete_common: bool,
+        candidates: impl Iterator<Item = TagCandidate> + Clone,
+    ) -> Result<(ObjectSelection, bool)> {
         self.control.check()?;
         if excluded.is_some_and(|selection| selection.identity() != self.identity()) {
             return Err(invalid("excluded closure belongs to a different snapshot"));
@@ -106,18 +241,68 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         for id in shallow {
             boundaries.insert(*id, &self.control)?;
         }
-        let mut pending = ChargedVec::new(
-            self.capacity.clone(),
-            self.limits
-                .max_graph_edges
-                .checked_add(self.limits.max_graph_objects)
-                .ok_or_else(|| invalid("selection worklist size overflow"))?,
-        )?;
+        let max_pending = self
+            .limits
+            .max_graph_edges
+            .checked_add(self.limits.max_graph_objects)
+            .ok_or_else(|| invalid("selection worklist size overflow"))?;
+        let mut pending = ChargedVec::new(self.capacity.clone(), max_pending)?;
         for id in roots {
             pending.push(Frame::Enter { id, expected: None }, &self.control)?;
         }
+        let mut order = None;
+        let mut candidates = candidates.peekable();
+        if candidates.peek().is_some() {
+            // When all remaining tags point directly at wants, their inclusion
+            // is already certain. Walk in final order with no edge recording.
+            let mut wanted = Set::new(self.capacity.clone(), self.limits.max_graph_objects)?;
+            for frame in pending.as_slice() {
+                if let Frame::Enter { id, .. } = frame {
+                    wanted.insert(*id, &self.control)?;
+                }
+            }
+            for candidate in candidates.clone() {
+                let (id, target) = candidate?;
+                if !wanted.contains(&target) && !wanted.contains(&id) {
+                    order = Some(TagOrder {
+                        children: ChargedVec::new(
+                            self.capacity.clone(),
+                            self.limits.max_graph_edges,
+                        )?,
+                        ranges: Map::new(self.capacity.clone(), self.limits.max_graph_objects)?,
+                    });
+                    break;
+                }
+            }
+            if order.is_none() {
+                for candidate in candidates.clone() {
+                    let (id, _) = candidate?;
+                    pending.push(Frame::Enter { id, expected: None }, &self.control)?;
+                }
+            }
+        }
+        let mut needs_tag_pass = false;
+        let mut tags = ChargedVec::new(self.capacity.clone(), max_pending)?;
         let mut edges = 0usize;
-        while let Some(frame) = pending.pop() {
+        loop {
+            let Some(frame) = pending.pop() else {
+                if order.is_none() || !tags.as_slice().is_empty() {
+                    break;
+                }
+                // Freeze eligibility before adding any tags. Resume the same
+                // typed walk and charge new objects and edges to its limits.
+                for candidate in candidates.by_ref() {
+                    let (id, target) = candidate?;
+                    if selection.contains(&target) {
+                        tags.push(id, &self.control)?;
+                        pending.push(Frame::Enter { id, expected: None }, &self.control)?;
+                    }
+                }
+                if tags.as_slice().is_empty() {
+                    break;
+                }
+                continue;
+            };
             self.control.check()?;
             let (id, expected) = match frame {
                 Frame::Leave(id) => {
@@ -158,7 +343,9 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                 omitted_kinds.insert(id, kind, &self.control)?;
                 // A common commit can be shallow. Follow its newly requested
                 // parents during deepen, but prune complete trees and blobs.
-                if matches!(kind, Kind::Tree | Kind::Blob) {
+                if matches!(kind, Kind::Tree | Kind::Blob)
+                    || (kind == Kind::Commit && complete_common)
+                {
                     continue;
                 }
             } else {
@@ -166,11 +353,21 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             }
             active.insert(id, &self.control)?;
             pending.push(Frame::Leave(id), &self.control)?;
+            let start = order
+                .as_ref()
+                .map_or(0, |order| order.children.as_slice().len());
             let mut child = |target: ObjectId, kind: Kind| -> Result<()> {
                 edges = edges
                     .checked_add(1)
                     .filter(|edges| *edges <= self.limits.max_graph_edges)
                     .ok_or_else(|| invalid("selected graph edge limit exceeded"))?;
+                if edges > TagOrder::MAX_EDGES && order.is_some() {
+                    order = None;
+                    needs_tag_pass = true;
+                }
+                if let Some(order) = &mut order {
+                    order.children.push(target, &self.control)?;
+                }
                 pending.push(
                     Frame::Enter {
                         id: target,
@@ -226,9 +423,24 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
                     child(target, kind)?;
                 }
             }
+            if let Some(order) = &mut order {
+                let end = order.children.as_slice().len();
+                if start != end {
+                    order.ranges.insert(id, (start, end), &self.control)?;
+                }
+            }
+        }
+        drop(pending);
+        drop(active);
+        drop(omitted_kinds);
+        drop(boundaries);
+        if let Some(order) = order
+            && !tags.as_slice().is_empty()
+        {
+            order.apply(self, &mut selection, tags)?;
         }
         self.control.check()?;
-        Ok(selection)
+        Ok((selection, needs_tag_pass))
     }
 }
 

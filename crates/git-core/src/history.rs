@@ -287,12 +287,21 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         let mut objects = ChargedVec::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let mut lookup = Map::new(self.capacity.clone(), self.limits.max_graph_objects)?;
         let mut refs = ChargedVec::new(self.capacity.clone(), MAX_REFS)?;
+        let mut tips = Map::new(self.capacity.clone(), MAX_REFS)?;
         for (name, tip) in branches {
             self.control.check()?;
             if !name.starts_with(b"refs/heads/") || name.len() > MAX_REF_BYTES {
                 return Err(invalid("history rewrite requires branch refs"));
             }
             gix_validate::reference::name(name.into())?;
+            let mut reference = self.capacity.buffer(name.len())?;
+            reference.extend_controlled(name, name.len(), &self.control)?;
+            // Only reuse a completed rewrite of this exact tip. A different
+            // branch's retained set may give a shared ancestor other parents.
+            if let Some(&new) = tips.get(&tip) {
+                refs.push((reference, new), &self.control)?;
+                continue;
+            }
             let history = self.history(tip, keep)?;
             let mut retained = Set::new(self.capacity.clone(), keep)?;
             for id in history.iter() {
@@ -335,9 +344,8 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
             let new = *rewritten
                 .get(&tip)
                 .ok_or_else(|| invalid("rewritten tip is missing"))?;
-            let mut bytes = self.capacity.buffer(name.len())?;
-            bytes.extend_controlled(name, name.len(), &self.control)?;
-            refs.push((bytes, new), &self.control)?;
+            tips.insert(tip, new, &self.control)?;
+            refs.push((reference, new), &self.control)?;
         }
         if refs.as_slice().is_empty() {
             return Err(invalid("truncate requires a branch"));

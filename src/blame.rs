@@ -587,13 +587,19 @@ fn optional_cache_for<T>(
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Option<T>> {
     control.check()?;
+    process::check_operation()?;
     let deadline = control.deadline().min(Instant::now() + limit);
-    let result = process::Operation::until(deadline).enter(work);
+    let operation = process::Operation::bounded(deadline);
+    let result = operation.enter(|| {
+        operation.check()?;
+        work()
+    });
     control.check()?; // an optional cache failure must not hide a real job stop
+    process::check_operation()?;
     match result {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) if operation.check().is_ok() => Ok(Some(value)),
         Err(error) if codec_runtime_failure(error.as_ref()) => Err(error),
-        Err(_) => Ok(None),
+        _ => Ok(None),
     }
 }
 
@@ -608,8 +614,7 @@ fn optional_body_io<T>(
     process::check_operation()?;
     let parent = process::Operation::current()
         .ok_or_else(|| invalid("body cache requires an operation owner"))?;
-    let operation =
-        process::Operation::until(deadline.min(control.deadline()).min(parent.deadline()));
+    let operation = parent.child(deadline.min(control.deadline()));
     let result = operation.enter(|| {
         operation.check()?;
         work(&operation)
@@ -662,8 +667,8 @@ fn with_body_renewal<T>(
                 if operation.check().is_err() {
                     break;
                 }
-                let rpc = process::Operation::until(
-                    operation
+                let rpc = operation.child(
+                    build
                         .deadline()
                         .min(Instant::now() + Duration::from_secs(1)),
                 );
@@ -720,11 +725,28 @@ fn stage_body(
     budget: &CapacityBudget,
     observer: &Option<Arc<dyn Observer>>,
 ) -> Result<Option<StagedBody>> {
+    control.check()?;
+    process::check_operation()?;
+    let size = usize::try_from(body.len())?;
+    let Some(artifacts) = BlameArtifacts::for_staging(cache, size) else {
+        return Ok(None);
+    };
     observe(observer, Phase::Staging, control)?;
     ProducerVersion::verified()?;
-    let artifacts = BlameArtifacts::new(cache).with_body_limit(body.len() as usize);
-    let mut chunks = Vec::with_capacity((body.len() as usize).div_ceil(MAX_CHUNK_BYTES));
-    let mut buffer = budget.buffer(MAX_CHUNK_BYTES)?;
+    let mut chunks = Vec::with_capacity(size.div_ceil(MAX_CHUNK_BYTES));
+    if size == 0 {
+        return Ok(Some(StagedBody { artifacts, chunks }));
+    }
+    if size <= MAX_CHUNK_BYTES
+        && let Some(bytes) = body.chunks().next().filter(|bytes| bytes.len() == size)
+    {
+        let Some(chunk) = artifacts.stage_chunk(build, bytes)? else {
+            return Ok(None);
+        };
+        chunks.push(chunk);
+        return Ok(Some(StagedBody { artifacts, chunks }));
+    }
+    let mut buffer = budget.buffer(size.min(MAX_CHUNK_BYTES))?;
     for mut bytes in body.chunks() {
         while !bytes.is_empty() {
             control.check()?;
@@ -732,8 +754,7 @@ fn stage_body(
             let start = buffer.as_slice().len();
             let length = bytes.len().min(MAX_CHUNK_BYTES - start).min(32 * 1024);
             let (part, rest) = bytes.split_at(length);
-            buffer.resize(start + part.len(), 0)?;
-            buffer.as_mut_slice()[start..].copy_from_slice(part);
+            buffer.extend_from_slice(part)?;
             bytes = rest;
             if buffer.as_slice().len() == MAX_CHUNK_BYTES {
                 let Some(chunk) = artifacts.stage_chunk(build, buffer.as_slice())? else {
@@ -778,6 +799,33 @@ impl StagedBody {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+
+    #[test]
+    fn nested_cache_work_cannot_escape_a_shorter_owner_or_an_ancestor_stop() {
+        let parent = process::Operation::new(10);
+        let control = Control::new(Instant::now() + Duration::from_secs(60));
+        let result = parent.enter(|| {
+            optional_cache_for(&control, Duration::from_secs(30), || {
+                optional_body_io(&control, control.deadline(), |nested| {
+                    assert_eq!(nested.deadline(), parent.deadline());
+                    parent.cancel();
+                    assert!(process::check_operation().is_err());
+                    assert!(nested.check().is_err());
+                    Ok(())
+                })
+            })
+        });
+        assert!(result.is_err());
+
+        let healthy = process::Operation::new(10);
+        healthy.enter(|| {
+            let denied = optional_cache_for(&control, Duration::ZERO, || -> Result<()> {
+                panic!("an expired cache window cannot enter work")
+            });
+            assert!(denied.unwrap().is_none());
+            healthy.check().unwrap();
+        });
+    }
 
     #[test]
     fn capacity_reconfiguration_keeps_the_actual_large_job_allowance() {

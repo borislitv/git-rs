@@ -73,6 +73,27 @@ fn listener_reclaims_a_stale_socket_but_preserves_live_or_non_socket_paths() {
     assert_eq!(fs::read(&path).unwrap(), b"preserve unrelated data");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn full_listen_queue_does_not_block_bind_or_authorize_unlink() {
+    let root = Root::new();
+    let path = root.0.join("ssh.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let identity = fs::symlink_metadata(&path).unwrap().ino();
+    rustix::net::listen(&listener, 0).unwrap();
+    let _queued = UnixStream::connect(&path).unwrap();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let refused = std::thread::scope(|scope| {
+        scope.spawn(|| send.send(ServingSocket::bind(&path).is_err()).unwrap());
+        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+        // Release a regressed blocking connect before the scoped join.
+        drop(listener.accept().unwrap());
+        result
+    });
+    assert!(refused.expect("startup waited for space on a live listener"));
+    assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), identity);
+}
+
 #[test]
 fn listener_drop_never_unlinks_a_replacement_or_follows_a_lock_symlink() {
     let root = Root::new();

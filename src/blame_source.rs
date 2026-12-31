@@ -52,6 +52,22 @@ impl LazySnapshot {
         resources: crate::blame::ResourceProfile,
         control: &Control,
     ) -> Result<Self> {
+        Self::open(
+            source, store, cache, budget, limits, resources, true, control,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // A planner uses the same limits without retaining replay proofs.
+    pub(crate) fn open(
+        source: Arc<Source>,
+        store: Store,
+        cache: Arc<Cache>,
+        budget: CapacityBudget,
+        limits: ReadLimits,
+        resources: crate::blame::ResourceProfile,
+        verify_replays: bool,
+        control: &Control,
+    ) -> Result<Self> {
         let operation = source.operation.clone();
         let packs = RangeStore::open_with_decoder_options(
             source,
@@ -63,7 +79,7 @@ impl LazySnapshot {
             control,
         )?
         .with_prepared_reads();
-        let packs = if resources == crate::blame::ResourceProfile::LargeV1 {
+        let packs = if verify_replays && resources == crate::blame::ResourceProfile::LargeV1 {
             packs.with_verification_journal(control)?
         } else {
             packs
@@ -175,14 +191,7 @@ impl VerifiedObjectProvider for LazySnapshot {
         if let (Some(work), Some(object)) = (&self.work, &object) {
             work.lock()
                 .map_err(|_| invalid("blame workset poisoned"))?
-                .insert(
-                    crate::blame::batch::UnitKey::Object {
-                        oid: id.to_owned(),
-                        kind: object.header().kind,
-                    },
-                    object.as_slice(),
-                    control,
-                )?;
+                .insert_verified(id, object, control)?;
         }
         Ok(object)
     }

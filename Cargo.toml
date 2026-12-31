@@ -1,6 +1,6 @@
 [package]
 name = "git-rs"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 rust-version = "1.99"
 description = "Experimental stateless Git backend with PostgreSQL and immutable S3 packs"
@@ -19,14 +19,14 @@ flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 git-rs-core = { version = "0.1.0", path = "crates/git-core" }
 hickory-resolver = { version = "=0.26.0", default-features = false, features = ["system-config", "tokio"] }
-gix-diff = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.71.0", default-features = false, features = ["blob"] }
-gix-error = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.5.3" }
-gix-hash = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.29.0", default-features = false, features = ["sha1"] }
-gix-object = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.67.0", default-features = false }
-gix-pack = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.78.0", default-features = false, features = ["sha1"] }
-gix-packetline = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.24.2", default-features = false, features = ["blocking-io"] }
-gix-ref = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.70.0", default-features = false }
-gix-zlib = { git = "https://github.com/borislitv/gitoxide", rev = "6ba178be4b0d723ea69f31f2961f2be505321405", version = "=0.4.1", default-features = false }
+gix-diff = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.71.0", default-features = false, features = ["blob"] }
+gix-error = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.5.3" }
+gix-hash = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.29.0", default-features = false, features = ["sha1"] }
+gix-object = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.67.0", default-features = false }
+gix-pack = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.78.0", default-features = false, features = ["sha1"] }
+gix-packetline = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.24.2", default-features = false, features = ["blocking-io"] }
+gix-ref = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.70.0", default-features = false }
+gix-zlib = { git = "https://github.com/borislitv/gitoxide", rev = "cf719c62d17702150af9d5f50b6670039ab85d43", version = "=0.4.1", default-features = false }
 native-tls = "0.2"
 openssl = "0.10"
 percent-encoding = "2.3.2"

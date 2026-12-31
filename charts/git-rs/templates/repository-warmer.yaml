@@ -32,6 +32,9 @@
 {{- if and $w.adaptive (or (not (dig "limits" "memory" "" $w.resources)) (not (dig "limits" "cpu" "" $w.resources))) }}
 {{- fail "adaptive warming requires CPU and memory limits" }}
 {{- end }}
+{{- if and $w.adaptive (lt (include "git-rs.warmerBytes" . | int64) 4294967296) }}
+{{- fail "adaptive warming requires at least 4 GiB of warmer memory" }}
+{{- end }}
 {{- $worker := . }}
 {{- if not $w.useAppCredentials }}
 {{- $v := deepCopy .Values }}

@@ -7,9 +7,11 @@ use git_rs::{
     cache::Cache,
     engine::Engine,
     history, http, invalid, metadata,
-    metrics::{self, Listener, Outcome, RequestTimer, ServiceEvent, Transport},
+    metrics::{self, Listener, Outcome, RequestTimer, ServiceEvent, Startup, Transport},
     process::Admission,
-    protocol, serving_socket,
+    protocol,
+    receive_io::PollOutput,
+    serving_socket,
 };
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -17,7 +19,7 @@ use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 fn option(args: &[String], key: &str) -> Result<String> {
@@ -115,21 +117,11 @@ fn blame_capacity(name: &str, default: usize) -> Result<usize> {
 
 fn connect_bridge(path: &Path, operation: &git_rs::process::Operation) -> Result<UnixStream> {
     use rustix::io::Errno;
-    use rustix::net::{
-        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
-    };
-    let address = SocketAddrUnix::new(path)?;
+    let address = rustix::net::SocketAddrUnix::new(path)?;
     loop {
         operation.check()?;
-        let fd = socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-            None,
-        )?;
-        match connect(&fd, &address) {
-            Ok(()) => {
-                let socket = UnixStream::from(fd);
+        match serving_socket::connect_nonblocking(&address) {
+            Ok(socket) => {
                 socket.set_nonblocking(false)?;
                 operation.check()?;
                 return Ok(socket);
@@ -137,7 +129,6 @@ fn connect_bridge(path: &Path, operation: &git_rs::process::Operation) -> Result
             // Linux AF_UNIX reports a full listen queue as EAGAIN. No
             // connection is pending on this fd: retry with a fresh socket.
             Err(Errno::AGAIN | Errno::INTR) => {
-                drop(fd);
                 let remaining = operation
                     .deadline()
                     .saturating_duration_since(Instant::now());
@@ -205,85 +196,6 @@ fn bridge(args: &[String]) -> Result<()> {
         let _ = joined?;
         result
     })
-}
-
-/// Exclusive bridge or history stdout. No global stdio lock survives a blocked client.
-/// Pipe writes are <= PIPE_BUF after writable readiness; sockets use per-call
-/// nonblocking sends. Arbitrary devices/files lack this stop contract.
-struct PollOutput {
-    fd: std::os::fd::OwnedFd,
-    socket: bool,
-    operation: Arc<git_rs::process::Operation>,
-}
-
-impl PollOutput {
-    fn stdout(operation: Arc<git_rs::process::Operation>) -> Result<Option<Self>> {
-        use std::os::fd::AsFd;
-        let fd = std::io::stdout().as_fd().try_clone_to_owned()?;
-        Self::from_fd(fd, operation)
-    }
-
-    fn from_fd(
-        fd: std::os::fd::OwnedFd,
-        operation: Arc<git_rs::process::Operation>,
-    ) -> Result<Option<Self>> {
-        let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode);
-        let socket = match kind {
-            rustix::fs::FileType::Fifo => false,
-            rustix::fs::FileType::Socket
-                if rustix::net::sockopt::socket_type(&fd)? == rustix::net::SocketType::STREAM =>
-            {
-                true
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(Self {
-            fd,
-            socket,
-            operation,
-        }))
-    }
-}
-
-impl Write for PollOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            self.operation.check().map_err(std::io::Error::other)?;
-            let mut descriptors = [PollFd::new(&self.fd, PollFlags::OUT)];
-            let remaining = self
-                .operation
-                .deadline()
-                .saturating_duration_since(Instant::now());
-            let interval = remaining.min(Duration::from_millis(10));
-            let timeout = Timespec::try_from(interval).map_err(std::io::Error::other)?;
-            poll(&mut descriptors, Some(&timeout))?;
-            if descriptors[0].revents().is_empty() {
-                continue;
-            }
-            self.operation.check().map_err(std::io::Error::other)?;
-            let bytes = &bytes[..bytes.len().min(4096)];
-            let result = if self.socket {
-                rustix::net::send(
-                    &self.fd,
-                    bytes,
-                    rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL,
-                )
-            } else {
-                rustix::io::write(&self.fd, bytes)
-            };
-            match result {
-                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
-                result => return result.map_err(Into::into),
-            }
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 fn authorized_keys(args: &[String]) -> Result<()> {
@@ -371,7 +283,7 @@ enum HttpIdentity {
     Anonymous,
 }
 
-// TcpListener::incoming never ends. A failed accept concerns one attempt,
+// Listener incoming iterators never end. A failed accept concerns one attempt,
 // not the lifetime of the listener. Pace retries even under fd pressure.
 fn accepted<T>(
     incoming: impl Iterator<Item = std::io::Result<T>>,
@@ -545,21 +457,38 @@ fn serve(args: &[String]) -> Result<()> {
     let _diagnostics = metrics::init_service_logs()?;
     let listener = serving_socket::ServingSocket::bind(&socket)?;
     let active = Admission::new(4);
-    if let Some(address) = options.get("--health") {
-        health(address, engine.clone(), active.clone())?;
+    let health_listener = options.get("--health").map(TcpListener::bind).transpose()?;
+    let bind = |(address, identity): (String, HttpIdentity)| -> Result<_> {
+        Ok((TcpListener::bind(address)?, identity))
+    };
+    let listeners = [
+        http.map(bind).transpose()?,
+        anonymous.map(bind).transpose()?,
+    ];
+    // Enqueue the complete handshake before any handler can fill the lossy
+    // diagnostics queue, even when stderr is backpressured during startup.
+    if let Some(listener) = &health_listener {
+        Startup::Health(listener.local_addr()?).announce();
     }
-    for (address, identity) in http.into_iter().chain(anonymous) {
-        let http = TcpListener::bind(address)?;
-        let label = match &identity {
-            HttpIdentity::Development(_) => "development HTTP",
-            HttpIdentity::Basic(_) => "HTTP",
-            HttpIdentity::Anonymous => "anonymous HTTP",
-        };
-        eprintln!("{label} {}", http.local_addr()?);
+    for (http, identity) in listeners.iter().flatten() {
+        let bound = http.local_addr()?;
+        match identity {
+            HttpIdentity::Development(_) => Startup::DevelopmentHttp(bound),
+            HttpIdentity::Basic(_) => Startup::Http(bound),
+            HttpIdentity::Anonymous => Startup::AnonymousHttp(bound),
+        }
+        .announce();
+    }
+    let gate = Arc::new(Mutex::new(false));
+    let mut started = gate.lock().expect("new startup gate");
+    if let Some(listener) = health_listener {
+        health(listener, engine.clone(), active.clone(), &gate)?;
+    }
+    for (http, identity) in listeners.into_iter().flatten() {
         let identity = Arc::new(identity);
         let engine = engine.clone();
         let active = active.clone();
-        std::thread::Builder::new().spawn(move || {
+        start_worker(&gate, move || {
             for stream in accepted(http.incoming(), ServiceEvent::HttpAcceptFailed) {
                 if let Some(slot) = active.try_admit() {
                     let engine = engine.clone();
@@ -593,9 +522,10 @@ fn serve(args: &[String]) -> Result<()> {
             }
         })?;
     }
-    eprintln!("SSH bridge ready");
-    for socket in listener.listener.incoming() {
-        let socket = socket?;
+    Startup::Ssh.announce();
+    *started = true;
+    drop(started);
+    for socket in accepted(listener.listener.incoming(), ServiceEvent::SshAcceptFailed) {
         if let Some(slot) = active.try_admit() {
             let engine = engine.clone();
             if std::thread::Builder::new()
@@ -617,19 +547,34 @@ fn serve(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn health(address: &str, engine: Arc<Engine>, active: Arc<Admission>) -> Result<()> {
-    let listener = TcpListener::bind(address)?;
-    eprintln!("health {}", listener.local_addr()?);
+// No listener may produce diagnostics before the last fallible spawn. On
+// startup failure the held guard unlocks without committing readiness.
+fn start_worker(gate: &Arc<Mutex<bool>>, run: impl FnOnce() + Send + 'static) -> Result<()> {
+    let gate = gate.clone();
+    std::thread::Builder::new().spawn(move || {
+        if matches!(gate.lock(), Ok(started) if *started) {
+            run();
+        }
+    })?;
+    Ok(())
+}
+
+fn health(
+    listener: TcpListener,
+    engine: Arc<Engine>,
+    active: Arc<Admission>,
+    gate: &Arc<Mutex<bool>>,
+) -> Result<()> {
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let updated = ready.clone();
-    std::thread::Builder::new().spawn(move || {
+    start_worker(gate, move || {
         loop {
             let check = git_rs::process::Operation::new(5).enter(metadata::source_initialized);
             updated.store(check.unwrap_or(false), Ordering::Release);
             std::thread::sleep(Duration::from_secs(5));
         }
     })?;
-    std::thread::Builder::new().spawn(move || {
+    start_worker(gate, move || {
         let health_active = Admission::new(8);
         for stream in accepted(listener.incoming(), ServiceEvent::HealthAcceptFailed) {
             // Health requests cannot queue behind one slow peer. Keep a separate
@@ -765,6 +710,10 @@ fn run() -> Result<()> {
         }
         Some("cache-migrate") if args.len() == 2 => git_rs::process::Operation::new(30)
             .enter(|| git_rs::derived_cache::DerivedCache::from_env()?.migrate()),
+        Some("access") if matches!(args.get(2).map(String::as_str), Some("list" | "explain")) => {
+            git_rs::process::Operation::new(operation_seconds()?)
+                .enter(|| git_rs::access::run(&args[2..]))
+        }
         Some("access") => git_rs::access::run(&args[2..]),
         Some("create") if args.len() == 4 => metadata::create(&args[2], &args[3]),
         Some("grant") if args.len() == 7 => {
@@ -982,6 +931,7 @@ mod tests {
     fn accept_error_does_not_discard_the_next_connection() {
         for event in [
             ServiceEvent::HttpAcceptFailed,
+            ServiceEvent::SshAcceptFailed,
             ServiceEvent::HealthAcceptFailed,
         ] {
             let incoming = [Err(std::io::ErrorKind::ConnectionAborted.into()), Ok(42)];

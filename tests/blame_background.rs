@@ -215,7 +215,7 @@ fn resource_profiles_preserve_object_body_metadata_depth_and_graph_contracts() {
             ResourceProfile::BaselineV1,
             256usize << 20,
             32usize << 20,
-            1usize << 20,
+            8usize << 20,
             0,
         ),
         (

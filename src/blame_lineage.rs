@@ -510,9 +510,31 @@ fn frame_len(bytes: &[u8]) -> Result<usize> {
     Ok(HEADER + len + TAG)
 }
 
+// Both representations name the same complete version, independent of
+// the selected interval. The local table also requires the same signer and
+// live generation. Never open a potentially large artifact on a resident hit.
+pub(super) fn resident_or_body(
+    proof: Option<&WriterProof>,
+    body_key: &ArtifactKey,
+    generation: u64,
+    lines: Option<(u32, u32)>,
+    control: &Control,
+    read_body: impl FnOnce() -> Result<Option<crate::derived_cache::CompleteArtifact>>,
+) -> Result<Option<super::Bytes>> {
+    if let (Some(proof), Some(lines)) = (proof, lines)
+        && let Some(selection) = proof.groups.get(body_key, generation, lines)
+    {
+        control.check()?;
+        crate::metrics::blame_group_reuse();
+        return Ok(Some(super::Bytes::Resident(selection)));
+    }
+    Ok(read_body()?.map(super::Bytes::Cached))
+}
+
 pub(super) fn lookup<P: VerifiedObjectProvider>(
     store: &Store<'_>,
     query: &super::Request,
+    body_key: &ArtifactKey,
     ancestor: Option<Candidate>,
     session: &SnapshotSession<P>,
     budget: &CapacityBudget,
@@ -521,17 +543,6 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
     let source = store.source;
     let id = query.commit.0;
     let generation = source.snapshot.generation;
-    if ancestor.is_none()
-        && let Some(lines) = query.groups
-        && let Some(selection) = store
-            .proof
-            .groups
-            .get(&store.index_key(&id)?, generation, lines)
-    {
-        control.check()?;
-        crate::metrics::blame_group_reuse();
-        return Ok(Some((super::Bytes::Resident(selection), 0)));
-    }
     let base = ancestor.as_ref().map_or(id, |a| a.id);
     let Some(BundleRead::Complete(wire)) =
         super::optional_cache_for(control, super::LARGE_BODY_READ_TIME, || {
@@ -590,7 +601,7 @@ pub(super) fn lookup<P: VerifiedObjectProvider>(
                     }
                     source.check()?;
                     store.proof.groups.insert(
-                        store.index_key(&id)?,
+                        body_key.clone(),
                         generation,
                         table,
                         digest.finish(),

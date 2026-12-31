@@ -20,10 +20,10 @@
   "resolved_package_count": 41,
   "resolved_packages_sha256": "26758883b106d172169f93a92ac63231bda690a64e91b20570901909a9887841",
   "controlled_source_sha256": {
-    "gix-blame/src/file/bounded.rs": "364996e16c10d550f41652cad32154ef655e019279c1b9ef2b9132918ac32bc3",
-    "gix-blame/src/file/function.rs": "6bfa2e050ca622735d16254880ed24765935b0b14bdc29b1a672d0e7a9e9dff1",
+    "gix-blame/src/file/bounded.rs": "9faef2c5fc8656fc0a36c5ce0af2205d8c90442d1fec0b4727911fde69234485",
+    "gix-blame/src/file/function.rs": "d13b4425ee18e80b9fb65aa6dd7a399202041ccc1e8549cafa685b56a41176a5",
     "gix-blame/src/file/mod.rs": "e1588313e571af04fa0d790443c03441d69674801f25592cedbe4d781ea02318",
-    "gix-blame/src/file/prepared.rs": "6e04d1b2259cd3eea5bcc7c36b8c73c13ae6e950dbf4cd6ba696d86803dee371",
+    "gix-blame/src/file/prepared.rs": "128ffe15a0f3f858a965b461e641649ada18122f38c459af63a118807562d195",
     "gix-blame/src/file/segments.rs": "42ef0b3919fdc8d17670053cb95ec7c807be85a43bd803f794f986364296172d",
     "gix-blame/src/lib.rs": "f56884f7cd90b6965594aa6f06ae5145ee005693f2b183b4e87113bd2817f0b3",
     "gix-blame/src/memo.rs": "dfcd4e77c7213e756b1b821f2d20b8224c7f619dd6373d6aeded148e534a3ec5",
@@ -55,7 +55,7 @@
     "gix-imara-diff/src/myers/slice.rs": "6e55e4c0756764c4e1b413404577c60d39ad17b65d093021dab32bea957117af",
     "gix-imara-diff/src/postprocess.rs": "74d82cba02027fb3dee6a20593c7ea7d3104e7035c7ee9c1ccef410cf29daf1a",
     "gix-imara-diff/src/slider_heuristic.rs": "687697e87d8448f1fe1cb4359aaa444688d367047361e06097c412476aad4682",
-    "gix-imara-diff/src/util.rs": "376878958827aa132b863a8ab76b3dca14d090788220df53859bf5689ea1d7d0",
+    "gix-imara-diff/src/util.rs": "3af9fd0ec216bbc6ea0e600b7a2abfffd6a585ba704b6ff98934f138d752f08e",
     "gix-object/src/tree/ref_iter.rs": "603df0a953c75fda2126166ce055af58ede1f0062d46efe06fd3c3a5343ffb92",
     "gix-pack/src/bundle/write/admitted.rs": "b799841596e1fa8a9c460f88cbb9fece21e165803cf50b1dced4a2e6e5c4473c",
     "gix-pack/src/bundle/write/controlled.rs": "1b67d562c604696aef5fc6b9425542c51656b105f6c01ee2fc4d4413b0106fa4",
@@ -91,7 +91,7 @@
   },
   "source": {
     "git": "https://github.com/borislitv/gitoxide",
-    "rev": "6ba178be4b0d723ea69f31f2961f2be505321405"
+    "rev": "cf719c62d17702150af9d5f50b6670039ab85d43"
   },
   "upstream": {
     "base": "48bb0953501e34977ababfb2400d8e79fd35eb72",

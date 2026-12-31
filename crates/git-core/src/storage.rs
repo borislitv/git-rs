@@ -258,33 +258,40 @@ pub(crate) fn sort_controlled<T: Copy>(
         temporary.extend_from_slice(chunk);
     }
     let mut width = RUN;
+    let mut from_temporary = true;
     while width < values.len() {
-        for start in (0..values.len()).step_by(width * 2) {
-            let middle = (start + width).min(values.len());
-            let end = (middle + width).min(values.len());
+        let (input, output) = if from_temporary {
+            (&temporary[..], &mut values[..])
+        } else {
+            (&values[..], &mut temporary[..])
+        };
+        for start in (0..input.len()).step_by(width * 2) {
+            let middle = (start + width).min(input.len());
+            let end = (middle + width).min(input.len());
             let (mut left, mut right) = (start, middle);
-            for (position, output) in values[start..end].iter_mut().enumerate() {
-                if position % 1024 == 0 {
+            for (position, item) in output[start..end].iter_mut().enumerate() {
+                if position % RUN == 0 {
                     control.check()?;
                 }
-                if left < middle
-                    && (right == end || compare(&temporary[left], &temporary[right]).is_le())
-                {
-                    *output = temporary[left];
+                if left < middle && (right == end || compare(&input[left], &input[right]).is_le()) {
+                    *item = input[left];
                     left += 1;
                 } else {
-                    *output = temporary[right];
+                    *item = input[right];
                     right += 1;
                 }
             }
         }
-        for (source, destination) in values.chunks(RUN).zip(temporary.chunks_mut(RUN)) {
-            control.check()?;
-            destination.copy_from_slice(source);
-        }
+        from_temporary = !from_temporary;
         width = width
             .checked_mul(2)
             .ok_or_else(|| invalid("controlled sort width overflow"))?;
+    }
+    if from_temporary {
+        for (source, destination) in temporary.chunks(RUN).zip(values.chunks_mut(RUN)) {
+            control.check()?;
+            destination.copy_from_slice(source);
+        }
     }
     control.check()?;
     Ok(())

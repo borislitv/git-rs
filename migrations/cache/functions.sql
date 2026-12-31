@@ -219,6 +219,18 @@ BEGIN
         SELECT reader FROM read_holds WHERE namespace = n AND lease_until <= clock_timestamp() ORDER BY lease_until, reader LIMIT amount);
     GET DIAGNOSTICS released = ROW_COUNT;
     PERFORM charge(n, -released, 0);
+    -- A failed attempt can leave paid child pins without a published manifest.
+    -- Guard holds the namespace lock, so no takeover/renewal can cross this test.
+    DELETE FROM build_chunks c USING (
+        SELECT p.build_key,p.token,p.generation,p.child
+        FROM build_chunks p JOIN blame_builds b ON b.namespace=p.namespace AND b.key_hash=p.build_key
+        WHERE p.namespace=n AND (p.token<>b.token OR p.generation<>b.generation
+            OR b.lease_until<=clock_timestamp() OR b.hard_until<=clock_timestamp())
+        LIMIT amount
+    ) stale WHERE c.namespace=n AND c.build_key=stale.build_key AND c.token=stale.token
+        AND c.generation=stale.generation AND c.child=stale.child;
+    GET DIAGNOSTICS released = ROW_COUNT;
+    IF released>0 THEN PERFORM charge(n,-released,0); END IF;
     RETURN expired;
 END $$;
 
@@ -252,13 +264,20 @@ BEGIN
     RETURN retired;
 END $$;
 
+-- Exclude completed inline tombstones. External objects remain eligible for
+-- reconciliation of late writes, behind first-time deletes.
+CREATE INDEX IF NOT EXISTS pending_payload_deletes ON payloads(namespace,last_delete_at NULLS FIRST,id)
+    WHERE state='retired' AND (last_delete_at IS NULL OR object_key IS NOT NULL);
 CREATE OR REPLACE FUNCTION deletion_batch(n uuid, o uuid, t uuid, g bigint, amount integer)
-RETURNS TABLE(payload text, object_key text) LANGUAGE plpgsql AS $$ BEGIN
+RETURNS TABLE(payload text, object_key text) LANGUAGE plpgsql AS $$
+DECLARE cutoff timestamptz;
+BEGIN
     PERFORM guard_maintenance(n, o, t, g);
     IF amount NOT BETWEEN 1 AND 100 THEN RAISE EXCEPTION 'invalid cache deletion batch'; END IF;
+    cutoff := clock_timestamp();
     RETURN QUERY SELECT p.id::text, p.object_key FROM payloads p WHERE p.namespace = n AND p.state = 'retired'
-        AND p.delete_after <= clock_timestamp()
-        AND (p.last_delete_at IS NULL OR (p.object_key IS NOT NULL AND p.last_delete_at < clock_timestamp() - interval '30 seconds'))
+        AND p.delete_after <= cutoff
+        AND (p.last_delete_at IS NULL OR (p.object_key IS NOT NULL AND p.last_delete_at < cutoff - interval '30 seconds'))
         AND NOT EXISTS(SELECT 1 FROM read_holds h WHERE h.namespace = n AND h.payload = p.id AND h.lease_until > clock_timestamp())
         ORDER BY p.last_delete_at NULLS FIRST, p.id LIMIT amount;
 END $$;
@@ -290,7 +309,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION claim_blame_build(n uuid, o uuid, k bytea, c bytea, t uuid, seconds integer, hard_seconds integer)
 RETURNS TABLE(owned boolean, attempt bigint, remaining_ms bigint) LANGUAGE plpgsql AS $$
-DECLARE b blame_builds; now_at timestamptz;
+DECLARE b blame_builds; now_at timestamptz; released integer;
 BEGIN
     PERFORM guard(n,o);
     IF hard_seconds NOT BETWEEN 1 AND 3600 OR seconds NOT BETWEEN 1 AND least(60,hard_seconds) THEN
@@ -308,6 +327,12 @@ BEGIN
         IF b.lease_until>now_at AND b.hard_until>now_at THEN
             RETURN QUERY SELECT false,b.generation,0::bigint; RETURN;
         END IF;
+        -- Release the expired owner's pins before admitting another attempt
+        -- even when the namespace is full and GC has not run yet.
+        DELETE FROM build_chunks WHERE namespace=n AND build_key=k AND token=b.token AND generation=b.generation;
+        GET DIAGNOSTICS released = ROW_COUNT;
+        IF released>0 THEN PERFORM charge(n,-released,0); END IF;
+        now_at := clock_timestamp();
         UPDATE blame_builds SET token=t,generation=generation+1,
             lease_until=now_at+make_interval(secs=>seconds),hard_until=now_at+make_interval(secs=>hard_seconds)
             WHERE namespace=n AND key_hash=k RETURNING * INTO b;
@@ -478,9 +503,9 @@ BEGIN
     IF NOT publish(n,o,k,t,g,p,value,seconds) THEN RETURN false; END IF;
     PERFORM charge(n,count_children+1,0);
     INSERT INTO manifest_roots VALUES(n,p,artifact_kind,count_children,total);
-    FOR i IN 1..count_children LOOP
-        INSERT INTO manifest_children VALUES(n,p,i-1,ids[i]::uuid,hashes[i],sizes[i]);
-    END LOOP;
+    INSERT INTO manifest_children
+        SELECT n,p,pos-1,ids[pos]::uuid,hashes[pos],sizes[pos]
+        FROM generate_series(1,count_children) AS positions(pos);
     -- FK/row-lock waits above must not turn an expired build into a ready root.
     IF NOT valid_blame_build(n,bk,bt,bg) OR NOT EXISTS(SELECT 1 FROM jobs WHERE namespace=n AND key_hash=k
         AND token=t AND generation=g AND hard_until>clock_timestamp() AND lease_until>clock_timestamp()) THEN
@@ -689,9 +714,9 @@ BEGIN
     IF NOT publish_v4(n,o,k,t,g,p,value,seconds) THEN RETURN false; END IF;
     PERFORM charge(n,count_children+1,0);
     INSERT INTO manifest_roots VALUES(n,p,artifact_kind,count_children,total);
-    FOR i IN 1..count_children LOOP
-        INSERT INTO manifest_children VALUES(n,p,i-1,ids[i]::uuid,hashes[i],sizes[i]);
-    END LOOP;
+    INSERT INTO manifest_children
+        SELECT n,p,pos-1,ids[pos]::uuid,hashes[pos],sizes[pos]
+        FROM generate_series(1,count_children) AS positions(pos);
     IF artifact_kind=1 THEN
         -- A complete body owns its children through the new edges. Transfer
         -- only the corresponding pins; an omitted chunk still needs its pin.

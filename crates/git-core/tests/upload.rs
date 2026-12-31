@@ -25,6 +25,7 @@ struct Source {
     identity: SnapshotIdentity,
     objects: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
     headers: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -37,6 +38,7 @@ fn source() -> Source {
         },
         objects: BTreeMap::new(),
         headers: Arc::default(),
+        reads: Arc::default(),
         dropped: Arc::default(),
     }
 }
@@ -72,6 +74,7 @@ impl VerifiedObjectProvider for Source {
         let Some((kind, bytes)) = self.objects.get(id) else {
             return Ok(None);
         };
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let mut data = budget.buffer(bytes.len())?;
         data.resize(bytes.len(), 0)?;
         data.as_mut_slice().copy_from_slice(bytes);
@@ -167,6 +170,439 @@ impl Fixture {
 
 fn packet(line: &str) -> Vec<u8> {
     format!("{:04x}{line}", line.len() + 4).into_bytes()
+}
+
+fn snapshot(objects: Source) -> Result<SnapshotSession<Source>> {
+    let identity = objects.identity.clone();
+    SnapshotSession::open(
+        objects,
+        &identity,
+        Control::new(Instant::now() + Duration::from_secs(10)),
+        CapacityBudget::new(4 << 20),
+        ReadLimits::default(),
+    )
+}
+
+fn history(objects: &mut Source, count: usize) -> Vec<ObjectId> {
+    history_at(objects, 1..=count)
+}
+
+fn history_at(objects: &mut Source, times: impl IntoIterator<Item = usize>) -> Vec<ObjectId> {
+    let tree = object(objects, Kind::Tree, Vec::new());
+    let mut ids = Vec::new();
+    for time in times {
+        let mut bytes = format!("tree {tree}\n");
+        if let Some(parent) = ids.last() {
+            bytes.push_str(&format!("parent {parent}\n"));
+        }
+        bytes.push_str(&format!(
+            "author A <a@example.invalid> {time} +0000\ncommitter A <a@example.invalid> {time} +0000\n\ncommit {time}\n"
+        ));
+        ids.push(object(objects, Kind::Commit, bytes.into_bytes()));
+    }
+    ids
+}
+
+fn tag(objects: &mut Source, target: ObjectId, kind: Kind) -> ObjectId {
+    object(
+        objects,
+        Kind::Tag,
+        format!("object {target}\ntype {kind}\ntag release\n\nrelease\n").into_bytes(),
+    )
+}
+
+#[test]
+fn deepen_not_walks_overlapping_histories_once_without_merging_ambiguous_names() -> Result<()> {
+    let mut objects = source();
+    let commits = history(&mut objects, 33);
+    let release = tag(&mut objects, commits[31], Kind::Commit);
+    let blob = object(&mut objects, Kind::Blob, b"contents".to_vec());
+    let reads = objects.reads.clone();
+    let headers = objects.headers.clone();
+    let mut upload = UploadSession::new(
+        snapshot(objects)?,
+        [
+            (b"refs/heads/alias".as_slice(), commits[31]),
+            (b"refs/heads/base", commits[31]),
+            (b"refs/heads/main", commits[32]),
+            (b"refs/heads/older", commits[20]),
+            (b"refs/tags/base", commits[31]),
+            (b"refs/tags/blob", blob),
+            (b"refs/tags/release", release),
+        ],
+        b"refs/heads/base",
+        Version::V1,
+    )?;
+    let request = |names: &[&str]| {
+        let mut wire = packet(&format!("want {} shallow\n", commits[32]));
+        for name in names {
+            wire.extend(packet(&format!("deepen-not {name}\n")));
+        }
+        wire.extend(b"0000");
+        Cursor::new(wire)
+    };
+    for name in ["base", "unknown", "blob"] {
+        let mut output = Vec::new();
+        assert!(
+            upload
+                .run(&mut request(&[name]), &mut output, true)
+                .is_err()
+        );
+        assert!(output.is_empty());
+    }
+    reads.store(0, Ordering::Relaxed);
+    headers.store(0, Ordering::Relaxed);
+    let names = ["alias", "HEAD", "refs/heads/base", "release", "older"].repeat(32);
+    let mut output = Vec::new();
+    upload.run(&mut request(&names), &mut output, true)?;
+    assert_eq!(
+        output,
+        [
+            packet(&format!("shallow {}\n", commits[32])),
+            b"0000".to_vec()
+        ]
+        .concat()
+    );
+    // Two distinct exclusions share 21 ancestors. Only the tip needs both
+    // inclusion and boundary checks outside their union.
+    assert_eq!(headers.load(Ordering::Relaxed), 2);
+    assert_eq!(reads.load(Ordering::Relaxed), 32 + 2);
+    Ok(())
+}
+
+#[test]
+fn deepen_not_edge_limit_is_per_distinct_exclusion() -> Result<()> {
+    for edges in [1, 2] {
+        let mut objects = source();
+        let a = history_at(&mut objects, 1..=3)[2];
+        let b = history_at(&mut objects, 4..=6)[2];
+        let wanted = history_at(&mut objects, [7])[0];
+        let identity = objects.identity.clone();
+        let snapshot = SnapshotSession::open(
+            objects,
+            &identity,
+            Control::new(Instant::now() + Duration::from_secs(10)),
+            CapacityBudget::new(4 << 20),
+            ReadLimits {
+                max_graph_objects: 7,
+                max_graph_edges: edges,
+                ..ReadLimits::default()
+            },
+        )?;
+        let mut upload = UploadSession::new(
+            snapshot,
+            [
+                (b"refs/heads/a".as_slice(), a),
+                (b"refs/heads/b", b),
+                (b"refs/heads/main", wanted),
+            ],
+            b"refs/heads/main",
+            Version::V0,
+        )?;
+        let mut request = packet(&format!("want {wanted} shallow\n"));
+        request.extend(packet("deepen-not a\n"));
+        request.extend(packet("deepen-not b\n"));
+        request.extend(b"0000");
+        let mut output = Vec::new();
+        let result = upload.run(&mut Cursor::new(request), &mut output, true);
+        if edges == 2 {
+            result?;
+            assert_eq!(output, b"0000");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("edge limit"));
+            assert!(output.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_aliases_reuse_checked_tag_suffixes_but_never_authorize_an_inner_tag() -> Result<()> {
+    let mut objects = source();
+    let commit = history(&mut objects, 1)[0];
+    let mut tags = vec![tag(&mut objects, commit, Kind::Commit)];
+    for n in 1..64 {
+        tags.push(tag(&mut objects, tags[n - 1], Kind::Tag));
+    }
+    let reads = objects.reads.clone();
+    let names: Vec<_> = (1..tags.len())
+        .map(|n| format!("refs/tags/v{n:02}"))
+        .collect();
+    let mut upload = UploadSession::new(
+        snapshot(objects)?,
+        names
+            .iter()
+            .zip(&tags[1..])
+            .map(|(name, id)| (name.as_bytes(), *id)),
+        b"refs/heads/main",
+        Version::V2,
+    )?;
+    let mut ls = packet("command=ls-refs\n");
+    ls.extend(b"0001");
+    ls.extend(packet("peel\n"));
+    ls.extend(b"0000");
+    let mut output = Vec::new();
+    upload.run(&mut Cursor::new(ls), &mut output, true)?;
+    let mut expected = Vec::new();
+    for (name, id) in names.iter().zip(&tags[1..]) {
+        expected.extend(packet(&format!("{id} {name} peeled:{commit}\n")));
+    }
+    expected.extend(b"0000");
+    assert_eq!(output, expected);
+
+    let mut fetch = packet("command=fetch\n");
+    fetch.extend(b"0001");
+    fetch.extend(packet("wait-for-done\n"));
+    fetch.extend(packet(&format!("have {}\n", tags[63])));
+    fetch.extend(packet(&format!("have {commit}\n")));
+    fetch.extend(b"0000");
+    output.clear();
+    upload.run(&mut Cursor::new(fetch), &mut output, true)?;
+    assert_eq!(
+        output,
+        [
+            packet("acknowledgments\n"),
+            packet(&format!("ACK {commit}\n")),
+            b"0000".to_vec(),
+        ]
+        .concat()
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), tags.len() + 1);
+
+    let mut hidden = packet("command=fetch\n");
+    hidden.extend(b"0001");
+    hidden.extend(packet(&format!("want {}\n", tags[0])));
+    hidden.extend(packet("done\n"));
+    hidden.extend(b"0000");
+    output.clear();
+    assert!(
+        upload
+            .run(&mut Cursor::new(hidden), &mut output, true)
+            .is_err()
+    );
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[test]
+fn advertised_have_cannot_skip_a_corrupt_second_parent() -> Result<()> {
+    let mut objects = source();
+    let first = history(&mut objects, 1)[0];
+    let tree = object(&mut objects, Kind::Tree, Vec::new());
+    let missing = ObjectId::from([1; 20]);
+    let merge = object(
+        &mut objects,
+        Kind::Commit,
+        format!(
+            "tree {tree}\nparent {first}\nparent {missing}\nauthor A <a@example.invalid> 2 +0000\ncommitter A <a@example.invalid> 2 +0000\n\nmerge\n"
+        )
+        .into_bytes(),
+    );
+    let mut upload = UploadSession::new(
+        snapshot(objects)?,
+        [(b"refs/heads/main".as_slice(), merge)],
+        b"refs/heads/main",
+        Version::V2,
+    )?;
+    let mut request = packet("command=fetch\n");
+    request.extend(b"0001");
+    request.extend(packet("wait-for-done\n"));
+    request.extend(packet(&format!("have {merge}\n")));
+    request.extend(b"0000");
+    let mut output = Vec::new();
+    let error = upload
+        .run(&mut Cursor::new(request), &mut output, true)
+        .unwrap_err();
+    assert!(error.to_string().contains("missing physical object"));
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ls_refs_merges_unsorted_nested_prefixes_across_head_and_long_ref_names() -> Result<()> {
+    let mut objects = source();
+    let tip = history(&mut objects, 1)[0];
+    let stem = format!("refs/heads/{}/", "x".repeat(900));
+    let names = ["a", "ab", "b", "c"].map(|suffix| format!("{stem}{suffix}"));
+    let mut upload = UploadSession::new(
+        snapshot(objects)?,
+        names.iter().map(|name| (name.as_bytes(), tip)),
+        names[0].as_bytes(),
+        Version::V2,
+    )?;
+    let mut input = packet("command=ls-refs\n");
+    input.extend(b"0001");
+    input.extend(packet("symrefs\n"));
+    for prefix in ["c", "ab", "a", "a"] {
+        input.extend(packet(&format!("ref-prefix {stem}{prefix}\n")));
+    }
+    for n in (0..1024).rev() {
+        input.extend(packet(&format!("ref-prefix {stem}b{n}\n")));
+    }
+    input.extend(packet("ref-prefix HE\n"));
+    input.extend(b"0000");
+    let mut output = Vec::new();
+    upload.run(&mut Cursor::new(input), &mut output, true)?;
+    let mut expected = packet(&format!("{tip} HEAD symref-target:{}\n", names[0]));
+    for index in [0, 1, 3] {
+        expected.extend(packet(&format!("{tip} {}\n", names[index])));
+    }
+    expected.extend(b"0000");
+    assert_eq!(output, expected);
+    Ok(())
+}
+
+#[test]
+fn unrelated_tag_aliases_do_not_need_a_second_catalog_during_fetch() -> Result<()> {
+    let mut objects = source();
+    let wanted = object(&mut objects, Kind::Blob, b"wanted".to_vec());
+    let other = object(&mut objects, Kind::Blob, b"other".to_vec());
+    let release = tag(&mut objects, other, Kind::Blob);
+    let identity = objects.identity.clone();
+    let budget = CapacityBudget::new(4 << 20);
+    let snapshot = SnapshotSession::open(
+        objects,
+        &identity,
+        Control::new(Instant::now() + Duration::from_secs(10)),
+        budget.clone(),
+        ReadLimits::default(),
+    )?;
+    let names: Vec<_> = (0..8192).map(|n| format!("refs/tags/a{n:04}")).collect();
+    let refs = names
+        .iter()
+        .map(|name| (name.as_bytes(), release))
+        .chain([(b"refs/tags/wanted".as_slice(), wanted)]);
+    let mut upload = UploadSession::new(snapshot, refs, b"refs/heads/main", Version::V0)?;
+    // Keep 256 KiB free for negotiation and selection. End the competing
+    // reservation at the first pack bytes, before compressor admission.
+    struct Response {
+        pressure: Option<git_rs_core::CapacityReservation>,
+        bytes: Vec<u8>,
+    }
+    impl Write for Response {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(data);
+            if self.bytes.starts_with(b"0008NAK\nPACK") {
+                self.pressure.take();
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut response = Response {
+        pressure: Some(budget.reservation((4 << 20) - budget.used() - (256 << 10))?),
+        bytes: Vec::new(),
+    };
+    let mut wire = packet(&format!("want {wanted} include-tag\n"));
+    wire.extend(b"0000");
+    wire.extend(packet("done\n"));
+    upload.run(&mut Cursor::new(wire), &mut response, true)?;
+    assert!(
+        response
+            .bytes
+            .starts_with(b"0008NAK\nPACK\0\0\0\x02\0\0\0\x01")
+    );
+    assert!(response.pressure.is_none());
+    Ok(())
+}
+
+#[test]
+fn unrelated_include_tag_does_not_require_retaining_a_wide_tree_graph() -> Result<()> {
+    let mut objects = source();
+    let shared = object(&mut objects, Kind::Blob, b"shared".to_vec());
+    let mut root = Vec::new();
+    for dir in 0..129 {
+        let mut tree = Vec::new();
+        for entry in 0..1024 {
+            tree.extend(format!("100644 f{dir:03}-{entry:04}\0").as_bytes());
+            tree.extend(shared.as_bytes());
+        }
+        let subtree = object(&mut objects, Kind::Tree, tree);
+        root.extend(format!("40000 dir{dir:03}\0").as_bytes());
+        root.extend(subtree.as_bytes());
+    }
+    let tree = object(&mut objects, Kind::Tree, root);
+    let unrelated = object(&mut objects, Kind::Blob, b"unrelated".to_vec());
+    let release = tag(&mut objects, unrelated, Kind::Blob);
+    // snapshot() has a 4 MiB budget. Retaining all 132k edges would
+    // exhaust it, even though only 131 objects are transferred.
+    let mut upload = UploadSession::new(
+        snapshot(objects)?,
+        [
+            (b"refs/tags/release".as_slice(), release),
+            (b"refs/tags/tree", tree),
+        ],
+        b"refs/heads/main",
+        Version::V0,
+    )?;
+    let mut output = Vec::new();
+    for capability in ["", " include-tag"] {
+        let mut wire = packet(&format!("want {tree}{capability}\n"));
+        wire.extend(b"0000");
+        wire.extend(packet("done\n"));
+        let mut response = Vec::new();
+        upload.run(&mut Cursor::new(wire), &mut response, true)?;
+        if capability.is_empty() {
+            assert!(response.starts_with(b"0008NAK\nPACK\0\0\0\x02\0\0\0\x83"));
+            output = response;
+        } else {
+            assert_eq!(response, output);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incremental_include_tag_preserves_pack_order_without_reselecting_history() -> Result<()> {
+    let mut objects = source();
+    let commits = history(&mut objects, 34);
+    let common = commits[31];
+    let tip = commits[33];
+    let old = tag(&mut objects, common, Kind::Commit);
+    let last = tag(&mut objects, tip, Kind::Commit);
+    let inner = tag(&mut objects, commits[32], Kind::Commit);
+    let outer = tag(&mut objects, inner, Kind::Tag);
+    let reads = objects.reads.clone();
+    let snapshot = snapshot(objects)?;
+    // The full typed traversal is the order oracle: the outer tag must move
+    // its ancestor before the tip, not just append tags after both commits.
+    let excluded = snapshot.select_objects([common], None, &[])?;
+    let selected =
+        snapshot.select_objects([tip, last, inner, outer, outer], Some(&excluded), &[])?;
+    assert_eq!(
+        selected.iter().collect::<Vec<_>>(),
+        [outer, inner, commits[32], last, tip]
+    );
+    let mut expected = packet(&format!("ACK {common}\n"));
+    snapshot.write_pack(&selected, &mut expected, Default::default())?;
+    let mut upload = UploadSession::new(
+        snapshot,
+        [
+            (b"refs/heads/main".as_slice(), tip),
+            (b"refs/tags/a", old),
+            (b"refs/tags/b", last),
+            (b"refs/tags/c", inner),
+            (b"refs/tags/d", outer),
+            (b"refs/tags/e", outer),
+        ],
+        b"refs/heads/main",
+        Version::V0,
+    )?;
+    reads.store(0, Ordering::Relaxed);
+    let mut wire = packet(&format!("want {tip} include-tag\n"));
+    wire.extend(b"0000");
+    wire.extend(packet(&format!("have {common}\n")));
+    wire.extend(packet("done\n"));
+    let mut output = Vec::new();
+    upload.run(&mut Cursor::new(wire), &mut output, true)?;
+    assert_eq!(output, expected);
+    // Visibility, complete common closure (including the shared empty tree),
+    // then one selection and one encoding of the five transmitted objects.
+    assert!(reads.load(Ordering::Relaxed) <= commits.len() + 33 + 2 * selected.len());
+    Ok(())
 }
 
 #[test]

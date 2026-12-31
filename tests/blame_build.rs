@@ -3,8 +3,8 @@
 mod support;
 use git_rs::{
     derived_cache::{
-        ArtifactKey, BlameBuilds, BuildLease, BuildLimits, BuildLookup, CacheConfig, DerivedCache,
-        KeyParts, Lookup,
+        ArtifactKey, ArtifactKind, BlameArtifacts, BlameBuilds, BuildLease, BuildLimits,
+        BuildLookup, CacheConfig, DerivedCache, KeyParts, Lookup,
     },
     process::Operation,
 };
@@ -204,6 +204,161 @@ fn scoped_build_heartbeat_covers_owned_work_without_moving_hard_deadline() {
     );
     finish.send(()).unwrap();
     assert_eq!(work.join().unwrap().unwrap(), b"complete reusable mapping");
+}
+
+#[test]
+#[ignore = "requires an owned PostgreSQL cache fixture"]
+fn nested_renewal_keeps_the_executing_deadline_and_observes_cancellation() {
+    let (cache, namespace) = cache();
+    let builds = BlameBuilds::new(&cache);
+    let lease = Operation::new(15)
+        .enter(|| claim(&builds, &key(b"nested-renewal"), BuildLimits::default()));
+    let parent = Operation::new(5);
+    let mut observed = None;
+    let result = parent.enter(|| {
+        lease.run_with_renewal(|context| {
+            let deadline = Operation::current().unwrap().deadline();
+            parent.cancel();
+            let stopped = context.check_local().is_err();
+            let denied = BlameArtifacts::new(&cache)
+                .stage_chunk(context, b"denied")
+                .is_err();
+            observed = Some((deadline, stopped, denied));
+            Ok(())
+        })
+    });
+    assert_eq!(observed, Some((parent.deadline(), true, true)));
+    assert!(result.is_err());
+    assert_eq!(
+        Admin::new().scalar(&format!(
+            "SELECT count(*)::text FROM git_rs_cache.jobs WHERE namespace='{namespace}'"
+        )),
+        "0"
+    );
+    let deadline = lease
+        .run_with_renewal(|_| Ok(Operation::current().unwrap().deadline()))
+        .unwrap();
+    assert_eq!(deadline, lease.deadline());
+}
+
+#[test]
+#[ignore = "requires an owned PostgreSQL cache fixture"]
+fn nested_renewal_times_out_at_the_caller_deadline_during_authority_check() {
+    let (cache, namespace) = cache();
+    let builds = BlameBuilds::new(&cache);
+    let lease = Operation::new(15)
+        .enter(|| claim(&builds, &key(b"nested-deadline"), BuildLimits::default()));
+    let locker = Admin::new();
+    locker.sql(&format!(
+        "BEGIN; SELECT key_hash FROM git_rs_cache.blame_builds WHERE namespace='{namespace}' FOR UPDATE"
+    ));
+    // Shorter than the cache connection's one-second PostgreSQL lock timeout.
+    let parent = Operation::until(std::time::Instant::now() + Duration::from_millis(250));
+    let mut entered = false;
+    let result = parent.enter(|| {
+        lease.run_with_renewal(|_| {
+            entered = true;
+            Ok(())
+        })
+    });
+    locker.sql("ROLLBACK");
+    assert!(!entered);
+    assert!(result.unwrap_err().to_string().contains("deadline"));
+}
+
+#[test]
+#[ignore = "requires an owned PostgreSQL cache fixture"]
+fn rejected_chunk_does_not_claim_and_pinned_chunks_do_not_retain_payload_ram() {
+    Operation::new(15).enter(|| {
+        let mut config = CacheConfig::new(id(), id());
+        config.max_payload_bytes = 1024;
+        config.inline_bytes = 1024;
+        let namespace = config.namespace.clone();
+        let cache = DerivedCache::open(config).unwrap();
+        cache.migrate().unwrap();
+        let key = key(b"small-cache");
+        let build = claim(&BlameBuilds::new(&cache), &key, BuildLimits::default());
+        let artifacts = BlameArtifacts::new(&cache);
+        assert!(artifacts.stage_chunk(&build, &[7; 1025]).is_err());
+        let admin = Admin::new();
+        assert_eq!(
+            admin.scalar(&format!(
+                "SELECT count(*)::text FROM git_rs_cache.jobs WHERE namespace='{namespace}'"
+            )),
+            "0"
+        );
+        let input = [7; 1024];
+        let chunk = artifacts.stage_chunk(&build, &input).unwrap().unwrap();
+        assert_eq!(cache.allocated(), 0);
+        assert_eq!(chunk.len(), input.len());
+        let kind = ArtifactKind::CompleteBody;
+        assert!(artifacts.publish(&build, kind, &[chunk]).unwrap());
+        let body = artifacts
+            .get_verified(&key, kind, authority())
+            .unwrap()
+            .unwrap();
+        body.with_chunks(|chunks| {
+            assert_eq!(chunks, [input.as_slice()]);
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires an owned PostgreSQL cache fixture"]
+fn unreadable_manifest_never_claims_the_root_or_replaces_a_readable_checkpoint() {
+    Operation::new(30).enter(|| {
+        let mut config = CacheConfig::new(id(), id());
+        config.max_payload_bytes = 4 << 20;
+        config.memory_bytes = 25 << 20;
+        let namespace = config.namespace.clone();
+        let cache = DerivedCache::open(config).unwrap();
+        cache.migrate().unwrap();
+        let key = key(b"readback-peak");
+        let build = claim(&BlameBuilds::new(&cache), &key, BuildLimits::default());
+        let artifacts = BlameArtifacts::new(&cache);
+        let input = vec![0; 4 << 20];
+        let chunks: Vec<_> = (0..6)
+            .map(|_| artifacts.stage_chunk(&build, &input).unwrap().unwrap())
+            .collect();
+        assert_eq!(cache.allocated(), 0, "pins must not retain payload RAM");
+        assert!(
+            artifacts
+                .publish(&build, ArtifactKind::CompleteBody, &chunks)
+                .is_err()
+        );
+        let admin = Admin::new();
+        let hash = hex(key.digest());
+        let root_jobs = format!(
+            "SELECT count(*)::text FROM git_rs_cache.jobs WHERE namespace='{namespace}' AND key_hash=decode('{hash}','hex')"
+        );
+        assert_eq!(admin.scalar(&root_jobs), "0");
+
+        let previous = artifacts
+            .replace_checkpoint(&build, None, &chunks[..5])
+            .unwrap()
+            .unwrap();
+        // Committing the five ordinals consumed the shared pin.
+        let _pin = artifacts.stage_chunk(&build, &input).unwrap().unwrap();
+        assert!(
+            artifacts
+                .replace_checkpoint(&build, Some(&previous), &chunks)
+                .is_err()
+        );
+        let current = artifacts
+            .get_checkpoint_verified(&key, authority())
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.version(), &previous);
+        current
+            .with_chunks(|actual| {
+                assert_eq!(actual.len(), 5);
+                assert!(actual.iter().all(|bytes| *bytes == input.as_slice()));
+                Ok(())
+            })
+            .unwrap();
+    });
 }
 
 #[test]

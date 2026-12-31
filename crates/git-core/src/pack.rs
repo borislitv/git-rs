@@ -41,6 +41,18 @@ impl std::fmt::Display for ObjectSizeLimit {
 }
 impl std::error::Error for ObjectSizeLimit {}
 
+// A valid physical chain may exceed the current reader's policy. Do not
+// invalidate a shared source merely because a stricter operation rejected it.
+#[derive(Debug)]
+struct DecodeLimit(&'static str);
+
+impl std::fmt::Display for DecodeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for DecodeLimit {}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DecodePlan {
     header: gix_object::Header,
@@ -80,13 +92,15 @@ impl DecodePlan {
             }));
         }
         if reconstruct && self.expanded > limits.max_decode_bytes {
-            return Err(invalid("delta decoded-byte budget exceeded"));
+            return Err(Box::new(DecodeLimit("delta decoded-byte budget exceeded")));
         }
         if self.depth > limits.max_delta_depth {
-            return Err(invalid("delta depth limit exceeded"));
+            return Err(Box::new(DecodeLimit("delta depth limit exceeded")));
         }
         if self.workspace > limits.max_decode_bytes {
-            return Err(invalid("decode workspace byte budget exceeded"));
+            return Err(Box::new(DecodeLimit(
+                "decode workspace byte budget exceeded",
+            )));
         }
         Ok(())
     }
@@ -506,7 +520,7 @@ impl<G> PackSet<G> {
             return Err(invalid("cross-pack delta cycle"));
         }
         if prepared.active.len() > limits.max_delta_depth {
-            return Err(invalid("delta depth limit exceeded"));
+            return Err(Box::new(DecodeLimit("delta depth limit exceeded")));
         }
         prepared.active.push(location);
         let result = (|| -> Result<DecodePlan> {

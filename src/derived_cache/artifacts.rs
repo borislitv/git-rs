@@ -1,8 +1,8 @@
 //! Complete, bounded artifacts. A checkpoint is reusable completed work, not a
 //! serialized suspended blame traversal or a claim that the core can resume it.
 use super::{
-    Access, ArtifactKey, BuildLease, Claim, Coordinator, Corrupt, DerivedCache, Payload, Read,
-    codec, config, corrupt, hash,
+    Access, ArtifactKey, BuildLease, CacheConfig, Claim, Coordinator, Corrupt, DerivedCache,
+    OwnedBytes, Payload, Publication, Read, codec, config, corrupt,
 };
 use crate::{Result, invalid, process};
 use std::{sync::Arc, time::Instant};
@@ -45,30 +45,31 @@ impl ArtifactKind {
     }
 }
 
-struct ScopedAccess {
-    key: ArtifactKey,
-    source: Arc<dyn Access>,
+struct ScopedAccess<'a> {
+    key: &'a ArtifactKey,
+    source: &'a dyn Access,
 }
-impl Access for ScopedAccess {
+impl Access for ScopedAccess<'_> {
     fn check(&self, _: &ArtifactKey) -> Result<()> {
-        self.source.check(&self.key)
+        self.source.check(self.key)
     }
 }
 
-/// Constructed only after complete content verification and read admission.
-/// Retaining it retains its charged RAM and cache/source read ownership.
+/// Immutable identity of a fully verified child. The build pin, not a local
+/// copy or read hold, protects it until the fenced manifest transaction.
 pub struct StagedChunk {
-    payload: Payload,
+    size: usize,
+    read_cost: codec::ReadCost,
     id: String,
-    root: ArtifactKey,
+    root: Arc<ArtifactKey>,
     digest: [u8; 32],
 }
 impl StagedChunk {
     pub fn len(&self) -> usize {
-        self.payload.len()
+        self.size
     }
     pub fn is_empty(&self) -> bool {
-        self.payload.is_empty()
+        self.size == 0
     }
 }
 
@@ -129,7 +130,8 @@ impl CompleteCheckpoint {
 /// result instead. Increasing the body limit does not increase the RAM budget.
 pub struct CompleteArtifact {
     root: Payload,
-    chunks: Vec<Payload>,
+    root_digest: [u8; 32],
+    chunks: Vec<OwnedBytes>,
     size: usize,
     kind: ArtifactKind,
 }
@@ -156,11 +158,48 @@ impl CompleteArtifact {
             let slices: Vec<_> = self
                 .chunks
                 .iter()
-                .map(|chunk| chunk.data.bytes.as_slice())
+                .map(|chunk| chunk.bytes.as_slice())
                 .collect();
             consume(&slices)
         })
     }
+}
+
+// Use the actual fixed-width staging layout, not a reader's maximum envelope.
+// The root and all decoded children coexist; even the final fetch needs wire
+// headroom. Transient reservations and the compression ratio are not predictable.
+fn body_fits(config: &CacheConfig, size: usize) -> bool {
+    if size > MAX_COMPLETE_BODY_BYTES || size.min(MAX_CHUNK_BYTES) > config.max_payload_bytes {
+        return false;
+    }
+    let root = HEADER.len() + 5 + size.div_ceil(MAX_CHUNK_BYTES) * 36;
+    if root > config.max_payload_bytes || size + root > config.memory_bytes {
+        return false;
+    }
+    // Equal-width reads have the same minimum peak and decreasing headroom.
+    // The short tail can fit even when the last full chunk cannot.
+    let tail = size % MAX_CHUNK_BYTES;
+    let full = size - tail;
+    let fits = |offset, bytes| {
+        codec::minimum_read_peak(bytes)
+            .is_ok_and(|peak| peak <= config.memory_bytes - root - offset)
+    };
+    (full == 0 || fits(full - MAX_CHUNK_BYTES, MAX_CHUNK_BYTES)) && (tail == 0 || fits(full, tail))
+}
+
+fn check_readback(
+    memory: usize,
+    root: codec::ReadCost,
+    children: impl Iterator<Item = codec::ReadCost>,
+) -> Result<()> {
+    let mut remaining = memory;
+    for cost in std::iter::once(root).chain(children) {
+        if cost.peak > remaining {
+            return Err(invalid("complete artifact exceeds cache readback RAM"));
+        }
+        remaining -= cost.retained;
+    }
+    Ok(())
 }
 
 impl BlameArtifacts {
@@ -169,6 +208,10 @@ impl BlameArtifacts {
             cache: cache.clone(),
             body_limit: MAX_BODY_BYTES,
         }
+    }
+
+    pub(crate) fn for_staging(cache: &DerivedCache, size: usize) -> Option<Self> {
+        body_fits(&cache.inner.config, size).then(|| Self::new(cache).with_body_limit(size))
     }
 
     /// Opt in to a different complete-body envelope for staging, publication and
@@ -185,42 +228,48 @@ impl BlameArtifacts {
     pub fn stage_chunk(&self, build: &BuildLease, bytes: &[u8]) -> Result<Option<StagedChunk>> {
         process::remaining()?;
         build.check_cache(&self.cache)?;
-        build.check_authority()?;
-        if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES {
+        let c = &self.cache.inner.config;
+        if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES.min(c.max_payload_bytes) {
             return Err(invalid("invalid complete-artifact chunk size"));
         }
-        let digest = hash(bytes)?;
+        build.check_authority()?;
+        let input = codec::LogicalPayload::new(bytes, c.max_payload_bytes)?;
+        let digest = input.digest();
         let key = build.key.body_chunk(&digest);
-        let access: Arc<dyn Access> = Arc::new(ScopedAccess {
-            key: build.key.clone(),
-            source: build.access.clone(),
-        });
-        let mut payload = if let Some(payload) = self.cache.get_verified(&key, access.clone())? {
-            payload
-        } else {
-            let Some(claim) = build.claim_payload(&self.cache, &key)? else {
-                return Ok(None);
-            };
-            let published = Coordinator::with_renewal(&self.cache, &claim, || {
-                build.check_authority()?;
-                self.cache.publish(&claim, access.as_ref(), bytes)
-            })?;
-            if !published {
-                return Ok(None);
-            }
-            let Some(payload) = self.cache.get_verified(&key, access)? else {
-                return Ok(None);
-            };
-            payload
+        let access = ScopedAccess {
+            key: build.key(),
+            source: build.access.as_ref(),
         };
-        payload.with_bytes(|found| {
-            if found.len() != bytes.len() || hash(found)? != digest {
-                return Err(invalid("content-addressed chunk mismatch"));
+        let read = || self.cache.read(&key, &access, codec::verify);
+        let verified = match read()? {
+            Read::Hit(verified) => verified,
+            Read::Unavailable => return Ok(None),
+            Read::Miss => {
+                let Some(claim) = build.claim_payload(&self.cache, &key)? else {
+                    return Ok(None);
+                };
+                let published = Coordinator::with_renewal(&self.cache, &claim, || {
+                    build.check_authority()?;
+                    self.cache
+                        .publish_inner(&claim, &access, Publication::Chunk(input))
+                })?;
+                if !published {
+                    return Ok(None);
+                }
+                let Read::Hit(verified) = read()? else {
+                    return Ok(None);
+                };
+                verified
             }
-            Ok(())
-        })?;
-        let id = payload.identity().expect("verified chunk hold").to_owned();
-        let c = &self.cache.inner.config;
+        };
+        if verified.size != bytes.len() || verified.digest != digest {
+            return Err(invalid("content-addressed chunk mismatch"));
+        }
+        build.check_local()?;
+        // The source check may have blocked. Reconfirm this child's hold
+        // before transferring its identity to the durable pin.
+        verified.hold.check()?;
+        let id = verified.hold.payload.clone();
         let sql = if self.body_limit > MAX_BODY_BYTES {
             "SELECT git_rs_cache.pin_build_chunk($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6::text::uuid,$7,$8,true)"
         } else {
@@ -244,12 +293,11 @@ impl BlameArtifacts {
         if !rows[0].try_get::<_, bool>(0)? {
             return Ok(None);
         }
-        // The durable build pin replaces this transient per-chunk read hold.
-        // Batched owners must not accumulate synchronous cleanup round trips
-        // when their final consumer is cancelled or the cache is unavailable.
-        drop(payload.hold.take());
+        drop(verified.hold);
+        build.check_local()?;
         Ok(Some(StagedChunk {
-            payload,
+            size: bytes.len(),
+            read_cost: verified.data,
             id,
             root: build.key.clone(),
             digest,
@@ -280,6 +328,25 @@ impl BlameArtifacts {
         self.publish_complete(build, ArtifactKind::CompleteBody, chunks, Some(&mut sign))
     }
 
+    // Do this before claiming the root job, including checkpoint replacement.
+    // The verified children may be shared or repeated, but every ordinal owns
+    // its own decoded allocation when the complete result is read.
+    fn prepare_root<'a>(
+        &self,
+        bytes: &'a [u8],
+        chunks: &[StagedChunk],
+    ) -> Result<codec::EncodedPayload<'a>> {
+        let c = &self.cache.inner.config;
+        let root = codec::encode(bytes, &self.cache.inner.budget, c.max_payload_bytes)?;
+        let external = root.metadata.stored_size > c.inline_bytes;
+        check_readback(
+            c.memory_bytes,
+            root.metadata.read_cost(external)?,
+            chunks.iter().map(|chunk| chunk.read_cost),
+        )?;
+        Ok(root)
+    }
+
     fn publish_complete(
         &self,
         build: &BuildLease,
@@ -296,18 +363,23 @@ impl BlameArtifacts {
             bytes.extend_from_slice(BODY_AUTH);
             bytes.extend_from_slice(&tag);
         }
+        let root = self.prepare_root(&bytes, chunks)?;
         let Some(claim) = build.claim_payload(&self.cache, &build.key)? else {
             return Ok(false);
         };
         let manifest = ManifestCommit {
+            root,
             build,
             kind,
             chunks,
             checkpoint_payload: None,
         };
         Coordinator::with_renewal(&self.cache, &claim, || {
-            self.cache
-                .publish_inner(&claim, build.access.as_ref(), &bytes, Some(&manifest))
+            self.cache.publish_inner(
+                &claim,
+                build.access.as_ref(),
+                Publication::Manifest(&manifest),
+            )
         })
     }
 
@@ -329,7 +401,7 @@ impl BlameArtifacts {
         build.check_cache(&self.cache)?;
         build.check_authority()?;
         if expected.is_some_and(|version| {
-            version.namespace != self.cache.inner.config.namespace || version.key != build.key
+            version.namespace != self.cache.inner.config.namespace || &version.key != build.key()
         }) {
             return Err(invalid("checkpoint version belongs to another scope"));
         }
@@ -339,6 +411,7 @@ impl BlameArtifacts {
             chunks,
             self.body_limit,
         )?;
+        let root = self.prepare_root(&bytes, chunks)?;
         let Some(claim) = build.claim_checkpoint(
             &self.cache,
             expected.map(|version| (version.payload.as_str(), version.digest.as_slice())),
@@ -347,16 +420,22 @@ impl BlameArtifacts {
             return Ok(None);
         };
         let payload = config::identifier()?;
+        let digest = root.metadata.logical_digest;
         let manifest = ManifestCommit {
+            root,
             build,
             kind: ArtifactKind::CompleteCheckpoint,
             chunks,
             checkpoint_payload: Some(&payload),
         };
         let published = Coordinator::with_renewal(&self.cache, &claim, || {
-            self.cache
-                .publish_inner(&claim, build.access.as_ref(), &bytes, Some(&manifest))
+            self.cache.publish_inner(
+                &claim,
+                build.access.as_ref(),
+                Publication::Manifest(&manifest),
+            )
         })?;
+        drop(manifest);
         if !published {
             return Ok(None);
         }
@@ -367,9 +446,9 @@ impl BlameArtifacts {
         process::check_operation()?;
         Ok(Some(CheckpointVersion {
             namespace: self.cache.inner.config.namespace.clone(),
-            key: build.key.clone(),
+            key: build.key().clone(),
             payload,
-            digest: hash(&bytes)?,
+            digest,
             generation: claim.generation,
         }))
     }
@@ -388,7 +467,7 @@ impl BlameArtifacts {
             .identity()
             .ok_or_else(|| invalid("checkpoint has no root hold"))?
             .to_owned();
-        let digest = artifact.root.with_bytes(hash)?;
+        let digest = artifact.root_digest;
         let c = &self.cache.inner.config;
         let rows = self.cache.inner.pg.query(
             "SELECT generation FROM git_rs_cache.payloads WHERE namespace=$1::text::uuid AND id=$2::text::uuid AND key_hash=$3 AND digest=$4",
@@ -397,7 +476,7 @@ impl BlameArtifacts {
             .first()
             .ok_or_else(|| invalid("checkpoint identity absent"))?
             .try_get(0)?;
-        artifact.root.with_bytes(|_| Ok(()))?;
+        artifact.root.check()?;
         Ok(Some(CompleteCheckpoint {
             version: CheckpointVersion {
                 namespace: c.namespace.clone(),
@@ -438,20 +517,20 @@ impl BlameArtifacts {
         access: Arc<dyn Access>,
         verify: Option<BodyVerifier<'_>>,
     ) -> Result<Option<CompleteArtifact>> {
-        let Some(root) = self.cache.get_verified(key, access.clone())? else {
+        let Read::Hit(verified) = self.cache.read(key, access.as_ref(), codec::retain)? else {
             return Ok(None);
         };
-        let other_kind = root.with_bytes(|bytes| {
-            Ok(bytes.starts_with(HEADER)
-                && bytes
-                    .get(HEADER.len())
-                    .is_some_and(|code| (1..=3).contains(code) && *code != kind.code() as u8))
-        })?;
-        if other_kind {
-            return Ok(None);
-        }
-        let load = || -> Result<CompleteArtifact> {
-            let descriptor = root.with_bytes(|bytes| {
+        let root_digest = verified.digest;
+        let root = verified.into_payload(key, access.clone());
+        let load = || -> Result<Option<(Vec<OwnedBytes>, usize)>> {
+            let Some(descriptor) = root.with_bytes(|bytes| {
+                if bytes.starts_with(HEADER)
+                    && bytes
+                        .get(HEADER.len())
+                        .is_some_and(|code| (1..=3).contains(code) && *code != kind.code() as u8)
+                {
+                    return Ok(None);
+                }
                 let (manifest, tag) = manifest_bytes(bytes, kind)
                     .map_err(|_| corrupt("invalid complete-artifact manifest"))?;
                 if let Some(verify) = verify {
@@ -472,8 +551,13 @@ impl BlameArtifacts {
                         }
                     })?;
                 }
-                decode(manifest).map_err(|_| corrupt("invalid complete-artifact descriptor"))
-            })?;
+                decode(manifest)
+                    .map(Some)
+                    .map_err(|_| corrupt("invalid complete-artifact descriptor"))
+            })?
+            else {
+                return Ok(None);
+            };
             let (limit, count) = kind.limits(self.body_limit);
             // A smaller reader must not invalidate another reader's valid root.
             // Every logical child remains resident until the last consumer drops.
@@ -497,8 +581,12 @@ impl BlameArtifacts {
                 root_hold.check()?;
                 return Err(corrupt("complete manifest descriptor absent"));
             }
+            let child_access = ScopedAccess {
+                key,
+                source: access.as_ref(),
+            };
             for (ordinal, (size, digest)) in specs.iter().enumerate() {
-                process::check_operation()?;
+                root_hold.check_local()?;
                 let reader = config::identifier()?;
                 let started = Instant::now();
                 let rows = self.cache.inner.pg.query(
@@ -514,47 +602,41 @@ impl BlameArtifacts {
                         return Err(invalid("manifest child unavailable at local limit"));
                     }
                 }
-                let child_access: Arc<dyn Access> = Arc::new(ScopedAccess {
-                    key: key.clone(),
-                    source: access.clone(),
-                });
-                let mut chunk =
-                    match self
-                        .cache
-                        .load_read(&child_key, child_access, reader, started, rows)?
-                    {
-                        Read::Hit(chunk) => chunk,
-                        Read::Miss => return Err(corrupt("manifest child missing or corrupt")),
-                        Read::Unavailable => return Err(invalid("manifest child unavailable")),
-                    };
-                chunk.with_bytes(|bytes| {
-                    if bytes.len() != *size || hash(bytes)? != *digest {
-                        return Err(corrupt("manifest child integrity mismatch"));
-                    }
-                    Ok(())
-                })?;
-                // The admitted root hold retains every referenced child, even
-                // if the root retires mid-read. Keep one hold for the complete
-                // result, not a destructor performing SQL for every chunk.
-                drop(chunk.hold.take());
-                chunks.push(chunk);
+                let chunk = match self.cache.load_read(
+                    &child_key,
+                    &child_access,
+                    reader,
+                    started,
+                    rows,
+                    codec::retain,
+                )? {
+                    Read::Hit(chunk) => chunk,
+                    Read::Miss => return Err(corrupt("manifest child missing or corrupt")),
+                    Read::Unavailable => return Err(invalid("manifest child unavailable")),
+                };
+                // load_read has verified the logical bytes inside source/hold
+                // fences. Bind that exact identity to the ordered manifest.
+                if chunk.size != *size || chunk.digest != *digest {
+                    return Err(corrupt("manifest child integrity mismatch"));
+                }
+                // Recheck after the source fence before handing the verified
+                // bytes to the root, whose hold also covers retired roots.
+                chunk.hold.check()?;
+                drop(chunk.hold);
+                chunks.push(chunk.data);
             }
-            root.with_bytes(|_| Ok(()))?;
-            // Move root only after the borrowing load closure has finished.
-            Ok(CompleteArtifact {
-                root: Payload {
-                    data: root.data.clone(),
-                    hold: root.hold.clone(),
-                    access: access.clone(),
-                    key: key.clone(),
-                },
-                chunks,
-                size: total,
-                kind,
-            })
+            root.check()?;
+            Ok(Some((chunks, total)))
         };
         match load() {
-            Ok(artifact) => Ok(Some(artifact)),
+            Ok(Some((chunks, size))) => Ok(Some(CompleteArtifact {
+                root,
+                root_digest,
+                chunks,
+                size,
+                kind,
+            })),
+            Ok(None) => Ok(None),
             Err(error) => {
                 process::check_operation()?;
                 access.check(key)?;
@@ -586,6 +668,7 @@ fn encode(
     bytes.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
     let mut size = 0usize;
     for chunk in chunks {
+        build.check_local()?;
         if chunk.root != build.key {
             return Err(invalid("chunk belongs to another artifact scope"));
         }
@@ -593,9 +676,6 @@ fn encode(
             .checked_add(chunk.len())
             .filter(|total| *total <= limit)
             .ok_or_else(|| invalid("complete-artifact body limit exceeded"))?;
-        if hash(&chunk.payload.data.bytes)? != chunk.digest {
-            return Err(invalid("complete-artifact chunk mismatch"));
-        }
         bytes.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&chunk.digest);
     }
@@ -653,6 +733,7 @@ fn decode(manifest: &[u8]) -> Result<Descriptor> {
 }
 
 pub(super) struct ManifestCommit<'a> {
+    pub(super) root: codec::EncodedPayload<'a>,
     build: &'a BuildLease,
     kind: ArtifactKind,
     chunks: &'a [StagedChunk],
@@ -709,8 +790,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pin_verification_needs_no_raw_copy_and_rejects_repaired_storage_only() {
+        use super::super::payload::Budget;
+
+        let bytes = b"raw pin";
+        let budget = Budget::new(0);
+        let mut metadata = codec::encode(bytes, &budget, codec::MAX_BYTES)
+            .unwrap()
+            .metadata;
+        let verify = |metadata: &codec::Metadata| {
+            codec::verify(codec::Stored::Inline(bytes), metadata, &budget)
+        };
+        verify(&metadata).unwrap();
+        metadata.logical_digest = [0; 32];
+        assert!(verify(&metadata).unwrap_err().is::<Corrupt>());
+
+        let budget = Budget::new(8 << 20);
+        let input = [0x33; 8192];
+        let mut encoded = codec::encode(&input, &budget, codec::MAX_BYTES).unwrap();
+        assert_eq!(encoded.metadata.encoding, codec::Encoding::Zstd);
+        encoded.metadata.logical_digest = [0; 32];
+        let result = codec::verify(
+            codec::Stored::Inline(encoded.bytes()),
+            &encoded.metadata,
+            &budget,
+        );
+        assert!(result.unwrap_err().is::<Corrupt>());
+        drop(encoded);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn compressed_pin_checks_the_entire_frame_with_bounded_scratch() {
+        use super::super::payload::Budget;
+
+        let mut input = vec![0x33; MAX_CHUNK_BYTES - 1];
+        let other_digest = openssl::sha::sha256(&input);
+        *input.last_mut().unwrap() ^= 1;
+        let writer = Budget::new(16 << 20);
+        let mut encoded = codec::encode(&input, &writer, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(encoded.metadata.encoding, codec::Encoding::Zstd);
+        // Enough to verify, but not to retain the decoded chunk.
+        let budget = Budget::new(3 << 20);
+        let verify = |encoded: &codec::EncodedPayload<'_>| {
+            codec::verify(
+                codec::Stored::Inline(encoded.bytes()),
+                &encoded.metadata,
+                &budget,
+            )
+        };
+        let cost = verify(&encoded).unwrap();
+        assert_eq!(cost.retained, input.len());
+        assert!(cost.peak > input.len());
+        assert_eq!(budget.used(), 0);
+
+        // The other payload differs only in the final partial window.
+        encoded.metadata.logical_digest = other_digest;
+        assert!(verify(&encoded).unwrap_err().is::<Corrupt>());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn raw_readback_only_transfers_the_wire_allocation_for_objects() {
+        use super::super::payload::Budget;
+
+        let memory = 72 << 10;
+        let budget = Budget::new(memory);
+        let raw = codec::encode(&[7; 1024], &budget, 1024).unwrap().metadata;
+        let external = raw.read_cost(true).unwrap();
+        let inline = raw.read_cost(false).unwrap();
+        assert!(check_readback(memory, external, std::iter::repeat_n(external, 3)).is_ok());
+        assert!(check_readback(memory, inline, std::iter::repeat_n(inline, 3)).is_err());
+    }
+
+    #[test]
+    fn readback_requires_the_root_and_all_prior_ordinals_during_decode() {
+        use super::super::payload::Budget;
+
+        let memory = 25 << 20;
+        let budget = Budget::new(memory);
+        let input = vec![0; MAX_CHUNK_BYTES];
+        let encoded = codec::encode(&input, &budget, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(encoded.metadata.encoding, codec::Encoding::Zstd);
+        let cost = codec::verify(
+            codec::Stored::Inline(encoded.bytes()),
+            &encoded.metadata,
+            &budget,
+        )
+        .unwrap();
+        drop(encoded);
+        assert_eq!(budget.used(), 0);
+
+        let descriptor = [0; 256];
+        let root = codec::encode(&descriptor, &budget, MAX_CHUNK_BYTES)
+            .unwrap()
+            .metadata
+            .read_cost(false)
+            .unwrap();
+        let children = |count| std::iter::repeat_n(cost, count);
+        assert!(check_readback(memory, root, children(5)).is_ok());
+        assert!(check_readback(memory, root, children(6)).is_err());
+
+        let threshold = descriptor.len() + 5 * input.len() + cost.peak;
+        assert!(check_readback(threshold - 1, root, children(6)).is_err());
+        assert!(check_readback(threshold, root, children(6)).is_ok());
+    }
+
+    #[test]
+    fn staging_rejects_unreadable_bodies_not_large_reader_envelopes() {
+        let mut config = CacheConfig::new(
+            "00000000-0000-0000-0000-000000000001".into(),
+            "00000000-0000-0000-0000-000000000002".into(),
+        );
+        config.memory_bytes = 64 << 20;
+        assert!(body_fits(&config, 0));
+        assert!(body_fits(&config, MAX_CHUNK_BYTES + 1));
+        assert!(!body_fits(&config, config.memory_bytes));
+        assert!(!body_fits(&config, 80 << 20));
+        config.max_payload_bytes = MAX_CHUNK_BYTES;
+        config.memory_bytes = 25 << 20;
+        assert!(body_fits(&config, 5 * MAX_CHUNK_BYTES));
+        assert!(!body_fits(&config, 6 * MAX_CHUNK_BYTES));
+        assert!(!body_fits(&config, 6 * MAX_CHUNK_BYTES + 1));
+        config.max_payload_bytes = 1024;
+        config.inline_bytes = 1024;
+        assert!(body_fits(&config, 1024));
+        assert!(!body_fits(&config, 1025));
+    }
+
+    #[test]
     fn v1_descriptor_limits_are_specific_to_the_artifact_kind() {
-        let digest = hash(&vec![0; MAX_CHUNK_BYTES]).unwrap();
+        let digest = super::super::hash(&vec![0; MAX_CHUNK_BYTES]).unwrap();
         let descriptor = |kind: ArtifactKind, count: u32, size: u32| {
             let mut bytes = HEADER.to_vec();
             bytes.push(kind.code() as u8);

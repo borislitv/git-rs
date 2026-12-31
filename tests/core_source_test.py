@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/borislitv/gitoxide"
-REV = "6ba178be4b0d723ea69f31f2961f2be505321405"
+REV = "cf719c62d17702150af9d5f50b6670039ab85d43"
 SOURCE = f"git+{REPO}?rev={REV}#{REV}"
 CODEC_REPO = "https://github.com/borislitv/iconv-native-rs"
 CODEC_REV = "a92c344df3582ff4f9e3c89bc7b5257fcf6e28d6"

@@ -21,6 +21,7 @@ use std::{
 mod initial;
 #[path = "blame_repository_warm.rs"]
 mod repository;
+pub(in crate::blame) use repository::Parents;
 
 const SQL_SECONDS: u64 = 5;
 

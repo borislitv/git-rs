@@ -8,10 +8,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     io::{self, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        process::CommandExt,
-    },
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -228,14 +225,35 @@ async fn request(
     {
         return Err("server lacks compact blame support");
     }
-    let mut data = Vec::new();
+    let mut body = groups::Body::new(limit);
     while let Some(chunk) = response.chunk().await.map_err(|_| "incomplete response")? {
-        if chunk.len() > limit - data.len() {
-            return Err("oversized response");
-        }
-        data.extend_from_slice(&chunk);
+        body.push(&chunk)?;
     }
-    Ok(data)
+    body.finish()
+}
+
+fn local_blob(spec: &OsStr, id: &str, path: &[u8], options: &Options) -> Result<groups::Blob> {
+    let size = line(&["cat-file".as_ref(), "-s".as_ref(), spec])?;
+    let size = std::str::from_utf8(&size)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n <= 128 << 20)
+        .ok_or("unsupported blob size")?;
+    let mut child = Command::new("git")
+        .args(["cat-file", "blob"])
+        .arg(spec)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Git unavailable")?;
+    // Drop the reader before waiting, including on an early size/read error.
+    let stdout = child.stdout.take().expect("piped output");
+    let result = groups::read_blob(stdout, size, id, path, options);
+    if !child.wait().map_err(|_| "Git unavailable")?.success() {
+        return Err("local Git lookup failed");
+    }
+    result
 }
 
 fn remote(args: &[OsString]) -> Result<groups::Answer> {
@@ -282,17 +300,9 @@ fn remote(args: &[OsString]) -> Result<groups::Answer> {
     let mut path = line(&["rev-parse".as_ref(), "--show-prefix".as_ref()])?;
     path.extend_from_slice(options.path.as_bytes());
     let mut spec = OsString::from(format!("{id}:"));
-    spec.push(OsString::from_vec(path.clone()));
-    let size = line(&["cat-file".as_ref(), "-s".as_ref(), &spec])?;
-    if !std::str::from_utf8(&size)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|n| n <= 128 << 20)
-    {
-        return Err("unsupported blob size");
-    }
-    let blob = git(&["cat-file".as_ref(), "blob".as_ref(), &spec])?;
-    let wire = tokio::runtime::Builder::new_current_thread()
+    spec.push(OsStr::from_bytes(&path));
+    let blob = local_blob(&spec, &id, &path, &options)?;
+    let headers = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "runtime unavailable")?
@@ -304,7 +314,7 @@ fn remote(args: &[OsString]) -> Result<groups::Answer> {
             limit,
             Duration::from_secs(timeout as u64),
         ))?;
-    groups::prepare(&wire, blob, &id, &path, &options, limit)
+    groups::prepare(headers, blob, &options, limit)
 }
 
 fn main() -> io::Result<()> {

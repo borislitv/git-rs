@@ -1,10 +1,7 @@
 //! Continuous branch-head reconciliation. Counts select work, never authorize
 //! a cache read or publication. Every file reacquires its live SQL scope.
 use super::{
-    derive::{
-        Environment,
-        segments::{Parent, Parents},
-    },
+    derive::{Environment, segments::Parent},
     initial, setting,
 };
 use crate::blame::history_index::{Block, ROWS, Row, Store};
@@ -20,7 +17,6 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, Control, SnapshotSession};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     thread,
@@ -37,6 +33,71 @@ const SELECTION_BYTES: usize = 8 << 20;
 const RETAINED_BYTES: usize = 512 << 20;
 type Id = gix_hash::ObjectId;
 
+// Keep exact IDs and parent hints in small sorted pages. A per-commit
+// BTreeMap node estimate would evict even a path-free 4,194,304-commit
+// census at every rotation. Charge actual page capacity and directory keys.
+#[derive(Default)]
+pub(in crate::blame) struct Parents {
+    pages: BTreeMap<Id, Vec<(Id, Parent)>>,
+    slots: usize,
+    len: usize,
+}
+
+impl Parents {
+    fn cost(&self) -> usize {
+        self.pages.len() * 160 + self.slots * size_of::<(Id, Parent)>()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(in crate::blame) fn get(&self, id: &Id) -> Option<&Parent> {
+        let (_, page) = self.pages.range(..=*id).next_back()?;
+        let i = page.binary_search_by_key(id, |&(key, _)| key).ok()?;
+        Some(&page[i].1)
+    }
+
+    fn contains_key(&self, id: &Id) -> bool {
+        self.get(id).is_some()
+    }
+
+    // Only unseen commits are inserted. The first page covers the entire
+    // lower tail; subsequent pages start at their smallest ID.
+    fn insert(&mut self, id: Id, parent: Parent) {
+        const PAGE: usize = 128;
+        if self.pages.is_empty() {
+            self.pages.insert(Id::from([0; 20]), Vec::new());
+        }
+        let (_, page) = self.pages.range_mut(..=id).next_back().expect("first page");
+        let i = page.partition_point(|&(key, _)| key < id);
+        self.slots -= page.capacity();
+        if page.len() == page.capacity() {
+            page.reserve_exact(8);
+        }
+        page.insert(i, (id, parent));
+        self.len += 1;
+        if page.len() == PAGE {
+            let right = page.split_off(PAGE / 2);
+            page.shrink_to_fit();
+            self.slots += page.capacity() + right.capacity();
+            self.pages.insert(right[0].0, right);
+        } else {
+            self.slots += page.capacity();
+        }
+    }
+
+    fn extend(&mut self, delta: Self) {
+        if self.len == 0 {
+            *self = delta;
+            return;
+        }
+        for (id, parent) in delta.pages.into_values().flatten() {
+            self.insert(id, parent);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     changed: BTreeMap<Vec<u8>, u32>,
@@ -44,6 +105,46 @@ struct Counts {
     bytes: usize,
 }
 impl Counts {
+    // A private delta has no promotions yet. Keep the original key in the
+    // history row and copy it only on the first occurrence in this walk.
+    fn record_local(&mut self, path: &[u8]) -> Result<()> {
+        if let Some(changes) = self.changed.get_mut(path) {
+            *changes = changes.saturating_add(1);
+            Ok(())
+        } else {
+            self.add(path.to_vec(), 1, u32::MAX)
+        }
+    }
+
+    fn merge(&mut self, mut delta: Self, threshold: u32) -> Result<()> {
+        if self.bytes == 0 {
+            // The delta already owns a complete, charged, sorted path map.
+            // Move only the promoted keys; don't rebuild the cold majority.
+            delta
+                .hot
+                .extend(delta.changed.extract_if(.., |_, n| *n > threshold));
+            *self = delta;
+            return Ok(());
+        }
+        // Only overlapping keys can bring an oversized sum back under the
+        // cap. Resolve that case before changing any confirmed counts.
+        if self.bytes + delta.bytes > census::PATH_BYTES {
+            let extra: usize = delta
+                .changed
+                .keys()
+                .filter(|k| !self.changed.contains_key(*k) && !self.hot.contains_key(*k))
+                .map(|k| k.len() + 96)
+                .sum();
+            if self.bytes + extra > census::PATH_BYTES {
+                return Err(invalid("warm census path capacity exceeded"));
+            }
+        }
+        for (path, n) in delta.changed {
+            self.add(path, n, threshold)?;
+        }
+        Ok(())
+    }
+
     fn add(&mut self, path: Vec<u8>, n: u32, threshold: u32) -> Result<()> {
         use std::collections::btree_map::Entry;
         if let Some(changes) = self.hot.get_mut(&path) {
@@ -78,6 +179,8 @@ impl Counts {
 #[derive(Default)]
 struct Index {
     heads: Vec<Head>,
+    head_bytes: usize,
+    order: Option<TipOrder>,
     seen: Parents,
     counts: Counts,
     selection: Selection,
@@ -93,6 +196,13 @@ struct Census {
     need: BTreeSet<Id>,
     head: usize,
     pending: Vec<Id>,
+}
+
+// Alias suppression depends on both the exact head listing and where the
+// pass started. Cache it with the evictable index, not the progress cursor.
+struct TipOrder {
+    first: usize,
+    unique: Box<[bool]>,
 }
 
 // Only an ordering hint, never a source claim or evidence of readiness.
@@ -193,11 +303,12 @@ impl Cursor {
 
     // Use virtual head numbers so an unchanged listing can resume on either
     // side of the wrap. Split only the starting tip, visiting its prefix last.
-    fn order<F: Fn(usize) -> Oid>(
+    fn order<'a, F: Fn(usize) -> Oid>(
         &mut self,
         len: usize,
+        cache: &'a mut Option<TipOrder>,
         tip: F,
-    ) -> impl Iterator<Item = (usize, usize, bool)> + use<F> {
+    ) -> impl Iterator<Item = (usize, usize, bool)> + use<'a, F> {
         if self.head.is_none() {
             self.stop = self.next.take().map(|p| p.boundary).unwrap_or_default();
             self.head = Some(self.first);
@@ -205,12 +316,26 @@ impl Cursor {
         let start = self.head.expect("started pass");
         let wrap = self.first + len;
         let end = wrap + usize::from(!self.stop.path.is_empty());
-        let mut seen = BTreeSet::new();
-        (self.first..end).filter_map(move |number| {
+        let first = self.first;
+        if cache.as_ref().is_some_and(|order| order.first != first) {
+            *cache = None;
+        }
+        (start..end).filter_map(move |number| {
             let index = number % len;
             let prefix = number == wrap;
-            ((prefix || seen.insert(tip(index))) && number >= start)
-                .then_some((number, index, prefix))
+            if !prefix && len > 1 {
+                let order = cache.get_or_insert_with(|| {
+                    let mut seen = BTreeSet::new();
+                    TipOrder {
+                        first,
+                        unique: (first..wrap).map(|n| seen.insert(tip(n % len))).collect(),
+                    }
+                });
+                if !order.unique[number - first] {
+                    return None;
+                }
+            }
+            Some((number, index, prefix))
         })
     }
 
@@ -307,10 +432,17 @@ impl Turn {
 struct Selection {
     tips: BTreeMap<Oid, BTreeSet<Vec<u8>>>,
     bytes: usize,
+    // Above the cross-sweep cache limit, keep just the current tip for
+    // this pass. Its storage still competes for the shared retention cap.
+    active: Option<(Oid, BTreeSet<Vec<u8>>, usize)>,
 }
 
 impl Selection {
     fn retain(&mut self, heads: &[Head]) {
+        self.active = None;
+        if self.tips.is_empty() {
+            return;
+        }
         let live: BTreeSet<_> = heads.iter().map(|h| h.tip).collect();
         self.tips.retain(|tip, paths| {
             if live.contains(tip) {
@@ -329,19 +461,21 @@ impl Selection {
         &mut self,
         tip: Oid,
         scan: impl FnOnce() -> Result<BTreeSet<Vec<u8>>>,
-    ) -> Result<Cow<'_, BTreeSet<Vec<u8>>>> {
+    ) -> Result<&BTreeSet<Vec<u8>>> {
         use std::collections::btree_map::Entry;
+        if self.active.as_ref().is_some_and(|a| a.0 == tip) {
+            return Ok(&self.active.as_ref().expect("active tip").1);
+        }
         match self.tips.entry(tip) {
-            Entry::Occupied(entry) => Ok(Cow::Borrowed(entry.into_mut())),
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let paths = scan()?;
                 let bytes = Self::cost(&paths);
                 if self.bytes + bytes > SELECTION_BYTES {
-                    // This is an optimization, never a limit on eligible work.
-                    return Ok(Cow::Owned(paths));
+                    return Ok(&self.active.insert((tip, paths, bytes)).1);
                 }
                 self.bytes += bytes;
-                Ok(Cow::Borrowed(entry.insert(paths)))
+                Ok(entry.insert(paths))
             }
         }
     }
@@ -407,7 +541,9 @@ fn window(
         let Some(parent) = next.filter(|id| !seen(id)) else {
             break;
         };
-        ids.push(parent);
+        if store.is_some() {
+            ids.push(parent);
+        }
         current = parent;
     }
     if let Some(store) = store
@@ -438,6 +574,10 @@ fn census_room(
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The completed census moves straight into the caller; avoid boxing this transient result"
+)]
 enum Walk {
     Complete(Index),
     Recount,
@@ -586,7 +726,7 @@ fn advance(
                     if local && let Some(store) = &store {
                         for path in &row.files {
                             control.check()?;
-                            delta.counts.add(path.clone(), 1, u32::MAX)?;
+                            delta.counts.record_local(path)?;
                         }
                         if let Some(full) = fresh.push(row) {
                             store.save(full, control)?;
@@ -654,6 +794,7 @@ fn pass(
         })
     };
     let heads = list()?;
+    let changed = heads != index.heads;
     let turn = &mut visit.turn;
     let cursor = &mut visit.cursor;
     if limits.adaptive {
@@ -674,14 +815,17 @@ fn pass(
     if let Some(duration) = limits.graph
         && let Some(head) = heads.first()
     {
-        if claim.is_none() || !Operation::new(5).enter(warm::single_repository)? {
+        let Some(claim) = claim else {
+            return Err(invalid("graph warm requires an exact repository binding"));
+        };
+        if !Operation::new(5).enter(warm::single_repository)? {
             return Err(invalid("graph warm requires an exact repository binding"));
         }
-        if heads != index.heads {
-            graph::preload(env, head, limits, duration)?;
+        if changed {
+            graph::preload(env, head, claim, limits, duration)?;
         }
     }
-    if heads != index.heads {
+    if changed {
         if !index.heads.is_empty()
             && !heads
                 .first()
@@ -701,7 +845,12 @@ fn pass(
                     *index = Index::default();
                 }
                 Walk::Suspended => {
-                    index.partial.as_mut().expect("paused census").delta.heads = heads;
+                    let delta = &mut index.partial.as_mut().expect("paused census").delta;
+                    // Resumption required the exact same listing.
+                    if delta.head_bytes == 0 {
+                        delta.head_bytes = Index::listing_cost(&heads);
+                    }
+                    delta.heads = heads;
                     return Ok(initial::Completion::Suspended);
                 }
             }
@@ -709,23 +858,10 @@ fn pass(
         if list()? != heads {
             return Err(invalid("repository heads changed during census"));
         }
-        // Fail before mutating the old index if the combined counts would not fit.
-        let extra: usize = delta
-            .counts
-            .changed
-            .keys()
-            .filter(|k| {
-                !index.counts.changed.contains_key(*k) && !index.counts.hot.contains_key(*k)
-            })
-            .map(|k| k.len() + 96)
-            .sum();
-        if index.counts.bytes + extra > census::PATH_BYTES {
-            return Err(invalid("warm census path capacity exceeded"));
-        }
         let previous = index.counts.hot.len();
-        for (path, n) in delta.counts.changed {
-            index.counts.add(path, n, threshold)?;
-        }
+        index.counts.merge(delta.counts, threshold)?;
+        index.order = None;
+        index.head_bytes = Index::listing_cost(&heads);
         if previous == index.counts.hot.len() {
             index.selection.retain(&heads);
         } else {
@@ -744,7 +880,7 @@ fn pass(
     let mut tip_scans = 0;
     let mut tip_trees = 0;
     let mut order = cursor
-        .order(index.heads.len(), |i| index.heads[i].tip)
+        .order(index.heads.len(), &mut index.order, |i| index.heads[i].tip)
         .peekable();
     while !index.counts.hot.is_empty()
         && let Some((number, i, prefix)) = order.next()
@@ -761,7 +897,7 @@ fn pass(
             // Only a dedicated, single-repository queue owner can acquire
             // graph lanes. A selection does not confer any source authority.
             let selected = selected?;
-            let paths = cursor.remaining(number, prefix, &selected);
+            let paths = cursor.remaining(number, prefix, selected);
             let progress = graph::warm(
                 env,
                 head,
@@ -781,7 +917,7 @@ fn pass(
             cursor.failures += progress.failed;
         } else if let Ok(selected) = selected {
             // A selection is not evidence that a body is ready or still authorized.
-            let mut paths = cursor.remaining(number, prefix, &selected).peekable();
+            let mut paths = cursor.remaining(number, prefix, selected).peekable();
             while let Some(path) = paths.next() {
                 match initial::run_head(
                     env,
@@ -832,6 +968,7 @@ fn pass(
             cursor.resume = initial::Resume::default();
             cursor.failures += 1;
         }
+        index.selection.active = None;
         if let Some(&(number, i, _)) = order.peek()
             && turn.rotate()?
         {
@@ -858,18 +995,20 @@ fn pass(
 }
 
 impl Index {
+    fn listing_cost(heads: &[Head]) -> usize {
+        heads.iter().map(|h| h.branch.len() + 384).sum()
+    }
+
     fn cost(&self) -> usize {
-        512 + self.seen.len() * 128
+        512 + self.seen.cost()
             + self.counts.bytes
             + self.selection.bytes
+            + self.selection.active.as_ref().map_or(0, |a| a.2)
             + self.partial.as_ref().map_or(0, |p| {
                 p.delta.cost() + p.need.len() * 128 + p.pending.capacity() * size_of::<Id>()
             })
-            + self
-                .heads
-                .iter()
-                .map(|h| h.branch.len() + 384)
-                .sum::<usize>()
+            + self.head_bytes
+            + self.order.as_ref().map_or(0, |o| o.unique.len())
     }
 }
 
@@ -964,7 +1103,10 @@ impl Retained {
         )
     }
 
-    fn put(&mut self, repo: String, index: Index, paused: Option<Cursor>) {
+    fn put(&mut self, repo: String, mut index: Index, paused: Option<Cursor>) {
+        if paused.as_ref().is_none_or(|c| c.head.is_none()) {
+            index.selection.active = None;
+        }
         if let Some(mut cursor) = paused {
             if self.cursor_bytes + cursor.cost() > RETAINED_BYTES {
                 cursor.resume.evict();
@@ -972,18 +1114,46 @@ impl Retained {
             self.cursor_bytes += cursor.cost();
             self.cursors.insert(repo.clone(), cursor);
         }
-        let cost = index.cost();
+        let mut cost = index.cost();
+        if self.cursor_bytes + cost > RETAINED_BYTES
+            && let Some((_, _, bytes)) = index.selection.active.take()
+        {
+            // Prefer a tip rescan to replaying the entire census.
+            cost -= bytes;
+        }
         let retain = (!index.heads.is_empty() || index.partial.is_some())
             && self.cursor_bytes + cost <= RETAINED_BYTES;
         if retain {
             self.index_bytes += cost;
-        }
-        while self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
-            let (_, evicted) = self.indexes.pop_first().expect("charged retained index");
-            self.index_bytes -= evicted.cost();
-        }
-        if retain {
             self.indexes.insert(repo, index);
+        }
+        if self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
+            // A tip can be resolved again without replaying its history.
+            // Consider all active selections, not just this turn's tip.
+            for index in self.indexes.values_mut() {
+                if let Some((_, _, bytes)) = index.selection.active.take() {
+                    self.index_bytes -= bytes;
+                    if self.index_bytes + self.cursor_bytes <= RETAINED_BYTES {
+                        return;
+                    }
+                }
+            }
+            // Evict cross-sweep caches before interrupting an active walk.
+            // If even the paused walks cannot coexist, use stable victim
+            // order rather than evicting each other's frontier every turn.
+            let idle = self
+                .indexes
+                .extract_if(.., |repo, _| !self.cursors.contains_key(repo));
+            for (_, evicted) in idle {
+                self.index_bytes -= evicted.cost();
+                if self.index_bytes + self.cursor_bytes <= RETAINED_BYTES {
+                    return;
+                }
+            }
+            while self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
+                let (_, evicted) = self.indexes.pop_first().expect("charged retained index");
+                self.index_bytes -= evicted.cost();
+            }
         }
     }
 }
@@ -1107,6 +1277,37 @@ mod tests {
     }
 
     #[test]
+    fn census_promotes_once_and_rejects_overflow_before_mutating_counts() -> Result<()> {
+        let mut counts = Counts::default();
+        let mut delta = Counts::default();
+        for path in [b"a", b"a", b"b"] {
+            delta.record_local(path)?;
+        }
+        counts.merge(delta, 1)?;
+        assert_eq!(counts.hot[b"a".as_slice()], 2);
+        assert_eq!(counts.changed[b"b".as_slice()], 1);
+        assert_eq!(counts.bytes, 2 * 97);
+
+        // Model a full index: repeated keys still fit but one new key
+        // must reject the entire delta, including earlier promotions.
+        counts.bytes = census::PATH_BYTES;
+        let mut delta = Counts::default();
+        delta.record_local(b"b")?;
+        delta.record_local(b"c")?;
+        assert!(counts.merge(delta, 1).is_err());
+        assert_eq!(counts.changed[b"b".as_slice()], 1);
+        let mut delta = Counts::default();
+        delta.record_local(b"a")?;
+        delta.record_local(b"b")?;
+        counts.merge(delta, 1)?;
+        assert_eq!(counts.hot[b"a".as_slice()], 3);
+        assert_eq!(counts.hot[b"b".as_slice()], 2);
+        assert!(counts.changed.is_empty());
+        assert_eq!(counts.bytes, census::PATH_BYTES);
+        Ok(())
+    }
+
+    #[test]
     fn graph_starts_long_histories_first_without_losing_paths_or_ordinals() -> Result<()> {
         let mut counts = Counts::default();
         for (path, changes) in [(b'a', 3), (b'b', 6), (b'c', 6), (b'd', 2), (0xff, 3)] {
@@ -1144,7 +1345,8 @@ mod tests {
                 (b"b".as_slice(), Oid([generation; 20])),
             ];
             cursor.bind(Some(("repo", "reader", 1)), heads.iter().copied());
-            let mut order = cursor.order(heads.len(), |i| heads[i].1);
+            let mut cache = None;
+            let mut order = cursor.order(heads.len(), &mut cache, |i| heads[i].1);
             let (number, i, prefix) = order.next().unwrap();
             let (branch, tip) = heads[i];
             assert_eq!(tip, heads[0].1);
@@ -1187,11 +1389,32 @@ mod tests {
         next.bind(scope, heads.into_iter());
         let paths = BTreeSet::from([b"busy".to_vec(), b"other".to_vec()]);
         let mut attempted = Vec::new();
-        for (number, _, prefix) in next.order(1, |_| stable) {
+        for (number, _, prefix) in next.order(1, &mut None, |_| stable) {
             attempted.extend(next.remaining(number, prefix, &paths).map(Vec::as_slice));
         }
         assert_eq!(attempted, [b"other".as_slice(), b"busy"]);
         assert_eq!(next.visited, 0);
+    }
+
+    #[test]
+    fn resumed_order_skips_earlier_aliases_but_a_new_start_can_choose_them() {
+        let tips = [1, 2, 1, 3, 2].map(|n| Oid([n; 20]));
+        let mut cache = None;
+        let mut cursor = Cursor::default();
+        let order = |cursor: &mut Cursor, cache: &mut Option<TipOrder>| {
+            cursor
+                .order(tips.len(), cache, |i| tips[i])
+                .map(|(_, i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&mut cursor, &mut cache), [0, 1, 3]);
+        cursor.resume_at(1, b"b", tips[1], b"unfinished", true);
+        assert_eq!(order(&mut cursor, &mut cache), [1, 3]);
+        let mut rotated = Cursor {
+            first: 2,
+            ..Cursor::default()
+        };
+        assert_eq!(order(&mut rotated, &mut cache), [2, 3, 4]);
     }
 
     #[test]
@@ -1211,7 +1434,8 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"m".to_vec(), b"z".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        'turn: for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        let mut cache = None;
+        'turn: for (number, i, prefix) in cursor.order(heads.len(), &mut cache, |i| heads[i].1) {
             let (branch, tip) = heads[i];
             for path in cursor.remaining(number, prefix, &paths) {
                 if prefix && path.as_slice() == b"b" {
@@ -1222,7 +1446,7 @@ mod tests {
             }
         }
         cursor.bind(scope, heads.iter().copied());
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut cache, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((heads[i].1, path[0]));
             }
@@ -1253,7 +1477,7 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut None, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((i, path[0]));
             }
@@ -1285,12 +1509,98 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut None, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((heads[i].1, path[0]));
             }
         }
         assert_eq!(attempted, [(heads[1].1, b'a'), (heads[0].1, b'a')]);
+    }
+
+    #[test]
+    fn rotating_walks_keep_exact_parent_hints_without_revisiting_rows() {
+        let id = |n: u32| {
+            let mut raw = [0; 20];
+            raw[..4].copy_from_slice(&n.wrapping_mul(2654435761).to_be_bytes());
+            Id::from(raw)
+        };
+        let mut retained = Retained::default();
+        let mut visits = 0;
+        // Leave each repository 64 KiB for 1024 commits and its cursor.
+        // The old per-row weight would evict a peer in the third round.
+        for round in 1..=4 {
+            for repo in ["left", "right"] {
+                let (mut index, cursor, turn) = retained.take(repo);
+                assert!(turn.enabled);
+                let walk = index.partial.get_or_insert_with(|| {
+                    Box::new(Census {
+                        delta: Index {
+                            counts: Counts {
+                                bytes: RETAINED_BYTES / 2 - (64 << 10),
+                                ..Counts::default()
+                            },
+                            ..Index::default()
+                        },
+                        need: BTreeSet::new(),
+                        pending: Vec::new(),
+                        head: 0,
+                    })
+                });
+                let seen = &mut walk.delta.seen;
+                for n in seen.len() as u32..round * 256 {
+                    visits += 1;
+                    seen.insert(id(n), Parent::One(id(n + 1)));
+                }
+                retained.put(repo.into(), index, Some(cursor));
+                assert!(retained.cursor_bytes + retained.index_bytes <= RETAINED_BYTES);
+            }
+        }
+        assert_eq!(visits, 2048);
+        for repo in ["left", "right"] {
+            let (index, _, _) = retained.take(repo);
+            let mut seen = index.partial.unwrap().delta.seen;
+            let mut delta = Parents::default();
+            delta.insert(id(1024), Parent::Merge);
+            delta.insert(id(1025), Parent::Root);
+            seen.extend(delta);
+            for n in 0..1024 {
+                assert!(matches!(seen.get(&id(n)), Some(Parent::One(p)) if *p == id(n + 1)));
+            }
+            assert!(matches!(seen.get(&id(1024)), Some(Parent::Merge)));
+            assert!(matches!(seen.get(&id(1025)), Some(Parent::Root)));
+            assert!(!seen.contains_key(&id(1026)));
+        }
+        assert_eq!((retained.index_bytes, retained.cursor_bytes), (0, 0));
+    }
+
+    #[test]
+    fn competing_wide_tips_discard_selections_before_either_census() {
+        let mut retained = Retained::default();
+        for repo in ["left", "right"] {
+            let mut index = Index::default();
+            // Model the retained weights without allocating hundreds of MiB.
+            index.counts.bytes = 220 << 20;
+            index.selection.active = Some((Oid([1; 20]), BTreeSet::new(), 60 << 20));
+            index.partial = Some(Box::new(Census {
+                delta: Index::default(),
+                head: 0,
+                pending: Vec::new(),
+                need: BTreeSet::new(),
+            }));
+            let mut cursor = Cursor::default();
+            cursor.resume_at(0, b"main", Oid([1; 20]), b"next", false);
+            retained.put(repo.into(), index, Some(cursor));
+        }
+        assert!(retained.index_bytes + retained.cursor_bytes <= RETAINED_BYTES);
+        let mut active = 0;
+        for repo in ["left", "right"] {
+            let (index, cursor, _) = retained.take(repo);
+            assert_eq!(index.counts.bytes, 220 << 20);
+            assert_eq!(cursor.next.unwrap().boundary.path, b"next");
+            active += usize::from(index.selection.active.is_some());
+        }
+        assert_eq!(active, 1);
+        assert_eq!((retained.index_bytes, retained.cursor_bytes), (0, 0));
     }
 
     #[test]
@@ -1320,6 +1630,9 @@ mod tests {
             ..Index::default()
         };
         retained.put("long".into(), large_walk(), Some(cursor));
+        retained.put("idle".into(), large_walk(), None);
+        assert!(retained.indexes.contains_key("long"));
+        assert!(!retained.indexes.contains_key("idle"));
         retained.put("peer".into(), large_walk(), Some(Cursor::default()));
         let (evicted, cursor, _) = retained.take("long");
         assert!(evicted.partial.is_none());
@@ -1348,9 +1661,22 @@ mod tests {
             bytes: SELECTION_BYTES,
             ..Selection::default()
         };
-        for _ in 0..2 {
-            assert_eq!(*full.paths(tip, || Ok(paths.clone()))?, paths);
+        let mut cursor = Cursor::default();
+        let mut visited = Vec::new();
+        let mut scans = 0;
+        for _ in 0..paths.len() {
+            let selected = full.paths(tip, || {
+                scans += 1;
+                Ok(paths.clone())
+            })?;
+            let mut pending = cursor.remaining(0, false, selected);
+            visited.push(pending.next().unwrap().clone());
+            if let Some(next) = pending.next() {
+                cursor.resume_at(0, b"main", tip, next, false);
+            }
         }
+        assert!(visited.iter().eq(paths.iter()));
+        assert_eq!(scans, 1);
         assert!(full.tips.is_empty());
         Ok(())
     }

@@ -8,18 +8,25 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation, pack::ranges::SharedIndex};
 use std::{
+    cell::Cell,
     ops::Deref,
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 const BASE_SLOTS: usize = 256;
 const FLIGHTS: usize = 256;
 const MAX_KEY: usize = 2048;
+const ENTRY_OVERHEAD: usize = size_of::<CachedBytes>() + size_of::<CapacityBuffer>() + 80;
 
 pub struct CachedBytes {
     bytes: Arc<CapacityBuffer>,
     parsed: OnceLock<Arc<SharedIndex>>,
+    // Zero until publication and after removal, even when a reader pins bytes.
+    tick: AtomicU64,
     _metadata: CapacityReservation,
 }
 
@@ -37,8 +44,57 @@ impl AsRef<[u8]> for CachedBytes {
 
 struct Entry {
     key: String,
-    tick: u64,
     bytes: Arc<CachedBytes>,
+}
+
+type DenseHint = (usize, Weak<CachedBytes>);
+// Local to one immutable pack list. RangeStore checks every descriptor
+// before handing the reader over to another source lease.
+#[derive(Default)]
+pub(crate) struct DenseHits {
+    recent: [Cell<Option<DenseHint>>; 8],
+}
+
+impl DenseHits {
+    pub(crate) fn get(
+        &self,
+        cache: &Cache,
+        ordinal: usize,
+        control: &git_rs_core::Control,
+        load: impl FnOnce() -> Result<Option<Arc<CachedBytes>>>,
+    ) -> Result<Option<Arc<CachedBytes>>> {
+        let slot = &self.recent[ordinal % self.recent.len()];
+        if let Some((pack, hint)) = slot.take()
+            && pack == ordinal
+            && let Some(bytes) = hint.upgrade()
+        {
+            process::check_operation()?;
+            control.check()?;
+            let tick = bytes.tick.load(Ordering::Acquire);
+            // An intervening hit already refreshed the LRU. Never undo a
+            // concurrent invalidation or read a load that bypassed admission.
+            if tick != 0
+                && !matches!(
+                    bytes.tick.compare_exchange(
+                        tick,
+                        cache.next_tick(),
+                        Ordering::Relaxed,
+                        Ordering::Acquire,
+                    ),
+                    Err(0)
+                )
+            {
+                slot.set(Some((ordinal, hint)));
+                metrics::global().cache(CacheResult::Hit);
+                return Ok(Some(bytes));
+            }
+        }
+        let entry = load()?;
+        if let Some(bytes) = &entry {
+            slot.set(Some((ordinal, Arc::downgrade(bytes))));
+        }
+        Ok(entry)
+    }
 }
 
 struct Flight {
@@ -52,18 +108,28 @@ struct State {
     // Sorted, preallocated table. Hits are logarithmic even for a large catalog.
     entries: Vec<Entry>,
     flights: [Option<Weak<Flight>>; FLIGHTS],
-    tick: u64,
     invalidation: u64,
 }
 
 impl State {
-    fn victim(&self) -> Option<usize> {
-        self.entries
+    fn evict(&mut self) -> Option<Entry> {
+        let (slot, tick) = self
+            .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| Arc::strong_count(&entry.bytes) == 1)
-            .min_by_key(|(_, entry)| entry.tick)
-            .map(|(slot, _)| slot)
+            .filter_map(|(slot, entry)| {
+                let tick = entry.bytes.tick.load(Ordering::Acquire);
+                (Arc::strong_count(&entry.bytes) == 1).then_some((slot, tick))
+            })
+            .min_by_key(|&(_, tick)| tick)?;
+        // A lane can pin a weak hint without taking the directory lock.
+        // If it touched the candidate first, it is no longer an idle victim.
+        self.entries[slot]
+            .bytes
+            .tick
+            .compare_exchange(tick, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        Some(self.entries.remove(slot))
     }
 }
 
@@ -80,12 +146,14 @@ impl Drop for Loading {
 }
 
 pub struct Cache {
+    clock: AtomicU64,
     state: Mutex<State>,
     // Only invalidators take this lock, always before the table lock. Dropping
     // a full prefix needs no new allocation and does not block hits or fills.
     removed: Mutex<Vec<Entry>>,
     budget: CapacityBudget,
     flight_budget: CapacityBudget,
+    data_bytes: usize,
     slots: usize,
     max_entry: usize,
     dense_limit: usize,
@@ -98,7 +166,7 @@ impl Cache {
         let dense_limit = (capacity / 4) * 3;
         Self {
             dense_limit,
-            ..Self::new(capacity, dense_limit)
+            ..Self::catalog(capacity, dense_limit)
         }
     }
 
@@ -106,8 +174,31 @@ impl Cache {
         self.dense_limit
     }
 
-    pub(crate) fn fits_catalog(&self, packs: usize) -> bool {
-        self.dense_limit > 0 && packs <= self.slots / 2
+    pub(crate) fn fits_catalog(&self, packs: impl ExactSizeIterator<Item = (u64, u64)>) -> bool {
+        let mut dense = self.dense_limit();
+        if dense == 0 || packs.len() > self.slots / 2 {
+            return false;
+        }
+        // Both keys and owners must coexist with the bytes. Allow an extra
+        // index length for parsed offsets (16 bytes per >=20-byte object ID)
+        // and a page for the shared index and parsed file owners.
+        const OWNERS: usize = 2 * (ENTRY_OVERHEAD + MAX_KEY) + 4096;
+        let mut room = self.data_bytes;
+        for (pack, index) in packs {
+            if pack > dense as u64 || index > self.max_entry as u64 {
+                return false;
+            }
+            dense -= pack as usize;
+            let charge = (index as usize)
+                .saturating_mul(2)
+                .saturating_add(pack as usize)
+                .saturating_add(OWNERS);
+            let Some(left) = room.checked_sub(charge) else {
+                return false;
+            };
+            room = left;
+        }
+        true
     }
 
     /// Keep a large immutable index eligible for single-flight across lanes
@@ -119,6 +210,10 @@ impl Cache {
         } else {
             8 << 20
         };
+        Self::catalog(capacity, limit)
+    }
+
+    fn catalog(capacity: usize, limit: usize) -> Self {
         // Even a tiny pack needs separate index and data entries. A scan just
         // larger than a fixed LRU table misses on every subsequent pass. Allow
         // one slot per 4 KiB, capped at four per supported pack (index, first
@@ -144,16 +239,18 @@ impl Cache {
         let extra = (entries.capacity() + removed.capacity() - 2 * BASE_SLOTS)
             * std::mem::size_of::<Entry>();
         let slots = slots.min(entries.capacity()).min(removed.capacity());
+        let data_bytes = (capacity - flights).saturating_sub(extra);
         Self {
+            clock: AtomicU64::new(0),
             state: Mutex::new(State {
                 entries,
                 flights: std::array::from_fn(|_| None),
-                tick: 0,
                 invalidation: 0,
             }),
             removed: Mutex::new(removed),
-            budget: CapacityBudget::new((capacity - flights).saturating_sub(extra)),
+            budget: CapacityBudget::new(data_bytes),
             flight_budget: CapacityBudget::new(flights),
+            data_bytes,
             slots,
             max_entry,
             dense_limit: 0,
@@ -191,27 +288,35 @@ impl Cache {
                 .partition_point(|entry| entry.key.as_str() < prefix);
             let count =
                 state.entries[first..].partition_point(|entry| entry.key.starts_with(prefix));
-            removed.extend(state.entries.drain(first..first + count));
+            for entry in state.entries.drain(first..first + count) {
+                entry.bytes.tick.store(0, Ordering::Release);
+                removed.push(entry);
+            }
         }
         removed.clear();
     }
 
+    fn next_tick(&self) -> u64 {
+        self.clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1)
+    }
+
     fn hit(&self, key: &str, size: usize) -> Result<Option<Arc<CachedBytes>>> {
-        let mut state = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.tick = state.tick.wrapping_add(1);
-        let tick = state.tick;
         if let Ok(index) = state
             .entries
             .binary_search_by(|entry| entry.key.as_str().cmp(key))
         {
-            let entry = &mut state.entries[index];
+            let entry = &state.entries[index];
             if entry.bytes.len() != size {
                 return Err(invalid("immutable source cache size changed"));
             }
-            entry.tick = tick;
+            entry.bytes.tick.store(self.next_tick(), Ordering::Relaxed);
             metrics::global().cache(CacheResult::Hit);
             return Ok(Some(entry.bytes.clone()));
         }
@@ -224,7 +329,7 @@ impl Cache {
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            state.victim().map(|slot| state.entries.remove(slot))
+            state.evict()
         };
         // Backing deallocation/admission return never occurs under the table lock.
         let evicted = removed.is_some();
@@ -346,11 +451,9 @@ impl Cache {
         drop(busy);
         let _loading = Loading(flight);
         let mut metadata = None;
-        let overhead =
-            std::mem::size_of::<CachedBytes>() + std::mem::size_of::<CapacityBuffer>() + 80;
         for _ in 0..=self.slots {
             check()?;
-            if let Ok(reservation) = self.budget.reservation(overhead + key.len()) {
+            if let Ok(reservation) = self.budget.reservation(ENTRY_OVERHEAD + key.len()) {
                 metadata = Some(reservation);
                 break;
             }
@@ -379,7 +482,7 @@ impl Cache {
         };
         let mut name = String::new();
         name.try_reserve_exact(key.len())?;
-        metadata.resize(overhead + name.capacity())?;
+        metadata.resize(ENTRY_OVERHEAD + name.capacity())?;
         name.push_str(key);
         for end in (0..size).step_by(32 * 1024) {
             check()?;
@@ -393,6 +496,7 @@ impl Cache {
         let bytes = Arc::new(CachedBytes {
             bytes: Arc::new(bytes),
             parsed: OnceLock::new(),
+            tick: AtomicU64::new(0),
             _metadata: metadata,
         });
         let removed = {
@@ -400,22 +504,20 @@ impl Cache {
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            state.tick = state.tick.wrapping_add(1);
-            let tick = state.tick;
             if state.invalidation == invalidation {
                 let removed = if state.entries.len() == self.slots {
-                    state.victim().map(|slot| state.entries.remove(slot))
+                    state.evict()
                 } else {
                     None
                 };
                 if state.entries.len() < self.slots {
                     // This flight owns the key until after insertion.
                     let slot = state.entries.partition_point(|entry| entry.key < name);
+                    bytes.tick.store(self.next_tick(), Ordering::Release);
                     state.entries.insert(
                         slot,
                         Entry {
                             key: name,
-                            tick,
                             bytes: bytes.clone(),
                         },
                     );
@@ -436,6 +538,34 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_hints_do_not_resurrect_invalidated_bytes_or_alias_other_ordinals() -> Result<()> {
+        let cache = Cache::dense(2 << 20);
+        let lane = DenseHits::default();
+        let control = git_rs_core::Control::new(std::time::Instant::now() + Duration::from_secs(5));
+        let read = |pack: usize, value: u8| {
+            lane.get(&cache, pack, &control, || {
+                cache.get_or_load_controlled(&format!("repo:{pack}"), 8192, &control, |out| {
+                    out.fill(value);
+                    Ok(())
+                })
+            })
+        };
+        let old = read(3, 1)?.unwrap();
+        assert_eq!(read(3, 2)?.unwrap()[0], 1);
+        cache.invalidate_prefix("repo:3");
+        assert_eq!(read(3, 2)?.unwrap()[0], 2);
+        assert_eq!(old[0], 1);
+        assert_eq!(read(3 + lane.recent.len(), 3)?.unwrap()[0], 3);
+        assert_eq!(read(3, 4)?.unwrap()[0], 2);
+        control.cancel();
+        assert!(read(3, 4).is_err());
+        drop(old);
+        cache.invalidate_prefix("repo:");
+        assert_eq!(cache.allocated(), 0);
+        Ok(())
+    }
 
     #[test]
     fn repeated_small_pack_catalog_scans_reuse_indexes_and_ranges() -> Result<()> {
@@ -462,6 +592,43 @@ mod tests {
         assert_eq!(fresh.unwrap()[0], 0);
         cache.invalidate_prefix("source:");
         assert_eq!(cache.allocated(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_admission_accounts_for_indexes_owners_and_table_capacity() {
+        let cache = Cache::dense(1 << 30);
+        let catalog = |pack, index| std::iter::repeat_n((pack, index), 129);
+        assert!(!cache.fits_catalog(catalog((769 << 20) / 129, 2048)));
+        assert!(cache.fits_catalog(catalog((750 << 20) / 129, (100 << 20) / 129)));
+        assert!(!cache.fits_catalog(catalog((750 << 20) / 129, (340 << 20) / 129)));
+        // Raw bytes and parsed offsets fit exactly, leaving no room for owners.
+        assert!(!cache.fits_catalog(catalog((750 << 20) / 129, (137 << 20) / 129)));
+        assert!(!cache.fits_catalog(catalog(u64::MAX, 1)));
+        assert!(!cache.fits_catalog(catalog(1, u64::MAX)));
+    }
+
+    #[test]
+    fn dense_catalog_keeps_both_parts_past_the_fixed_slot_boundary() -> Result<()> {
+        let cache = Cache::dense(8 << 20);
+        for count in [128, 129, 300] {
+            assert!(cache.fits_catalog(std::iter::repeat_n((2048, 2048), count)));
+            for pass in 0..2 {
+                for pack in 0..count {
+                    for part in ["index", "full"] {
+                        let key = format!("dense:{pack}:{part}");
+                        let data = cache.get_or_load(&key, 2048, |out| {
+                            assert_eq!(pass, 0, "unexpected refetch of {key}");
+                            out.fill(pack as u8);
+                            Ok(())
+                        })?;
+                        assert_eq!(data.unwrap()[0], pack as u8);
+                    }
+                }
+            }
+            cache.invalidate_prefix("dense:");
+            assert_eq!(cache.allocated(), 0);
+        }
         Ok(())
     }
 

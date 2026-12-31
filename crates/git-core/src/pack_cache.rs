@@ -1,6 +1,9 @@
 //! Snapshot-owned optional acceleration. Locks protect slot metadata only, never
 //! inflate, hashing, copying, callbacks or recursive object resolution.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, hash_map::RandomState};
+use std::hash::BuildHasher;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -40,7 +43,7 @@ pub struct DecoderCacheStats {
     pub decodes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Key {
     pub pack: u32,
     pub offset: u64,
@@ -165,19 +168,111 @@ struct Memo {
     id: ObjectId,
     plan: DecodePlan,
 }
+// Both the bucket heads and the collision links fit in the admitted slot
+// array. No resizing, tombstone cleanup or sorted-vector shifts under the lock.
+// Keys and payloads stay in their original slots, including duplicate headers.
+const NONE: usize = usize::MAX;
+
+struct Links {
+    head: usize,
+    next: usize,
+}
+
+struct SlotIndex {
+    hash: RandomState,
+    links: Vec<Links>,
+}
+
+impl SlotIndex {
+    fn new(count: usize, control: &Control) -> Result<Self> {
+        let mut links = Vec::new();
+        links.try_reserve_exact(count)?;
+        while links.len() < count {
+            control.check()?;
+            links.resize_with((links.len() + 32).min(count), || Links {
+                head: NONE,
+                next: NONE,
+            });
+        }
+        Ok(Self {
+            hash: RandomState::new(),
+            links,
+        })
+    }
+
+    fn bucket(&self, key: Key) -> usize {
+        self.hash.hash_one(key) as usize % self.links.len()
+    }
+
+    fn candidates(&self, key: Key) -> impl Iterator<Item = usize> + '_ {
+        let mut slot = if self.links.is_empty() {
+            NONE
+        } else {
+            self.links[self.bucket(key)].head
+        };
+        std::iter::from_fn(move || {
+            if slot == NONE {
+                return None;
+            }
+            let found = slot;
+            slot = self.links[slot].next;
+            Some(found)
+        })
+    }
+
+    fn insert(&mut self, key: Key, slot: usize) {
+        let bucket = self.bucket(key);
+        self.links[slot].next = self.links[bucket].head;
+        self.links[bucket].head = slot;
+    }
+
+    fn remove(&mut self, key: Key, slot: usize) {
+        let bucket = self.bucket(key);
+        let mut current = self.links[bucket].head;
+        if current == slot {
+            self.links[bucket].head = self.links[slot].next;
+        } else {
+            while self.links[current].next != slot {
+                current = self.links[current].next;
+            }
+            self.links[current].next = self.links[slot].next;
+        }
+    }
+}
+
 struct Tables {
     entries: Vec<Option<SharedEntry>>,
     headers: Vec<Option<Memo>>,
-    // Sorted slot metadata only, not additional object/header ownership. Header
-    // duplicates retain their individual slots; lowest slot wins as in the scan.
-    entry_index: Vec<(Key, usize)>,
-    header_index: Vec<(Key, ObjectId, usize)>,
+    entry_index: SlotIndex,
+    header_index: SlotIndex,
+    free: BinaryHeap<Reverse<usize>>,
     workspace: Option<AdmittedVec>,
     entry_cursor: usize,
     header_cursor: usize,
     hits: u64,
     header_hits: u64,
     decodes: u64,
+}
+
+impl Tables {
+    fn entry_slot(&self, key: Key) -> Option<usize> {
+        self.entry_index
+            .candidates(key)
+            .find(|&slot| self.entries[slot].as_ref().is_some_and(|e| e.key == key))
+    }
+
+    fn header_slot(&self, key: Key, id: ObjectId) -> Option<usize> {
+        self.header_index
+            .candidates(key)
+            .find(|&slot| self.headers[slot].is_some_and(|m| m.key == key && m.id == id))
+    }
+
+    fn take_entry(&mut self, slot: usize) -> SharedEntry {
+        let entry = self.entries[slot].take().expect("occupied entry");
+        self.entry_index.remove(entry.key, slot);
+        self.free.push(Reverse(slot));
+        entry
+    }
 }
 
 pub(super) struct Runtime {
@@ -232,17 +327,12 @@ impl CachedObject {
         }
         let slot_pin = {
             let mut tables = self._owner.lock();
-            let position = tables
-                .entry_index
-                .binary_search_by_key(&self.entry.key, |&(key, _)| key)
-                .ok()?;
-            let slot = tables.entry_index[position].1;
+            let slot = tables.entry_slot(self.entry.key)?;
             let indexed = tables.entries[slot].as_ref()?;
             if !std::ptr::eq::<Entry>(&**indexed, &*self.entry) || indexed.strong_count() != 2 {
                 return None;
             }
-            tables.entry_index.remove(position);
-            tables.entries[slot].take()
+            tables.take_entry(slot)
         };
         drop(slot_pin);
         self.entry.into_inner().map(|entry| entry.data)
@@ -268,12 +358,13 @@ impl Runtime {
         {
             return Err(invalid("inconsistent decoder cache quota options"));
         }
-        let metadata_bytes = |entries, headers, entry_index, header_index| {
+        let metadata_bytes = |entries, headers, entry_index, header_index, free| {
             [
                 (entries, std::mem::size_of::<Option<SharedEntry>>()),
                 (headers, std::mem::size_of::<Option<Memo>>()),
-                (entry_index, std::mem::size_of::<(Key, usize)>()),
-                (header_index, std::mem::size_of::<(Key, ObjectId, usize)>()),
+                (entry_index, std::mem::size_of::<Links>()),
+                (header_index, std::mem::size_of::<Links>()),
+                (free, std::mem::size_of::<Reverse<usize>>()),
             ]
             .into_iter()
             .try_fold(
@@ -294,6 +385,7 @@ impl Runtime {
             options.header_slots,
             options.cache_slots,
             options.header_slots,
+            options.cache_slots,
         )?)?;
         let mut entries = Vec::new();
         entries.try_reserve_exact(options.cache_slots)?;
@@ -301,22 +393,23 @@ impl Runtime {
         let mut headers = Vec::new();
         headers.try_reserve_exact(options.header_slots)?;
         control.check()?;
-        let mut entry_index = Vec::new();
-        entry_index.try_reserve_exact(options.cache_slots)?;
-        control.check()?;
-        let mut header_index = Vec::new();
-        header_index.try_reserve_exact(options.header_slots)?;
+        let entry_index = SlotIndex::new(options.cache_slots, control)?;
+        let header_index = SlotIndex::new(options.header_slots, control)?;
+        let mut free = BinaryHeap::new();
+        free.try_reserve_exact(options.cache_slots)?;
         metadata.resize(metadata_bytes(
             entries.capacity(),
             headers.capacity(),
-            entry_index.capacity(),
-            header_index.capacity(),
+            entry_index.links.capacity(),
+            header_index.links.capacity(),
+            free.capacity(),
         )?)?;
         for n in 0..options.cache_slots {
             if n % 32 == 0 {
                 control.check()?
             }
             entries.push(None);
+            free.push(Reverse(n));
         }
         for n in 0..options.header_slots {
             if n % 32 == 0 {
@@ -331,6 +424,7 @@ impl Runtime {
                 headers,
                 entry_index,
                 header_index,
+                free,
                 workspace: None,
                 entry_cursor: 0,
                 header_cursor: 0,
@@ -362,14 +456,9 @@ impl Runtime {
         check()?;
         let found = {
             let tables = self.lock();
-            // <=13 fixed-key comparisons at the constructor's 4096-slot cap.
             tables
-                .entry_index
-                .binary_search_by_key(&key, |&(key, _)| key)
-                .ok()
-                .and_then(|position| tables.entries[tables.entry_index[position].1].as_ref())
-                .filter(|entry| entry.key == key)
-                .cloned()
+                .entry_slot(key)
+                .and_then(|slot| tables.entries[slot].clone())
         };
         check()?;
         Ok(found)
@@ -379,20 +468,9 @@ impl Runtime {
         control.check()?;
         let plan = {
             let mut tables = self.lock();
-            let position = tables
-                .header_index
-                .binary_search(&(key, id, 0))
-                .unwrap_or_else(|position| position);
             let plan = tables
-                .header_index
-                .get(position)
-                .and_then(|&(k, oid, slot)| {
-                    (k == key && oid == id)
-                        .then(|| tables.headers[slot])
-                        .flatten()
-                        .filter(|memo| memo.key == key && memo.id == id)
-                        .map(|memo| memo.plan)
-                });
+                .header_slot(key, id)
+                .and_then(|slot| tables.headers[slot].map(|m| m.plan));
             if plan.is_some() {
                 tables.header_hits = tables.header_hits.saturating_add(1);
             }
@@ -416,22 +494,17 @@ impl Runtime {
         {
             let mut tables = self.lock();
             let slot = tables.header_cursor;
-            if let Some(old) = tables.headers[slot] {
-                let position = tables
-                    .header_index
-                    .binary_search(&(old.key, old.id, slot))
-                    .expect("occupied header slot is indexed");
-                tables.header_index.remove(position);
+            if let Some(old) = tables.headers[slot]
+                && tables.header_slot(old.key, old.id) == Some(slot)
+            {
+                tables.header_index.remove(old.key, slot);
             }
-            let position = tables
-                .header_index
-                .binary_search(&(key, id, slot))
-                .expect_err("overwritten header slot was removed");
-            // Atomic metadata shifts are bounded by 4096 items per removal or
-            // insertion, not the 13-comparison lookup bound. No allocation,
-            // external callback or owner destruction while holding this lock.
-            assert!(tables.header_index.len() < tables.header_index.capacity());
-            tables.header_index.insert(position, (key, id, slot));
+            // Only index the newest copy: the FIFO always overwrites all
+            // earlier copies first, even across a wrap of the cursor.
+            if let Some(previous) = tables.header_slot(key, id) {
+                tables.header_index.remove(key, previous);
+            }
+            tables.header_index.insert(key, slot);
             tables.headers[slot] = Some(Memo { key, id, plan });
             tables.header_cursor = (slot + 1) % tables.headers.len();
         }
@@ -450,13 +523,7 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|entry| entry.strong_count() == 1)
                 {
-                    let key = tables.entries[index].as_ref().expect("occupied victim").key;
-                    let position = tables
-                        .entry_index
-                        .binary_search_by_key(&key, |&(key, _)| key)
-                        .expect("occupied entry slot is indexed");
-                    tables.entry_index.remove(position);
-                    tables.entries[index].take()
+                    Some(tables.take_entry(index))
                 } else {
                     None
                 }
@@ -669,13 +736,8 @@ impl Runtime {
             check()?;
             {
                 let mut tables = self.lock();
-                if let Ok(position) = tables
-                    .entry_index
-                    .binary_search_by_key(&key, |&(key, _)| key)
-                {
-                    let existing = tables.entries[tables.entry_index[position].1]
-                        .as_ref()
-                        .expect("indexed cache entry");
+                if let Some(slot) = tables.entry_slot(key) {
+                    let existing = tables.entries[slot].as_ref().expect("indexed cache entry");
                     if existing.id != candidate.id {
                         return Err(gix_error::corruption(
                             "decoder cache object identity mismatch",
@@ -684,13 +746,8 @@ impl Runtime {
                     }
                     return Ok(false);
                 }
-                if let Some(slot) = tables.entries.iter().position(|slot| slot.is_none()) {
-                    let position = tables
-                        .entry_index
-                        .binary_search_by_key(&key, |&(key, _)| key)
-                        .expect_err("new entry key is absent");
-                    assert!(tables.entry_index.len() < tables.entry_index.capacity());
-                    tables.entry_index.insert(position, (key, slot));
+                if let Some(Reverse(slot)) = tables.free.pop() {
+                    tables.entry_index.insert(key, slot);
                     tables.entries[slot] = Some(candidate.clone());
                     return Ok(true);
                 }
@@ -783,27 +840,23 @@ impl Runtime {
         }
         let eligible = {
             let tables = self.lock();
-            if tables
-                .entry_index
-                .binary_search_by_key(&key, |&(key, _)| key)
-                .is_ok()
-            {
+            if tables.entry_slot(key).is_some() {
                 false
             } else {
                 let mut available = self
                     .quota
                     .limit
                     .saturating_sub(self.quota.used.load(Ordering::Acquire));
-                let mut slot_available = false;
-                // At most 4096 metadata-only inspections, with no owners dropped.
-                for entry in &tables.entries {
-                    match entry {
-                        None => slot_available = true,
-                        Some(entry) if entry.strong_count() == 1 => {
+                let mut slot_available = !tables.free.is_empty();
+                if !slot_available || bytes > available {
+                    for entry in tables.entries.iter().flatten() {
+                        if entry.strong_count() == 1 {
                             slot_available = true;
                             available = available.saturating_add(entry.data.capacity());
+                            if bytes <= available {
+                                break;
+                            }
                         }
-                        Some(_) => {}
                     }
                 }
                 slot_available && bytes <= available
@@ -821,6 +874,12 @@ impl Runtime {
     fn note_hit(&self) {
         let mut tables = self.lock();
         tables.hits = tables.hits.saturating_add(1);
+    }
+
+    pub(super) fn cached_plan(&self, key: Key, id: ObjectId) -> Option<DecodePlan> {
+        let tables = self.lock();
+        let entry = tables.entries[tables.entry_slot(key)?].as_ref()?;
+        (entry.id == id).then_some(entry.plan)
     }
 
     pub fn pin(

@@ -14,13 +14,14 @@ use gix_hash::{ObjectId, oid};
 use sha2::{Digest, Sha256};
 
 use super::{
-    DecodePlan, DecoderCacheStats, DecoderOptions, PackLocation, Runtime, acceleration::Key,
+    DecodeLimit, DecodePlan, DecoderCacheStats, DecoderOptions, PackLocation, Runtime,
+    acceleration::Key,
 };
 use crate::{
     CapacityBudget, CapacityBuffer, CapacityReservation, Control, Object, ReadLimits,
     SnapshotIdentity, VerifiedObjectProvider,
     objects::{Result, VerifiedObject, invalid},
-    storage::Set,
+    storage::{Set, sort_controlled},
 };
 
 const DEFAULT_INDEX_OBJECTS: usize = 4_000_000;
@@ -188,9 +189,39 @@ impl Deref for IndexBytes {
     }
 }
 
+// On 64-bit targets the mask occupies the former padding in (u64, u32).
+// The offset and ordinal are sorted physically. Masks are independent buckets
+// populated after sorting from the full, verified index, never an authority.
+#[derive(Clone, Copy)]
+struct Physical {
+    offset: u64,
+    position: u32,
+    mask: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    prefix: u32,
+    mask: u32,
+}
+
+impl Probe {
+    fn new(id: &oid) -> Self {
+        let b = id.as_bytes();
+        Self {
+            prefix: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            mask: (1 << (b[4] & 31)) | (1 << (b[5] & 31)),
+        }
+    }
+
+    fn bucket(self, count: usize) -> usize {
+        ((u64::from(self.prefix) * count as u64) >> 32) as usize
+    }
+}
+
 struct Index {
     file: gix_pack::index::File<IndexBytes>,
-    offsets: Vec<(u64, u32)>,
+    offsets: Vec<Physical>,
     pack_size: u64,
     _capacity: CapacityReservation,
 }
@@ -336,6 +367,7 @@ impl VerificationJournal {
 #[derive(Clone, Copy)]
 enum PlanUse<'a> {
     Decode,
+    ComparePhysical,
     Retained(&'a BTreeSet<usize>),
     TransferHeader,
     AuthenticatedCopy,
@@ -344,8 +376,13 @@ enum PlanUse<'a> {
 // The complete entry is still read and compared against `entry` by `inflate`.
 struct PreparedEntry {
     frame: Frame,
-    entry: gix_pack::data::Entry,
+    source: PreparedSource,
     plan: DecodePlan,
+}
+
+enum PreparedSource {
+    Packed(gix_pack::data::Entry),
+    Verified,
 }
 
 struct PendingRead {
@@ -374,6 +411,8 @@ pub struct RangePackSet<S> {
     indexes: RefCell<Vec<Option<Arc<Index>>>>,
     proofs: RefCell<Vec<Option<PackProof>>>,
     verified_blocks: RefCell<[Option<VerifiedBlock>; VERIFIED_BLOCK_SLOTS]>,
+    last_location: Cell<Option<(ObjectId, PackLocation)>>,
+    discards: Cell<(u64, usize)>,
     prepare_next_read: bool,
     stream_requested_blobs: bool,
     pending_read: RefCell<Option<PendingRead>>,
@@ -489,6 +528,8 @@ impl<S: PackSource> RangePackSet<S> {
             indexes: RefCell::new(indexes),
             proofs: RefCell::new(proofs),
             verified_blocks: RefCell::new(std::array::from_fn(|_| None)),
+            last_location: Cell::new(None),
+            discards: Cell::new((0, 0)),
             prepare_next_read: false,
             stream_requested_blobs: false,
             pending_read: RefCell::new(None),
@@ -642,14 +683,27 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     fn index(&self, pack: usize, control: &Control) -> Result<()> {
-        let result = self.load_index(pack, control);
-        self.source_result(pack, control, result)
+        self.source_read(pack, control, || self.load_index(pack, control))
     }
 
-    fn source_result<T>(&self, pack: usize, control: &Control, result: Result<T>) -> Result<T> {
-        if result.is_err() && control.check().is_ok() {
-            // A transient corrupt range must not become a permanent in-process
-            // denial of service after the immutable object store is repaired.
+    fn source_read<T>(
+        &self,
+        pack: usize,
+        control: &Control,
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let before = self.discards.get().0;
+        let result = read();
+        // Any REF on a failing cross-pack chain may itself be corrupt.
+        // Coalesce nested discards of the same pack, never distinct packs.
+        let (after, last_pack) = self.discards.get();
+        if let Err(error) = &result
+            && (before == after || last_pack != pack)
+            && control.check().is_ok()
+            && !error.is::<crate::CapacityError>()
+            && !error.is::<std::collections::TryReserveError>()
+        {
+            self.discards.set((after.wrapping_add(1), pack));
             self.source.discard_cached(pack);
         }
         result
@@ -703,7 +757,7 @@ impl<S: PackSource> RangePackSet<S> {
             .ok_or_else(|| invalid("range-backed pack is truncated"))?;
         self.check_pack(pack, size, &file, control)?;
         let metadata_bytes = count
-            .checked_mul(std::mem::size_of::<(u64, u32)>())
+            .checked_mul(std::mem::size_of::<Physical>())
             .ok_or_else(|| invalid("range-backed index metadata overflow"))?;
         let mut owner = std::mem::size_of::<Index>() + 2 * std::mem::size_of::<usize>();
         if shared.is_some() {
@@ -720,7 +774,7 @@ impl<S: PackSource> RangePackSet<S> {
         };
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(count)?;
-        capacity.resize(offsets.capacity() * std::mem::size_of::<(u64, u32)>() + owner)?;
+        capacity.resize(offsets.capacity() * std::mem::size_of::<Physical>() + owner)?;
         let mut previous: Option<ObjectId> = None;
         for position in 0..file.num_objects() {
             if position % 1024 == 0 {
@@ -735,25 +789,29 @@ impl<S: PackSource> RangePackSet<S> {
             if offset < 12 || offset >= end {
                 return Err(invalid("pack index points outside its physical entries"));
             }
-            offsets.push((offset, position));
+            offsets.push(Physical {
+                offset,
+                position,
+                mask: 0,
+            });
         }
-        sort_offsets(&mut offsets, control, &self.budget)?;
-        if offsets.first().is_some_and(|(offset, _)| *offset != 12) || (count == 0 && end != 12) {
+        sort_controlled(&mut offsets, &self.budget, control, |a, b| {
+            a.offset.cmp(&b.offset)
+        })?;
+        if offsets.first().is_some_and(|p| p.offset != 12) || (count == 0 && end != 12) {
             return Err(invalid(
                 "pack index has inconsistent physical entry offsets",
             ));
         }
-        for chunk in offsets.chunks(1024) {
-            control.check()?;
-            if chunk.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        for pos in 0..count {
+            if pos % 1024 == 0 {
+                control.check()?;
+            }
+            if pos != 0 && offsets[pos - 1].offset == offsets[pos].offset {
                 return Err(invalid("pack index has duplicate physical entry offsets"));
             }
-        }
-        for boundary in (1024..offsets.len()).step_by(1024) {
-            control.check()?;
-            if offsets[boundary - 1].0 == offsets[boundary].0 {
-                return Err(invalid("pack index has duplicate physical entry offsets"));
-            }
+            let probe = Probe::new(file.oid_at_index(pos as u32));
+            offsets[probe.bucket(count)].mask |= probe.mask;
         }
         control.check()?;
         let index = Arc::new(Index {
@@ -803,8 +861,7 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     fn authenticate_pack(&self, pack: usize, control: &Control) -> Result<()> {
-        let result = self.authenticate_source(pack, control);
-        self.source_result(pack, control, result)
+        self.source_read(pack, control, || self.authenticate_source(pack, control))
     }
 
     fn authenticate_source(&self, pack: usize, control: &Control) -> Result<()> {
@@ -880,8 +937,9 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     fn authenticated_bytes(&self, frame: Frame, control: &Control) -> Result<CapacityBuffer> {
-        let result = self.read_authenticated_bytes(frame, control);
-        self.source_result(frame.location.pack, control, result)
+        self.source_read(frame.location.pack, control, || {
+            self.read_authenticated_bytes(frame, control)
+        })
     }
 
     fn read_authenticated_bytes(&self, frame: Frame, control: &Control) -> Result<CapacityBuffer> {
@@ -1046,7 +1104,7 @@ impl<S: PackSource> RangePackSet<S> {
             location.offset,
             self.identity.object_hash,
         )?;
-        if entry != root.entry {
+        if !matches!(root.source, PreparedSource::Packed(expected) if entry == expected) {
             return Err(invalid("authenticated entry header changed"));
         }
         let base = match entry.header {
@@ -1093,7 +1151,21 @@ impl<S: PackSource> RangePackSet<S> {
     }
 
     pub fn locate(&self, id: &oid, control: &Control) -> Result<Option<PackLocation>> {
-        self.locate_in(id, control, 0..self.source.pack_count())
+        control.check()?;
+        // A header read is normally followed by a read of the same object.
+        // Reuse only a positive, first-match result for this immutable catalog;
+        // retained subsets and alternate physical copies always use locate_in.
+        if let Some((previous, location)) = self.last_location.get()
+            && previous.as_ref() == id
+        {
+            return Ok(Some(location));
+        }
+        let count = self.indexes.borrow().len();
+        let found = self.locate_in(id, control, 0..count)?;
+        if let Some(location) = found {
+            self.last_location.set(Some((id.to_owned(), location)));
+        }
+        Ok(found)
     }
 
     fn locate_in(
@@ -1106,14 +1178,31 @@ impl<S: PackSource> RangePackSet<S> {
         if id.kind() != self.identity.object_hash {
             return Err(invalid("range-backed object hash format mismatch"));
         }
-        for pack in packs {
-            if pack >= self.source.pack_count() {
+        let probe = (self.indexes.borrow().len() > 1).then(|| Probe::new(id));
+        for (ordinal, pack) in packs.into_iter().enumerate() {
+            if ordinal % 32 == 31 {
+                control.check()?;
+            }
+            let mut indexes = self.indexes.borrow();
+            if pack >= indexes.len() {
                 return Err(invalid("pack ordinal outside held catalog"));
             }
-            self.index(pack, control)?;
-            let indexes = self.indexes.borrow();
+            if indexes[pack].is_none() {
+                drop(indexes);
+                self.index(pack, control)?;
+                indexes = self.indexes.borrow();
+            }
             let index = indexes[pack].as_ref().expect("index was acquired");
+            if let Some(probe) = probe
+                && index
+                    .offsets
+                    .get(probe.bucket(index.offsets.len()))
+                    .is_none_or(|entry| entry.mask & probe.mask != probe.mask)
+            {
+                continue;
+            }
             if let Some(position) = index.file.lookup(id) {
+                control.check()?;
                 return Ok(Some(PackLocation {
                     pack,
                     offset: index.file.pack_offset_at_index(position)?,
@@ -1130,20 +1219,17 @@ impl<S: PackSource> RangePackSet<S> {
         let index = indexes[location.pack].as_ref().expect("index was acquired");
         let position = index
             .offsets
-            .binary_search_by_key(&location.offset, |(offset, _)| *offset)
+            .binary_search_by_key(&location.offset, |entry| entry.offset)
             .map_err(|_| invalid("delta base does not point to a physical entry"))?;
         let end = match index.offsets.get(position + 1) {
-            Some((offset, _)) => *offset,
-            None => {
-                self.source.pack_size(location.pack)?
-                    - self.identity.object_hash.len_in_bytes() as u64
-            }
+            Some(entry) => entry.offset,
+            None => index.pack_size - self.identity.object_hash.len_in_bytes() as u64,
         };
         Ok(Frame {
             location,
             id: index
                 .file
-                .oid_at_index(index.offsets[position].1)
+                .oid_at_index(index.offsets[position].position)
                 .to_owned(),
             end,
         })
@@ -1256,8 +1342,20 @@ impl<S: PackSource> RangePackSet<S> {
         usage: PlanUse<'_>,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
-        let result = self.prepare_source(location, control, limits, active, depth, usage, prepared);
-        self.source_result(location.pack, control, result)
+        control.check()?;
+        // No physical read here. Invalidate the referring frames as their
+        // source_read scopes unwind, not a destination we never visited.
+        if active[..depth].contains(&Some(location)) {
+            return Err(invalid("range-backed delta depth or cycle limit exceeded"));
+        }
+        if depth > limits.max_delta_depth {
+            return Err(Box::new(DecodeLimit(
+                "range-backed delta depth or cycle limit exceeded",
+            )));
+        }
+        self.source_read(location.pack, control, || {
+            self.prepare_source(location, control, limits, active, depth, usage, prepared)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1271,15 +1369,33 @@ impl<S: PackSource> RangePackSet<S> {
         usage: PlanUse<'_>,
         prepared: &mut [Option<PreparedEntry>],
     ) -> Result<DecodePlan> {
-        control.check()?;
-        if depth > limits.max_delta_depth || active[..depth].contains(&Some(location)) {
-            return Err(invalid("range-backed delta depth or cycle limit exceeded"));
-        }
         active[depth] = Some(location);
         if matches!(usage, PlanUse::AuthenticatedCopy | PlanUse::Retained(_)) {
             self.authenticate_pack(location.pack, control)?;
         }
         let frame = self.frame(location, control)?;
+        // A verified base carries its physical plan. Leave its bytes evictable
+        // while inflating descendants; mandatory work has priority over reuse.
+        if depth != 0 && matches!(usage, PlanUse::Decode) {
+            let key = Key {
+                pack: u32::try_from(location.pack)?,
+                offset: location.offset,
+            };
+            if let Some(plan) = self.runtime.cached_plan(key, frame.id) {
+                control.check()?;
+                // This is never the root. The referring frame validates all
+                // cumulative limits and owns a potentially corrupt REF.
+                active[depth] = None;
+                if let Some(slot) = prepared.get_mut(depth) {
+                    *slot = Some(PreparedEntry {
+                        frame,
+                        source: PreparedSource::Verified,
+                        plan,
+                    });
+                }
+                return Ok(plan);
+            }
+        }
         let entry = self.entry(frame, control)?;
         let size = usize::try_from(entry.decompressed_size)?;
         if entry.header.is_base() && size > limits.max_object_bytes {
@@ -1289,7 +1405,9 @@ impl<S: PackSource> RangePackSet<S> {
             }));
         }
         if size > limits.max_decode_bytes {
-            return Err(invalid("range-backed instruction byte budget exceeded"));
+            return Err(Box::new(DecodeLimit(
+                "range-backed instruction byte budget exceeded",
+            )));
         }
         let plan = if let Some(kind) = entry.header.as_kind() {
             DecodePlan {
@@ -1343,14 +1461,20 @@ impl<S: PackSource> RangePackSet<S> {
         };
         active[depth] = None;
         match usage {
-            PlanUse::Decode | PlanUse::Retained(_) => plan.validate(limits)?,
+            PlanUse::Decode | PlanUse::ComparePhysical | PlanUse::Retained(_) => {
+                plan.validate(limits)?
+            }
             PlanUse::TransferHeader | PlanUse::AuthenticatedCopy => {
                 plan.validate_transfer(limits)?
             }
         }
         control.check()?;
         if let Some(slot) = prepared.get_mut(depth) {
-            *slot = Some(PreparedEntry { frame, entry, plan });
+            *slot = Some(PreparedEntry {
+                frame,
+                source: PreparedSource::Packed(entry),
+                plan,
+            });
         }
         Ok(plan)
     }
@@ -1372,7 +1496,6 @@ impl<S: PackSource> RangePackSet<S> {
                     pack: location.pack,
                     offset,
                 };
-                self.frame(base, control)?;
                 Ok(base)
             }
             gix_pack::data::entry::Header::RefDelta { base_id } => match usage {
@@ -1396,7 +1519,9 @@ impl<S: PackSource> RangePackSet<S> {
     ) -> Result<(CapacityBuffer, Option<[u8; 32]>)> {
         let size = usize::try_from(entry.decompressed_size)?;
         if size > limits.max_decode_bytes {
-            return Err(invalid("range-backed inflate byte limit exceeded"));
+            return Err(Box::new(DecodeLimit(
+                "range-backed inflate byte limit exceeded",
+            )));
         }
         let length = usize::try_from(frame.end - frame.location.offset)?;
         let max_compressed = limits
@@ -1405,7 +1530,9 @@ impl<S: PackSource> RangePackSet<S> {
             .and_then(|n| n.checked_add(65536))
             .ok_or_else(|| invalid("range-backed compressed-size limit overflow"))?;
         if length > max_compressed {
-            return Err(invalid("range-backed physical entry byte limit exceeded"));
+            return Err(Box::new(DecodeLimit(
+                "range-backed physical entry byte limit exceeded",
+            )));
         }
         let mut input = self.runtime.required_buffer(length, control)?;
         input.resize_controlled(length, 0, control)?;
@@ -1488,43 +1615,43 @@ impl<S: PackSource> RangePackSet<S> {
         &self,
         control: &Control,
         limits: ReadLimits,
-        prepared: &[Option<PreparedEntry>],
+        prepared: &mut [Option<PreparedEntry>],
         depth: usize,
         pin_result: bool,
     ) -> Result<(VerifiedObject, DecodePlan, bool)> {
         control.check()?;
         let step = prepared
-            .get(depth)
-            .and_then(Option::as_ref)
+            .get_mut(depth)
+            .and_then(Option::take)
             .ok_or_else(|| invalid("missing prepared range-backed delta entry"))?;
-        let result = self.decode_source(step, control, limits, prepared, depth, pin_result);
-        self.source_result(step.frame.location.pack, control, result)
+        self.source_read(step.frame.location.pack, control, || {
+            self.decode_source(step, control, limits, prepared, depth, pin_result)
+        })
     }
 
     fn decode_source(
         &self,
-        step: &PreparedEntry,
+        step: PreparedEntry,
         control: &Control,
         limits: ReadLimits,
-        prepared: &[Option<PreparedEntry>],
+        prepared: &mut [Option<PreparedEntry>],
         depth: usize,
         pin_result: bool,
     ) -> Result<(VerifiedObject, DecodePlan, bool)> {
         let PreparedEntry {
             frame,
-            entry,
+            source,
             plan: expected,
         } = step;
-        let frame = *frame;
         let location = frame.location;
         let key = Key {
             pack: u32::try_from(location.pack)?,
             offset: location.offset,
         };
         if let Some(pin) = self.runtime.pin(key, frame.id, &|| check(control))? {
-            pin.plan().validate(limits)?;
             let plan = pin.plan();
-            Self::check_prepared_plan(*expected, plan)?;
+            plan.validate(limits)?;
+            Self::check_prepared_plan(expected, plan)?;
             control.check()?;
             let recorded = self
                 .journal_probe(location, plan.header.kind)
@@ -1539,12 +1666,37 @@ impl<S: PackSource> RangePackSet<S> {
         }
         // Prepared plans resolve the inherited kind for every delta frame.
         // The reconstructed plan must match before a proof can be published.
+        let entry = match source {
+            PreparedSource::Packed(entry) => entry,
+            PreparedSource::Verified => {
+                // The optional entry was evicted. Re-prepare only the missing
+                // suffix with the original depth and physical frame identity.
+                let plan = self.prepare(
+                    location,
+                    control,
+                    limits,
+                    &mut [None; 65],
+                    depth,
+                    PlanUse::ComparePhysical,
+                    prepared,
+                )?;
+                Self::check_prepared_plan(expected, plan)?;
+                match prepared[depth].take() {
+                    Some(PreparedEntry {
+                        frame: actual,
+                        source: PreparedSource::Packed(entry),
+                        ..
+                    }) if actual == frame => entry,
+                    _ => return Err(invalid("immutable range-backed verification frame changed")),
+                }
+            }
+        };
         let probe = self.journal_probe(location, expected.header.kind);
         let base_frame = prepared
             .get(depth + 1)
             .and_then(Option::as_ref)
             .map(|step| step.frame);
-        let (bytes, encoded) = self.inflate(frame, entry, control, limits, probe.is_some())?;
+        let (bytes, encoded) = self.inflate(frame, &entry, control, limits, probe.is_some())?;
         let mut exact_base = true;
         let (object, plan) = if let Some(kind) = entry.header.as_kind() {
             let size = bytes.as_slice().len();
@@ -1617,7 +1769,7 @@ impl<S: PackSource> RangePackSet<S> {
             (Object { kind, data }, plan)
         };
         plan.validate(limits)?;
-        Self::check_prepared_plan(*expected, plan)?;
+        Self::check_prepared_plan(expected, plan)?;
         let recorded = self.verify_decoded(
             frame, base_frame, plan, &object, probe, encoded, exact_base, control,
         )?;
@@ -1832,7 +1984,7 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
                 self.limits,
                 &mut [None; 65],
                 0,
-                PlanUse::Decode,
+                PlanUse::ComparePhysical,
                 &mut root,
             )?;
             // A rewritten pack uses REF throughout: even a descendant in
@@ -1840,8 +1992,8 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
             // winner. OFS descendants can rely on it during export if their
             // physical base is a later retained copy.
             let ref_delta = matches!(
-                root[0].as_ref().map(|p| &p.entry.header),
-                Some(gix_pack::data::entry::Header::RefDelta { .. })
+                root[0].as_ref().map(|p| &p.source),
+                Some(PreparedSource::Packed(entry)) if matches!(entry.header, gix_pack::data::entry::Header::RefDelta { .. })
             );
             if ref_delta
                 || (retained.len() > 1
@@ -1898,7 +2050,7 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
             .expect("retained copy was located")
             .clone();
         let mut active = [None; 65];
-        for &(offset, _) in &index.offsets {
+        for &Physical { offset, .. } in &index.offsets {
             self.provider.prepare(
                 PackLocation { pack, offset },
                 &self.control,
@@ -2025,7 +2177,8 @@ impl<S: PackSource> VerifiedObjectProvider for RangePackSet<S> {
             PlanUse::Decode,
             &mut prepared,
         )?;
-        self.retain_prepared(prepared.into_iter(), plan.depth + 1, control)?;
+        let len = prepared.partition_point(Option::is_some);
+        self.retain_prepared(prepared.into_iter(), len, control)?;
         Ok(Some(plan.header))
     }
     fn object(
@@ -2128,7 +2281,7 @@ impl<S: PackSource> RangePackSet<S> {
                 &mut prepared,
             )?;
         }
-        let (object, _, _) = self.decode_at(control, limits, &prepared, 0, pin_result)?;
+        let (object, _, _) = self.decode_at(control, limits, &mut prepared, 0, pin_result)?;
         Ok(Some(object))
     }
 }
@@ -2137,55 +2290,4 @@ fn check(control: &Control) -> gix_error::Result {
     control
         .check()
         .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
-}
-
-// Small standard-library sorts followed by controlled merges avoid an opaque
-// whole-index sort between cancellation polls. Both full allocations are charged.
-fn sort_offsets(
-    values: &mut [(u64, u32)],
-    control: &Control,
-    budget: &CapacityBudget,
-) -> Result<()> {
-    const RUN: usize = 1024;
-    for chunk in values.chunks_mut(RUN) {
-        control.check()?;
-        chunk.sort_unstable_by_key(|(offset, _)| *offset);
-    }
-    let mut capacity = budget.reservation(std::mem::size_of_val(values))?;
-    let mut temporary = Vec::new();
-    temporary.try_reserve_exact(values.len())?;
-    capacity.resize(temporary.capacity() * std::mem::size_of::<(u64, u32)>())?;
-    for chunk in values.chunks(RUN) {
-        control.check()?;
-        temporary.extend_from_slice(chunk);
-    }
-    let mut width = RUN;
-    while width < values.len() {
-        for start in (0..values.len()).step_by(width * 2) {
-            let middle = (start + width).min(values.len());
-            let end = (middle + width).min(values.len());
-            let (mut left, mut right) = (start, middle);
-            for (offset, output) in values[start..end].iter_mut().enumerate() {
-                if offset % 1024 == 0 {
-                    control.check()?;
-                }
-                if left < middle && (right == end || temporary[left].0 <= temporary[right].0) {
-                    *output = temporary[left];
-                    left += 1;
-                } else {
-                    *output = temporary[right];
-                    right += 1;
-                }
-            }
-        }
-        for (source, destination) in values.chunks(RUN).zip(temporary.chunks_mut(RUN)) {
-            control.check()?;
-            destination.copy_from_slice(source);
-        }
-        width = width
-            .checked_mul(2)
-            .ok_or_else(|| invalid("index sort width overflow"))?;
-    }
-    control.check()?;
-    Ok(())
 }

@@ -51,11 +51,66 @@ pub(super) fn acquire(
     }
 }
 
-// Only complete, digest-verified pack bytes enter the cache. Use short GETs
-// and replace the single discovery hold between ranges, not during a GET.
+fn refresh_due(
+    now: Instant,
+    deadline: Instant,
+    end: Instant,
+    hold_time: Duration,
+    cold_start: Option<Instant>,
+) -> bool {
+    if deadline >= end {
+        return false;
+    }
+    // Before the first cold GET, do not spend a previous pack's short
+    // remainder. A long hold can cover the entire transport timeout plus
+    // the final authority check. Never reset a pack's own deadline.
+    deadline <= now + hold_time / 2
+        || cold_start.is_some_and(|start| {
+            deadline < start + hold_time
+                && deadline < now + Duration::from_secs(crate::blob::SOURCE_RANGE_SECONDS + 5)
+        })
+}
+
+#[test]
+fn cold_preload_does_not_inherit_the_previous_packs_short_get_budget() {
+    let start = Instant::now();
+    let seconds = Duration::from_secs;
+    let end = start + seconds(600);
+    let ten = seconds(10);
+    let now = start + seconds(4);
+    let due = |deadline, hold, cold| refresh_due(now, deadline, end, hold, cold);
+    // Six seconds left: fine for a hit, not a fresh seven-second transfer.
+    assert!(!due(start + ten, ten, None));
+    assert!(due(start + ten, ten, Some(now)));
+    assert!(!due(now + ten, ten, Some(now)));
+    let long = seconds(300);
+    assert!(!due(start + long, long, Some(now)));
+    assert!(due(now + seconds(2), ten, None));
+    assert!(!refresh_due(now, start + ten, start + ten, ten, Some(now)));
+    let quantum = seconds(160);
+    let next = start + seconds(40);
+    assert!(!refresh_due(
+        next,
+        start + quantum,
+        end,
+        quantum,
+        Some(next)
+    ));
+    assert!(refresh_due(
+        next + seconds(35),
+        start + quantum,
+        end,
+        quantum,
+        Some(next)
+    ));
+}
+
+// Only complete, digest-verified pack bytes enter the cache. Reuse the
+// catalog across packs, replacing the single discovery hold between GETs.
 pub(super) fn preload(
     env: &Environment,
     head: &Head,
+    claim: &Claim,
     limits: Limits,
     duration: Duration,
 ) -> Result<()> {
@@ -65,22 +120,43 @@ pub(super) fn preload(
         let op = Operation::until(end.min(Instant::now() + limits.quantum));
         Ok(acquire(Target::Head(head, &[]), &budget, &op, None)?.source)
     };
-    let first = load(Instant::now() + limits.quantum)?;
-    let reader = RangeStore::new(first, env.store.clone(), env.files.clone());
+    let hold_time = limits.quantum.min(duration);
+    let first = load(Instant::now() + hold_time)?;
+    let reader = RangeStore::new(first.clone(), env.store.clone(), env.files.clone());
     if !reader.is_dense() {
         return Ok(());
     }
     let identity = reader.held().identity();
     let count = reader.pack_count();
     drop(reader);
-    for ordinal in 0..count {
-        let op = Operation::until(Instant::now() + duration);
-        let control = Control::new(op.deadline());
-        op.enter(|| -> Result<()> {
-            let mut source = load(op.deadline())?;
-            if source.identity() != identity {
+    let mut held = Some(first);
+    let refresh = |held: &mut Option<Arc<Source>>, end, cold_start| -> Result<()> {
+        let source = held.as_ref().expect("preload hold");
+        source.operation.check()?;
+        let deadline = source.operation.deadline();
+        if refresh_due(Instant::now(), deadline, end, hold_time, cold_start) {
+            source.check()?;
+            // Slot zero cannot overlap its replacement.
+            drop(held.take());
+            let next = load(end)?;
+            if next.identity() != identity {
                 return Err(invalid("catalog advanced during preload"));
             }
+            *held = Some(next);
+        }
+        Ok(())
+    };
+    for ordinal in 0..count {
+        let started = Instant::now();
+        let op = Operation::until(started + duration);
+        let control = Control::new(op.deadline());
+        op.enter(|| -> Result<()> {
+            // A discovery hold is not a queue lease. Recheck both even
+            // on a cache hit, without reading the whole SQL catalog again.
+            refresh(&mut held, op.deadline(), None)?;
+            let source = held.as_ref().expect("preload hold");
+            source.operation.enter(|| claim.renew())?;
+            source.check()?;
             let pack = source
                 .snapshot
                 .packs
@@ -96,17 +172,10 @@ pub(super) fn preload(
                     let mut digest = openssl::sha::Sha256::new();
                     for (i, dst) in out.chunks_mut(RANGE).enumerate() {
                         control.check()?;
-                        if source.operation.deadline() < op.deadline()
-                            && source.operation.deadline() <= Instant::now() + limits.quantum / 2
-                        {
-                            source.check()?;
-                            drop(source);
-                            source = load(op.deadline())?;
-                            if source.identity() != identity
-                                || source.snapshot.packs.get(ordinal) != Some(&pack)
-                            {
-                                return Err(invalid("pack changed during preload"));
-                            }
+                        refresh(&mut held, op.deadline(), Some(started))?;
+                        let source = held.as_ref().expect("preload hold");
+                        if source.snapshot.packs.get(ordinal) != Some(&pack) {
+                            return Err(invalid("pack changed during preload"));
                         }
                         source.operation.enter(|| {
                             env.store.source_range(
@@ -123,7 +192,7 @@ pub(super) fn preload(
                     if crate::protocol::hex(&digest.finish()) != pack.pack_digest {
                         return Err(invalid("dense pack digest mismatch"));
                     }
-                    source.check()
+                    held.as_ref().expect("preload hold").check()
                 },
             )?;
             Ok(())
