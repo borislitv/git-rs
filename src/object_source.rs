@@ -368,6 +368,7 @@ pub(crate) struct RangeStore {
     store: Store,
     cache: Arc<Cache>,
     dense_catalog: bool,
+    dense_hits: crate::cache::DenseHits,
     indexes: IndexUsage,
     // Source holds outlive the provider's loaded indexes and decoded values.
     source: Arc<Source>,
@@ -383,6 +384,7 @@ impl RangeStore {
             store,
             cache,
             dense_catalog,
+            dense_hits: Default::default(),
             indexes: IndexUsage::new(source.limits.index_bytes),
             source,
         }
@@ -485,23 +487,26 @@ impl RangeStore {
     /// cannot fit as a whole; the regular range path handles it instead.
     fn dense(
         &self,
+        ordinal: usize,
         pack: &metadata::Pack,
         control: &Control,
     ) -> Result<Option<Arc<crate::cache::CachedBytes>>> {
         if !self.dense_catalog {
             return Ok(None);
         }
-        let key = Self::dense_key(&self.source.snapshot.id, pack);
-        self.cache
-            .get_or_load_controlled(&key, pack.pack_size.try_into()?, control, |output| {
-                self.store
-                    .source_into(&pack.pack_key, &pack.pack_digest, output, control)?;
-                crate::metrics::timing_details(format_args!(
-                    "warm_dense_pack loaded_bytes={}",
-                    pack.pack_size
-                ));
-                Ok(())
-            })
+        self.dense_hits.get(&self.cache, ordinal, control, || {
+            let key = Self::dense_key(&self.source.snapshot.id, pack);
+            self.cache
+                .get_or_load_controlled(&key, pack.pack_size.try_into()?, control, |output| {
+                    self.store
+                        .source_into(&pack.pack_key, &pack.pack_digest, output, control)?;
+                    crate::metrics::timing_details(format_args!(
+                        "warm_dense_pack loaded_bytes={}",
+                        pack.pack_size
+                    ));
+                    Ok(())
+                })
+        })
     }
 
     fn index_info(
@@ -594,7 +599,7 @@ impl PackSource for RangeStore {
         {
             return Err(invalid("shared source range exceeds catalog pack size"));
         }
-        if let Some(parent) = self.dense(pack, control)? {
+        if let Some(parent) = self.dense(ordinal, pack, control)? {
             let start = usize::try_from(offset)?;
             return Ok(SharedRange::new(Arc::new(DenseSlice {
                 parent,
@@ -677,7 +682,7 @@ impl PackSource for RangeStore {
             return Err(invalid("source range exceeds catalog pack size"));
         }
         if !output.is_empty()
-            && let Some(data) = self.dense(pack, control)?
+            && let Some(data) = self.dense(ordinal, pack, control)?
         {
             let start = usize::try_from(offset)?;
             for (dst, src) in output.chunks_mut(32768).zip(data[start..].chunks(32768)) {

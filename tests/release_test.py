@@ -109,9 +109,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("sha256:" + "1" * 64, payload["body"])
             self.assertNotIn("No schema migration", payload["body"])
             self.assertIn("`git-rs migrate` as the source owner even on layout 3", payload["body"])
-            self.assertIn("`git-rs cache-migrate` as the cache owner even on layout 4", payload["body"])
-            self.assertIn("`maintenance.enabled=false` until `git-rs schema-ready`", payload["body"])
-            self.assertIn(f"/blob/{SHA}/OPERATIONS.md#source-layout-3", payload["body"])
+            self.assertIn("`git-rs cache-migrate` as the cache owner even on layout 4 or 5", payload["body"])
+            self.assertIn("`maintenance.enabled=false` until `git-rs schema-ready` and a native Git smoke test pass", payload["body"])
+            self.assertIn(f"/blob/{SHA}/OPERATIONS.md#elected-source-maintenance-and-schema-upgrade", payload["body"])
 
 
 if __name__ == "__main__":

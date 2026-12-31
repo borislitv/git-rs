@@ -2,7 +2,7 @@
 //! serialized suspended blame traversal or a claim that the core can resume it.
 use super::{
     Access, ArtifactKey, BuildLease, CacheConfig, Claim, Coordinator, Corrupt, DerivedCache,
-    OwnedBytes, Payload, Publication, Read, codec, config, corrupt, hash,
+    OwnedBytes, Payload, Publication, Read, codec, config, corrupt,
 };
 use crate::{Result, invalid, process};
 use std::{sync::Arc, time::Instant};
@@ -176,11 +176,15 @@ fn body_fits(config: &CacheConfig, size: usize) -> bool {
     if root > config.max_payload_bytes || size + root > config.memory_bytes {
         return false;
     }
-    (0..size).step_by(MAX_CHUNK_BYTES).all(|offset| {
-        let remaining = config.memory_bytes - root - offset;
-        codec::minimum_read_peak((size - offset).min(MAX_CHUNK_BYTES))
-            .is_ok_and(|peak| peak <= remaining)
-    })
+    // Equal-width reads have the same minimum peak and decreasing headroom.
+    // The short tail can fit even when the last full chunk cannot.
+    let tail = size % MAX_CHUNK_BYTES;
+    let full = size - tail;
+    let fits = |offset, bytes| {
+        codec::minimum_read_peak(bytes)
+            .is_ok_and(|peak| peak <= config.memory_bytes - root - offset)
+    };
+    (full == 0 || fits(full - MAX_CHUNK_BYTES, MAX_CHUNK_BYTES)) && (tail == 0 || fits(full, tail))
 }
 
 fn check_readback(
@@ -229,7 +233,8 @@ impl BlameArtifacts {
             return Err(invalid("invalid complete-artifact chunk size"));
         }
         build.check_authority()?;
-        let digest = hash(bytes)?;
+        let input = codec::LogicalPayload::new(bytes, c.max_payload_bytes)?;
+        let digest = input.digest();
         let key = build.key.body_chunk(&digest);
         let access = ScopedAccess {
             key: build.key(),
@@ -245,7 +250,8 @@ impl BlameArtifacts {
                 };
                 let published = Coordinator::with_renewal(&self.cache, &claim, || {
                     build.check_authority()?;
-                    self.cache.publish(&claim, &access, bytes)
+                    self.cache
+                        .publish_inner(&claim, &access, Publication::Chunk(input))
                 })?;
                 if !published {
                     return Ok(None);
@@ -815,6 +821,36 @@ mod tests {
     }
 
     #[test]
+    fn compressed_pin_checks_the_entire_frame_with_bounded_scratch() {
+        use super::super::payload::Budget;
+
+        let mut input = vec![0x33; MAX_CHUNK_BYTES - 1];
+        let other_digest = openssl::sha::sha256(&input);
+        *input.last_mut().unwrap() ^= 1;
+        let writer = Budget::new(16 << 20);
+        let mut encoded = codec::encode(&input, &writer, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(encoded.metadata.encoding, codec::Encoding::Zstd);
+        // Enough to verify, but not to retain the decoded chunk.
+        let budget = Budget::new(3 << 20);
+        let verify = |encoded: &codec::EncodedPayload<'_>| {
+            codec::verify(
+                codec::Stored::Inline(encoded.bytes()),
+                &encoded.metadata,
+                &budget,
+            )
+        };
+        let cost = verify(&encoded).unwrap();
+        assert_eq!(cost.retained, input.len());
+        assert!(cost.peak > input.len());
+        assert_eq!(budget.used(), 0);
+
+        // The other payload differs only in the final partial window.
+        encoded.metadata.logical_digest = other_digest;
+        assert!(verify(&encoded).unwrap_err().is::<Corrupt>());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn raw_readback_only_transfers_the_wire_allocation_for_objects() {
         use super::super::payload::Budget;
 
@@ -875,6 +911,7 @@ mod tests {
         config.memory_bytes = 25 << 20;
         assert!(body_fits(&config, 5 * MAX_CHUNK_BYTES));
         assert!(!body_fits(&config, 6 * MAX_CHUNK_BYTES));
+        assert!(!body_fits(&config, 6 * MAX_CHUNK_BYTES + 1));
         config.max_payload_bytes = 1024;
         config.inline_bytes = 1024;
         assert!(body_fits(&config, 1024));
@@ -883,7 +920,7 @@ mod tests {
 
     #[test]
     fn v1_descriptor_limits_are_specific_to_the_artifact_kind() {
-        let digest = hash(&vec![0; MAX_CHUNK_BYTES]).unwrap();
+        let digest = super::super::hash(&vec![0; MAX_CHUNK_BYTES]).unwrap();
         let descriptor = |kind: ArtifactKind, count: u32, size: u32| {
             let mut bytes = HEADER.to_vec();
             bytes.push(kind.code() as u8);

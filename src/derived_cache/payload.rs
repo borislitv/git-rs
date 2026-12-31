@@ -78,7 +78,7 @@ impl OwnedBytes {
 
     /// Admission precedes allocation, including bounded capacity headroom.
     /// Native/wire workspace has its own independent reservation.
-    fn with_capacity(size: usize, budget: &Arc<Budget>) -> Result<Self> {
+    pub(super) fn with_capacity(size: usize, budget: &Arc<Budget>) -> Result<Self> {
         process::check_operation()?;
         let mut working = budget.reserve(Self::allocation_bytes(size)?)?;
         let mut bytes = Vec::new();
@@ -95,15 +95,6 @@ impl OwnedBytes {
         for chunk in bytes.chunks(super::codec::STEP_BYTES) {
             process::check_operation()?;
             owner.bytes.extend_from_slice(chunk);
-        }
-        Ok(owner)
-    }
-
-    pub fn allocate(size: usize, budget: &Arc<Budget>) -> Result<Self> {
-        let mut owner = Self::with_capacity(size, budget)?;
-        while owner.bytes.len() < size {
-            process::check_operation()?;
-            owner.bytes.resize((owner.bytes.len() + 65536).min(size), 0);
         }
         Ok(owner)
     }

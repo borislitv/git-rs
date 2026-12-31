@@ -49,6 +49,44 @@ pub(super) fn commit<P: VerifiedObjectProvider>(
     Ok((root, parents))
 }
 
+// Siblings normally arrive in Git byte order. Keep the next hot key across
+// misses and consecutive hits, but seek over whole subtrees or backwards
+// entries rather than walking unrelated candidates or assuming sorted input.
+fn sibling_probe<'a>(
+    hot: &'a BTreeMap<Vec<u8>, u32>,
+    prefix: &[u8],
+) -> impl FnMut(&mut Vec<u8>, &[u8], bool) -> bool + use<'a> {
+    use std::ops::Bound::{Included, Unbounded};
+    let seek = move |key: &[u8]| hot.range::<[u8], _>((Included(key), Unbounded));
+    let mut candidates = seek(prefix);
+    let mut next = candidates.next();
+    let base = prefix.len();
+    move |path, name, directory| {
+        // Comparing without the new slash can only cause an extra seek.
+        let rewind = name < &path[base..];
+        path.truncate(base);
+        path.extend_from_slice(name);
+        if directory {
+            path.push(b'/');
+        }
+        let key = path.as_slice();
+        if !rewind && next.is_some_and(|(p, _)| p.as_slice() < key) {
+            next = candidates.next();
+        }
+        if rewind || next.is_some_and(|(p, _)| p.as_slice() < key) {
+            candidates = seek(key);
+            next = candidates.next();
+        }
+        next.is_some_and(|(p, _)| {
+            if directory {
+                p.starts_with(key)
+            } else {
+                p.as_slice() == key
+            }
+        })
+    }
+}
+
 /// Visit each directory on a candidate path once. A Git tree is a flat byte
 /// stream: parse the siblings, but never expand unrelated subtrees or read a
 /// leaf object. Include the slash in prefix probes ("dir" vs "directory").
@@ -59,7 +97,6 @@ pub(super) fn select<P: VerifiedObjectProvider>(
     control: &Control,
     trees: &mut usize,
 ) -> Result<BTreeSet<Vec<u8>>> {
-    use std::ops::Bound::{Included, Unbounded};
     let mut selected = BTreeSet::new();
     let mut pending = vec![(root, Vec::new())];
     let mut queued = 96;
@@ -71,28 +108,26 @@ pub(super) fn select<P: VerifiedObjectProvider>(
         *trees += 1;
         path.clear();
         path.extend_from_slice(&prefix);
+        let mut probe = sibling_probe(hot, &prefix);
         for entry in TreeRefIter::from_bytes(data.as_slice(), tree.kind()) {
             control.check()?;
             let entry = entry?;
             if prefix.len() + entry.filename.len() > 4096 {
                 continue;
             }
-            path.truncate(prefix.len());
-            path.extend_from_slice(entry.filename);
-            if entry.mode.is_tree() {
-                path.push(b'/');
-                if hot
-                    .range::<[u8], _>((Included(path.as_slice()), Unbounded))
-                    .next()
-                    .is_some_and(|(candidate, _)| candidate.starts_with(&path))
-                {
-                    queued += path.len() + 96;
-                    if queued > PATH_BYTES {
-                        return Err(invalid("warm candidate directory capacity exceeded"));
-                    }
-                    pending.push((entry.oid.to_owned(), path.clone()));
+            let directory = entry.mode.is_tree();
+            if !(directory || entry.mode.is_blob() || entry.mode.is_link())
+                || !probe(&mut path, entry.filename, directory)
+            {
+                continue;
+            }
+            if directory {
+                queued += path.len() + 96;
+                if queued > PATH_BYTES {
+                    return Err(invalid("warm candidate directory capacity exceeded"));
                 }
-            } else if (entry.mode.is_blob() || entry.mode.is_link()) && hot.contains_key(&path) {
+                pending.push((entry.oid.to_owned(), path.clone()));
+            } else {
                 selected.insert(path.clone());
             }
         }
@@ -222,6 +257,34 @@ pub(super) fn changed<P: VerifiedObjectProvider>(
     )?;
     control.check()?;
     Ok(visit.changes)
+}
+
+#[test]
+fn sibling_probes_skip_subtrees_without_losing_aliases_or_backwards_entries() {
+    let hot = BTreeMap::from([
+        (b"p/d.x".to_vec(), 1),
+        (b"p/d/a".to_vec(), 1),
+        (b"p/d/b".to_vec(), 1),
+        (b"p/d/c".to_vec(), 1),
+        (b"p/directory".to_vec(), 1),
+        (b"p/z\xff".to_vec(), 1),
+    ]);
+    let mut path = b"p/".to_vec();
+    let mut probe = sibling_probe(&hot, &path);
+    for (name, dir, expected) in [
+        (b"a".as_slice(), false, false),
+        (b"d.x", false, true),
+        (b"d", true, true),
+        (b"di", true, false),
+        (b"directory", false, true),
+        (b"z\xff", false, true),
+        (b"\xff", false, false),
+        (b"d", false, false),
+        (b"d", true, true),
+        (b"d.x", false, true),
+    ] {
+        assert_eq!(probe(&mut path, name, dir), expected, "{path:?}");
+    }
 }
 
 #[test]

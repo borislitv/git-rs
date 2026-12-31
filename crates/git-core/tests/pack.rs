@@ -777,6 +777,48 @@ fn a_bad_cached_ref_can_be_repaired_even_at_the_depth_boundary() -> CoreResult<(
 }
 
 #[test]
+fn multi_pack_probes_preserve_first_copy_and_require_an_exact_id() -> CoreResult<()> {
+    let dir = Directory::new();
+    let entries: Vec<_> = (0u32..1031)
+        .rev()
+        .map(|n| {
+            let data = n.to_le_bytes();
+            (blob(&data), full_blob(&data))
+        })
+        .collect();
+    let paths = [
+        dir.write("empty", &[]),
+        dir.write("early", &entries[..513]),
+        dir.write("all", &entries),
+    ];
+    let budget = CapacityBudget::new(8 << 20);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits::default();
+    let session = TestCatalog::from_files(&paths)?.open(
+        &control,
+        &budget,
+        limits,
+        limits,
+        DecoderOptions::default(),
+    )?;
+    for (i, (id, _)) in entries.iter().enumerate() {
+        let location = session.pack_location(id)?.unwrap();
+        assert_eq!(location.pack, if i < 513 { 1 } else { 2 });
+        assert!(session.in_authenticated_packs(id, [2])?);
+        let mut other: [u8; 20] = id.as_slice().try_into()?;
+        other[19] ^= 1;
+        assert!(
+            session
+                .pack_location(&gix_hash::ObjectId::from(other))?
+                .is_none()
+        );
+    }
+    drop(session);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn retained_pack_membership_survives_a_duplicate_in_the_compacted_subset() -> CoreResult<()> {
     let dir = Directory::new();
     let [a, b, c] = [blob(b"a"), blob(b"b"), blob(b"c")];

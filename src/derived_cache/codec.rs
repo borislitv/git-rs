@@ -152,6 +152,9 @@ impl Metadata {
     }
 
     pub fn verify_stored(&self, bytes: &[u8]) -> Result<()> {
+        if self.logical_size > MAX_BYTES || self.stored_size > MAX_BYTES {
+            return Err(metadata_error("size limit exceeded"));
+        }
         if bytes.len() != self.stored_size {
             return Err(corrupt("cache stored payload integrity mismatch"));
         }
@@ -162,13 +165,6 @@ impl Metadata {
         if self.encoding == Encoding::Raw
             && (bytes.len() != self.logical_size || digest != self.logical_digest)
         {
-            return Err(corrupt("cache logical payload integrity mismatch"));
-        }
-        Ok(())
-    }
-
-    pub fn verify_logical(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() != self.logical_size || hash(bytes)? != self.logical_digest {
             return Err(corrupt("cache logical payload integrity mismatch"));
         }
         Ok(())
@@ -197,32 +193,56 @@ pub(super) fn encode<'a>(
     budget: &Arc<Budget>,
     limit: usize,
 ) -> Result<EncodedPayload<'a>> {
-    process::check_operation()?;
-    if bytes.len() > limit || bytes.len() > MAX_BYTES {
-        return Err(invalid("artifact payload limit exceeded"));
-    }
-    let digest = hash(bytes)?;
-    let mut encoded = EncodedPayload {
-        metadata: Metadata {
-            encoding: Encoding::Raw,
-            logical_size: bytes.len(),
-            logical_digest: digest,
-            stored_size: bytes.len(),
-            stored_digest: digest,
-        },
-        bytes: PhysicalBytes::Raw(bytes),
-    };
-    if bytes.len() >= MIN_COMPRESS_BYTES {
-        let saved = MIN_SAVED_BYTES.max(bytes.len().div_ceil(16));
-        if let Some(owner) = native::encode(bytes, bytes.len() - saved, budget)? {
-            encoded.metadata.encoding = Encoding::Zstd;
-            encoded.metadata.stored_size = owner.bytes.len();
-            encoded.metadata.stored_digest = hash(&owner.bytes)?;
-            encoded.bytes = PhysicalBytes::Compressed(owner);
+    LogicalPayload::new(bytes, limit)?.encode(budget)
+}
+
+// Keep the digest tied to the immutable input that produced it. A chunk miss
+// can publish the very bytes hashed for its key without another logical pass.
+pub(super) struct LogicalPayload<'a> {
+    bytes: &'a [u8],
+    digest: [u8; 32],
+}
+impl<'a> LogicalPayload<'a> {
+    pub fn new(bytes: &'a [u8], limit: usize) -> Result<Self> {
+        process::check_operation()?;
+        if bytes.len() > limit || bytes.len() > MAX_BYTES {
+            return Err(invalid("artifact payload limit exceeded"));
         }
+        Ok(Self {
+            bytes,
+            digest: hash(bytes)?,
+        })
     }
-    process::check_operation()?;
-    Ok(encoded)
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn encode(self, budget: &Arc<Budget>) -> Result<EncodedPayload<'a>> {
+        process::check_operation()?;
+        let Self { bytes, digest } = self;
+        let mut encoded = EncodedPayload {
+            metadata: Metadata {
+                encoding: Encoding::Raw,
+                logical_size: bytes.len(),
+                logical_digest: digest,
+                stored_size: bytes.len(),
+                stored_digest: digest,
+            },
+            bytes: PhysicalBytes::Raw(bytes),
+        };
+        if bytes.len() >= MIN_COMPRESS_BYTES {
+            let saved = MIN_SAVED_BYTES.max(bytes.len().div_ceil(16));
+            if let Some(owner) = native::encode(bytes, bytes.len() - saved, budget)? {
+                encoded.metadata.encoding = Encoding::Zstd;
+                encoded.metadata.stored_size = owner.bytes.len();
+                encoded.metadata.stored_digest = hash(&owner.bytes)?;
+                encoded.bytes = PhysicalBytes::Compressed(owner);
+            }
+        }
+        process::check_operation()?;
+        Ok(encoded)
+    }
 }
 
 pub(super) enum Stored<'a> {
@@ -247,10 +267,17 @@ pub(super) fn verify(
 ) -> Result<ReadCost> {
     let mut cost = metadata.read_cost(matches!(&stored, Stored::Object(..)))?;
     match stored {
-        Stored::Inline(bytes) if metadata.encoding == Encoding::Raw => {
-            metadata.verify_stored(bytes)?;
+        raw @ Stored::Object(..) if metadata.encoding == Encoding::Raw => {
+            cost.retained = retain(raw, metadata, budget)?.bytes.capacity();
         }
-        other => cost.retained = retain(other, metadata, budget)?.bytes.capacity(),
+        other => {
+            let bytes = other.bytes();
+            metadata.verify_stored(bytes)?;
+            if metadata.encoding == Encoding::Zstd {
+                // Readback still budgets a distinct decoded owner per ordinal.
+                native::decode(bytes, metadata, budget, native::Output::Scratch)?;
+            }
+        }
     }
     Ok(cost)
 }
@@ -275,17 +302,10 @@ pub(super) fn decode(
     metadata: &Metadata,
     budget: &Arc<Budget>,
 ) -> Result<OwnedBytes> {
-    if metadata.logical_size > MAX_BYTES || metadata.stored_size > MAX_BYTES {
-        return Err(metadata_error("size limit exceeded"));
-    }
     metadata.verify_stored(bytes)?;
     let owner = match metadata.encoding {
         Encoding::Raw => OwnedBytes::copy_from_slice(bytes, budget)?,
-        Encoding::Zstd => {
-            let owner = native::decode(bytes, metadata.logical_size, budget)?;
-            metadata.verify_logical(&owner.bytes)?;
-            owner
-        }
+        Encoding::Zstd => native::decode(bytes, metadata, budget, native::Output::Retain)?,
     };
     process::check_operation()?;
     Ok(owner)
@@ -362,6 +382,14 @@ mod native {
         Ok(())
     }
 
+    // Capacity is fully admitted up front. Initialize only the next bounded
+    // output window, not the entire worst-case compression candidate.
+    fn window(owner: &mut OwnedBytes, start: usize, end: usize) -> &mut [u8] {
+        debug_assert!(end <= owner.bytes.capacity());
+        owner.bytes.resize(end, 0);
+        &mut owner.bytes[start..end]
+    }
+
     pub(super) fn encode(
         bytes: &[u8],
         stored_limit: usize,
@@ -370,7 +398,7 @@ mod native {
         process::check_operation()?;
         let estimate = ENCODER_BYTES;
         let _native = budget.reserve(charge(estimate)?)?;
-        let mut candidate = OwnedBytes::allocate(stored_limit, budget)?;
+        let mut candidate = OwnedBytes::with_capacity(stored_limit, budget)?;
         // Declaration/drop order matters: context and candidate die before the
         // native admission is refunded, including on errors/cancellation.
         let mut context = CCtx::try_create()
@@ -406,7 +434,7 @@ mod native {
                     src: &bytes[consumed..input_end],
                     pos: 0,
                 };
-                let mut output = OutBuffer::around(&mut candidate.bytes[written..output_end]);
+                let mut output = OutBuffer::around(window(&mut candidate, written, output_end));
                 let result = context.compress_stream(&mut output, &mut input);
                 check_context(context.sizeof(), estimate)?;
                 native_result(result)?;
@@ -431,7 +459,7 @@ mod native {
             }
             let output_end = (written + STEP_BYTES).min(stored_limit);
             let (remaining, produced) = {
-                let mut output = OutBuffer::around(&mut candidate.bytes[written..output_end]);
+                let mut output = OutBuffer::around(window(&mut candidate, written, output_end));
                 let result = context.end_stream(&mut output);
                 check_context(context.sizeof(), estimate)?;
                 (native_result(result)?, output.pos())
@@ -451,17 +479,29 @@ mod native {
         }
     }
 
+    pub(super) enum Output {
+        Retain,
+        Scratch,
+    }
+
     pub(super) fn decode(
         bytes: &[u8],
-        logical_size: usize,
+        metadata: &Metadata,
         budget: &Arc<Budget>,
+        output: Output,
     ) -> Result<OwnedBytes> {
+        let logical_size = metadata.logical_size;
         // In particular, WindowLogMax alone does not reject an oversized declared
         // window when native zstd takes its complete-frame shortcut.
         check_header(bytes, logical_size)?;
         let estimate = DECODER_BYTES;
         let _native = budget.reserve(decoder_bytes()?)?;
-        let mut owner = OwnedBytes::allocate(logical_size, budget)?;
+        let capacity = match output {
+            Output::Retain => logical_size,
+            Output::Scratch => logical_size.min(STEP_BYTES),
+        };
+        let mut owner = OwnedBytes::with_capacity(capacity, budget)?;
+        let mut digest = openssl::sha::Sha256::new();
         let mut context = DCtx::try_create()
             .ok_or_else(|| invalid("cache zstd decompression context allocation failed"))?;
         check_context(context.sizeof(), estimate)?;
@@ -485,13 +525,24 @@ mod native {
                 let target = if at_limit {
                     &mut overflow[..]
                 } else {
-                    let output_end = (written + STEP_BYTES).min(logical_size);
-                    &mut owner.bytes[written..output_end]
+                    let start = match output {
+                        Output::Retain => written,
+                        Output::Scratch => 0,
+                    };
+                    window(
+                        &mut owner,
+                        start,
+                        start + STEP_BYTES.min(logical_size - written),
+                    )
                 };
-                let mut output = OutBuffer::around(target);
-                let result = context.decompress_stream(&mut output, &mut input);
-                check_context(context.sizeof(), estimate)?;
-                (native_result(result)?, input.pos, output.pos())
+                let (remaining, produced) = {
+                    let mut out = OutBuffer::around(&mut *target);
+                    let result = context.decompress_stream(&mut out, &mut input);
+                    check_context(context.sizeof(), estimate)?;
+                    (native_result(result)?, out.pos())
+                };
+                digest.update(&target[..produced]);
+                (remaining, input.pos, produced)
             };
             if at_limit && produced != 0 {
                 return Err(corrupt("cache zstd decoded output limit exceeded"));
@@ -511,6 +562,9 @@ mod native {
                     ));
                 }
                 process::check_operation()?;
+                if digest.finish() != metadata.logical_digest {
+                    return Err(corrupt("cache logical payload integrity mismatch"));
+                }
                 return Ok(owner);
             }
             if read == 0 && produced == 0 {

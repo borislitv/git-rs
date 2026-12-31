@@ -503,9 +503,9 @@ BEGIN
     IF NOT publish(n,o,k,t,g,p,value,seconds) THEN RETURN false; END IF;
     PERFORM charge(n,count_children+1,0);
     INSERT INTO manifest_roots VALUES(n,p,artifact_kind,count_children,total);
-    FOR i IN 1..count_children LOOP
-        INSERT INTO manifest_children VALUES(n,p,i-1,ids[i]::uuid,hashes[i],sizes[i]);
-    END LOOP;
+    INSERT INTO manifest_children
+        SELECT n,p,pos-1,ids[pos]::uuid,hashes[pos],sizes[pos]
+        FROM generate_series(1,count_children) AS positions(pos);
     -- FK/row-lock waits above must not turn an expired build into a ready root.
     IF NOT valid_blame_build(n,bk,bt,bg) OR NOT EXISTS(SELECT 1 FROM jobs WHERE namespace=n AND key_hash=k
         AND token=t AND generation=g AND hard_until>clock_timestamp() AND lease_until>clock_timestamp()) THEN
@@ -714,9 +714,9 @@ BEGIN
     IF NOT publish_v4(n,o,k,t,g,p,value,seconds) THEN RETURN false; END IF;
     PERFORM charge(n,count_children+1,0);
     INSERT INTO manifest_roots VALUES(n,p,artifact_kind,count_children,total);
-    FOR i IN 1..count_children LOOP
-        INSERT INTO manifest_children VALUES(n,p,i-1,ids[i]::uuid,hashes[i],sizes[i]);
-    END LOOP;
+    INSERT INTO manifest_children
+        SELECT n,p,pos-1,ids[pos]::uuid,hashes[pos],sizes[pos]
+        FROM generate_series(1,count_children) AS positions(pos);
     IF artifact_kind=1 THEN
         -- A complete body owns its children through the new edges. Transfer
         -- only the corresponding pins; an omitted chunk still needs its pin.

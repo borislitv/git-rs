@@ -49,7 +49,10 @@ SELECT r.id AS repo_id, r.generation, r.storage_epoch, w.principal, f.name AS br
 FROM git_rs.warm_repositories w
 -- '*' is reserved to the worker binding. '/' remains an exact slug.
 JOIN git_rs.repositories r ON (w.slug='*' OR r.slug=w.slug)
-JOIN git_rs.refs f ON f.repo_id=r.id AND substring(f.name FOR 11)=decode('726566732f68656164732f','hex')
+-- Bytewise [refs/heads/, refs/heads0) uses the (repo_id,name) key even
+-- when the repository has many non-branch refs. No text decoding of names.
+JOIN git_rs.refs f ON f.repo_id=r.id AND f.name>=decode('726566732f68656164732f','hex')
+    AND f.name<decode('726566732f686561647330','hex')
 WHERE w.worker=session_user AND w.principal <> 'anonymous:'
     AND EXISTS (SELECT FROM git_rs.permissions p WHERE p.repo_id=r.id AND p.principal=w.principal);
 REVOKE ALL ON git_rs.warm_repository_heads FROM PUBLIC;
@@ -184,11 +187,24 @@ RETURNS SETOF text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, p
     ORDER BY branch LIMIT 10001;
 $$;
 
+-- Discovery and scheduling need only one branch, not every head followed
+-- by DISTINCT. Keep their permission and branch eligibility identical.
+CREATE OR REPLACE VIEW git_rs.warm_eligible_repositories AS
+SELECT w.worker,r.id AS repo_id,r.generation,w.principal
+FROM git_rs.warm_repositories w
+JOIN git_rs.repositories r ON (w.slug='*' OR r.slug=w.slug)
+WHERE w.worker=session_user AND w.principal<>'anonymous:'
+  AND EXISTS (SELECT FROM git_rs.permissions a WHERE a.repo_id=r.id AND a.principal=w.principal)
+  AND EXISTS (SELECT FROM git_rs.refs f WHERE f.repo_id=r.id
+              AND f.name>=decode('726566732f68656164732f','hex')
+              AND f.name<decode('726566732f686561647330','hex'));
+REVOKE ALL ON git_rs.warm_eligible_repositories FROM PUBLIC;
+
 -- Keyset pagination never splits a repository's census across pages. Changes
 -- behind the cursor are picked up on the next sweep. Listing grants no hold.
 CREATE OR REPLACE FUNCTION git_rs.warm_repository_page(p_after uuid)
 RETURNS SETOF uuid LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-    SELECT DISTINCT repo_id FROM git_rs.warm_repository_heads
+    SELECT repo_id FROM git_rs.warm_eligible_repositories
     WHERE p_after IS NULL OR repo_id>p_after ORDER BY repo_id LIMIT 128;
 $$;
 
@@ -224,18 +240,13 @@ $$;
 REVOKE ALL ON FUNCTION git_rs.warm_heads(),git_rs.warm_acquire_head(uuid,text,bigint,bytea,bytea,bytea,uuid,integer) FROM PUBLIC;
 
 CREATE OR REPLACE VIEW git_rs.warm_due AS
-SELECT r.id AS repo_id,r.generation,w.principal,
-       (p.observed IS DISTINCT FROM r.generation OR p.principal IS DISTINCT FROM w.principal) AS dirty,
+SELECT r.repo_id,r.generation,r.principal,
+       (p.observed IS DISTINCT FROM r.generation OR p.principal IS DISTINCT FROM r.principal) AS dirty,
        p.due
-FROM git_rs.warm_repositories w
-JOIN git_rs.repositories r ON (w.slug='*' OR r.slug=w.slug)
-LEFT JOIN git_rs.warm_progress p ON p.worker=w.worker AND p.repo_id=r.id
-WHERE w.worker=session_user AND w.principal<>'anonymous:'
-  AND EXISTS (SELECT FROM git_rs.permissions a WHERE a.repo_id=r.id AND a.principal=w.principal)
-  AND EXISTS (SELECT FROM git_rs.refs f WHERE f.repo_id=r.id
-              AND substring(f.name FOR 11)=decode('726566732f68656164732f','hex'))
-  AND (p.claim IS NULL OR p.lease_until<=statement_timestamp())
-  AND (p.observed IS DISTINCT FROM r.generation OR p.principal IS DISTINCT FROM w.principal
+FROM git_rs.warm_eligible_repositories r
+LEFT JOIN git_rs.warm_progress p ON p.worker=r.worker AND p.repo_id=r.repo_id
+WHERE (p.claim IS NULL OR p.lease_until<=statement_timestamp())
+  AND (p.observed IS DISTINCT FROM r.generation OR p.principal IS DISTINCT FROM r.principal
        OR p.due<=statement_timestamp());
 REVOKE ALL ON git_rs.warm_due FROM PUBLIC;
 

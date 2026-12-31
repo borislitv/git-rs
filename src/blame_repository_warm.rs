@@ -105,6 +105,46 @@ struct Counts {
     bytes: usize,
 }
 impl Counts {
+    // A private delta has no promotions yet. Keep the original key in the
+    // history row and copy it only on the first occurrence in this walk.
+    fn record_local(&mut self, path: &[u8]) -> Result<()> {
+        if let Some(changes) = self.changed.get_mut(path) {
+            *changes = changes.saturating_add(1);
+            Ok(())
+        } else {
+            self.add(path.to_vec(), 1, u32::MAX)
+        }
+    }
+
+    fn merge(&mut self, mut delta: Self, threshold: u32) -> Result<()> {
+        if self.bytes == 0 {
+            // The delta already owns a complete, charged, sorted path map.
+            // Move only the promoted keys; don't rebuild the cold majority.
+            delta
+                .hot
+                .extend(delta.changed.extract_if(.., |_, n| *n > threshold));
+            *self = delta;
+            return Ok(());
+        }
+        // Only overlapping keys can bring an oversized sum back under the
+        // cap. Resolve that case before changing any confirmed counts.
+        if self.bytes + delta.bytes > census::PATH_BYTES {
+            let extra: usize = delta
+                .changed
+                .keys()
+                .filter(|k| !self.changed.contains_key(*k) && !self.hot.contains_key(*k))
+                .map(|k| k.len() + 96)
+                .sum();
+            if self.bytes + extra > census::PATH_BYTES {
+                return Err(invalid("warm census path capacity exceeded"));
+            }
+        }
+        for (path, n) in delta.changed {
+            self.add(path, n, threshold)?;
+        }
+        Ok(())
+    }
+
     fn add(&mut self, path: Vec<u8>, n: u32, threshold: u32) -> Result<()> {
         use std::collections::btree_map::Entry;
         if let Some(changes) = self.hot.get_mut(&path) {
@@ -139,6 +179,8 @@ impl Counts {
 #[derive(Default)]
 struct Index {
     heads: Vec<Head>,
+    head_bytes: usize,
+    order: Option<TipOrder>,
     seen: Parents,
     counts: Counts,
     selection: Selection,
@@ -154,6 +196,13 @@ struct Census {
     need: BTreeSet<Id>,
     head: usize,
     pending: Vec<Id>,
+}
+
+// Alias suppression depends on both the exact head listing and where the
+// pass started. Cache it with the evictable index, not the progress cursor.
+struct TipOrder {
+    first: usize,
+    unique: Box<[bool]>,
 }
 
 // Only an ordering hint, never a source claim or evidence of readiness.
@@ -254,11 +303,12 @@ impl Cursor {
 
     // Use virtual head numbers so an unchanged listing can resume on either
     // side of the wrap. Split only the starting tip, visiting its prefix last.
-    fn order<F: Fn(usize) -> Oid>(
+    fn order<'a, F: Fn(usize) -> Oid>(
         &mut self,
         len: usize,
+        cache: &'a mut Option<TipOrder>,
         tip: F,
-    ) -> impl Iterator<Item = (usize, usize, bool)> + use<F> {
+    ) -> impl Iterator<Item = (usize, usize, bool)> + use<'a, F> {
         if self.head.is_none() {
             self.stop = self.next.take().map(|p| p.boundary).unwrap_or_default();
             self.head = Some(self.first);
@@ -266,12 +316,26 @@ impl Cursor {
         let start = self.head.expect("started pass");
         let wrap = self.first + len;
         let end = wrap + usize::from(!self.stop.path.is_empty());
-        let mut seen = BTreeSet::new();
-        (self.first..end).filter_map(move |number| {
+        let first = self.first;
+        if cache.as_ref().is_some_and(|order| order.first != first) {
+            *cache = None;
+        }
+        (start..end).filter_map(move |number| {
             let index = number % len;
             let prefix = number == wrap;
-            ((prefix || seen.insert(tip(index))) && number >= start)
-                .then_some((number, index, prefix))
+            if !prefix && len > 1 {
+                let order = cache.get_or_insert_with(|| {
+                    let mut seen = BTreeSet::new();
+                    TipOrder {
+                        first,
+                        unique: (first..wrap).map(|n| seen.insert(tip(n % len))).collect(),
+                    }
+                });
+                if !order.unique[number - first] {
+                    return None;
+                }
+            }
+            Some((number, index, prefix))
         })
     }
 
@@ -376,6 +440,9 @@ struct Selection {
 impl Selection {
     fn retain(&mut self, heads: &[Head]) {
         self.active = None;
+        if self.tips.is_empty() {
+            return;
+        }
         let live: BTreeSet<_> = heads.iter().map(|h| h.tip).collect();
         self.tips.retain(|tip, paths| {
             if live.contains(tip) {
@@ -474,7 +541,9 @@ fn window(
         let Some(parent) = next.filter(|id| !seen(id)) else {
             break;
         };
-        ids.push(parent);
+        if store.is_some() {
+            ids.push(parent);
+        }
         current = parent;
     }
     if let Some(store) = store
@@ -657,7 +726,7 @@ fn advance(
                     if local && let Some(store) = &store {
                         for path in &row.files {
                             control.check()?;
-                            delta.counts.add(path.clone(), 1, u32::MAX)?;
+                            delta.counts.record_local(path)?;
                         }
                         if let Some(full) = fresh.push(row) {
                             store.save(full, control)?;
@@ -725,6 +794,7 @@ fn pass(
         })
     };
     let heads = list()?;
+    let changed = heads != index.heads;
     let turn = &mut visit.turn;
     let cursor = &mut visit.cursor;
     if limits.adaptive {
@@ -751,11 +821,11 @@ fn pass(
         if !Operation::new(5).enter(warm::single_repository)? {
             return Err(invalid("graph warm requires an exact repository binding"));
         }
-        if heads != index.heads {
+        if changed {
             graph::preload(env, head, claim, limits, duration)?;
         }
     }
-    if heads != index.heads {
+    if changed {
         if !index.heads.is_empty()
             && !heads
                 .first()
@@ -775,7 +845,12 @@ fn pass(
                     *index = Index::default();
                 }
                 Walk::Suspended => {
-                    index.partial.as_mut().expect("paused census").delta.heads = heads;
+                    let delta = &mut index.partial.as_mut().expect("paused census").delta;
+                    // Resumption required the exact same listing.
+                    if delta.head_bytes == 0 {
+                        delta.head_bytes = Index::listing_cost(&heads);
+                    }
+                    delta.heads = heads;
                     return Ok(initial::Completion::Suspended);
                 }
             }
@@ -783,23 +858,10 @@ fn pass(
         if list()? != heads {
             return Err(invalid("repository heads changed during census"));
         }
-        // Fail before mutating the old index if the combined counts would not fit.
-        let extra: usize = delta
-            .counts
-            .changed
-            .keys()
-            .filter(|k| {
-                !index.counts.changed.contains_key(*k) && !index.counts.hot.contains_key(*k)
-            })
-            .map(|k| k.len() + 96)
-            .sum();
-        if index.counts.bytes + extra > census::PATH_BYTES {
-            return Err(invalid("warm census path capacity exceeded"));
-        }
         let previous = index.counts.hot.len();
-        for (path, n) in delta.counts.changed {
-            index.counts.add(path, n, threshold)?;
-        }
+        index.counts.merge(delta.counts, threshold)?;
+        index.order = None;
+        index.head_bytes = Index::listing_cost(&heads);
         if previous == index.counts.hot.len() {
             index.selection.retain(&heads);
         } else {
@@ -818,7 +880,7 @@ fn pass(
     let mut tip_scans = 0;
     let mut tip_trees = 0;
     let mut order = cursor
-        .order(index.heads.len(), |i| index.heads[i].tip)
+        .order(index.heads.len(), &mut index.order, |i| index.heads[i].tip)
         .peekable();
     while !index.counts.hot.is_empty()
         && let Some((number, i, prefix)) = order.next()
@@ -933,6 +995,10 @@ fn pass(
 }
 
 impl Index {
+    fn listing_cost(heads: &[Head]) -> usize {
+        heads.iter().map(|h| h.branch.len() + 384).sum()
+    }
+
     fn cost(&self) -> usize {
         512 + self.seen.cost()
             + self.counts.bytes
@@ -941,11 +1007,8 @@ impl Index {
             + self.partial.as_ref().map_or(0, |p| {
                 p.delta.cost() + p.need.len() * 128 + p.pending.capacity() * size_of::<Id>()
             })
-            + self
-                .heads
-                .iter()
-                .map(|h| h.branch.len() + 384)
-                .sum::<usize>()
+            + self.head_bytes
+            + self.order.as_ref().map_or(0, |o| o.unique.len())
     }
 }
 
@@ -1214,6 +1277,37 @@ mod tests {
     }
 
     #[test]
+    fn census_promotes_once_and_rejects_overflow_before_mutating_counts() -> Result<()> {
+        let mut counts = Counts::default();
+        let mut delta = Counts::default();
+        for path in [b"a", b"a", b"b"] {
+            delta.record_local(path)?;
+        }
+        counts.merge(delta, 1)?;
+        assert_eq!(counts.hot[b"a".as_slice()], 2);
+        assert_eq!(counts.changed[b"b".as_slice()], 1);
+        assert_eq!(counts.bytes, 2 * 97);
+
+        // Model a full index: repeated keys still fit but one new key
+        // must reject the entire delta, including earlier promotions.
+        counts.bytes = census::PATH_BYTES;
+        let mut delta = Counts::default();
+        delta.record_local(b"b")?;
+        delta.record_local(b"c")?;
+        assert!(counts.merge(delta, 1).is_err());
+        assert_eq!(counts.changed[b"b".as_slice()], 1);
+        let mut delta = Counts::default();
+        delta.record_local(b"a")?;
+        delta.record_local(b"b")?;
+        counts.merge(delta, 1)?;
+        assert_eq!(counts.hot[b"a".as_slice()], 3);
+        assert_eq!(counts.hot[b"b".as_slice()], 2);
+        assert!(counts.changed.is_empty());
+        assert_eq!(counts.bytes, census::PATH_BYTES);
+        Ok(())
+    }
+
+    #[test]
     fn graph_starts_long_histories_first_without_losing_paths_or_ordinals() -> Result<()> {
         let mut counts = Counts::default();
         for (path, changes) in [(b'a', 3), (b'b', 6), (b'c', 6), (b'd', 2), (0xff, 3)] {
@@ -1251,7 +1345,8 @@ mod tests {
                 (b"b".as_slice(), Oid([generation; 20])),
             ];
             cursor.bind(Some(("repo", "reader", 1)), heads.iter().copied());
-            let mut order = cursor.order(heads.len(), |i| heads[i].1);
+            let mut cache = None;
+            let mut order = cursor.order(heads.len(), &mut cache, |i| heads[i].1);
             let (number, i, prefix) = order.next().unwrap();
             let (branch, tip) = heads[i];
             assert_eq!(tip, heads[0].1);
@@ -1294,11 +1389,32 @@ mod tests {
         next.bind(scope, heads.into_iter());
         let paths = BTreeSet::from([b"busy".to_vec(), b"other".to_vec()]);
         let mut attempted = Vec::new();
-        for (number, _, prefix) in next.order(1, |_| stable) {
+        for (number, _, prefix) in next.order(1, &mut None, |_| stable) {
             attempted.extend(next.remaining(number, prefix, &paths).map(Vec::as_slice));
         }
         assert_eq!(attempted, [b"other".as_slice(), b"busy"]);
         assert_eq!(next.visited, 0);
+    }
+
+    #[test]
+    fn resumed_order_skips_earlier_aliases_but_a_new_start_can_choose_them() {
+        let tips = [1, 2, 1, 3, 2].map(|n| Oid([n; 20]));
+        let mut cache = None;
+        let mut cursor = Cursor::default();
+        let order = |cursor: &mut Cursor, cache: &mut Option<TipOrder>| {
+            cursor
+                .order(tips.len(), cache, |i| tips[i])
+                .map(|(_, i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&mut cursor, &mut cache), [0, 1, 3]);
+        cursor.resume_at(1, b"b", tips[1], b"unfinished", true);
+        assert_eq!(order(&mut cursor, &mut cache), [1, 3]);
+        let mut rotated = Cursor {
+            first: 2,
+            ..Cursor::default()
+        };
+        assert_eq!(order(&mut rotated, &mut cache), [2, 3, 4]);
     }
 
     #[test]
@@ -1318,7 +1434,8 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"m".to_vec(), b"z".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        'turn: for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        let mut cache = None;
+        'turn: for (number, i, prefix) in cursor.order(heads.len(), &mut cache, |i| heads[i].1) {
             let (branch, tip) = heads[i];
             for path in cursor.remaining(number, prefix, &paths) {
                 if prefix && path.as_slice() == b"b" {
@@ -1329,7 +1446,7 @@ mod tests {
             }
         }
         cursor.bind(scope, heads.iter().copied());
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut cache, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((heads[i].1, path[0]));
             }
@@ -1360,7 +1477,7 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut None, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((i, path[0]));
             }
@@ -1392,7 +1509,7 @@ mod tests {
         let paths = BTreeSet::from([b"a".to_vec()]);
         cursor.bind(scope, heads.iter().copied());
         let mut attempted = Vec::new();
-        for (number, i, prefix) in cursor.order(heads.len(), |i| heads[i].1) {
+        for (number, i, prefix) in cursor.order(heads.len(), &mut None, |i| heads[i].1) {
             for path in cursor.remaining(number, prefix, &paths) {
                 attempted.push((heads[i].1, path[0]));
             }

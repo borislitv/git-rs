@@ -526,8 +526,9 @@ order; create both subjects before adding membership. Batches are limited to
    serializes initialization, upgrades from layout 1 or 2, and repeat refreshes of
    layout 3. Unsupported layouts fail. The old permissions table becomes
    `acl_grants`; `permissions` is now an effective view with potentially multiple
-   rows per login. Review any explicit SQL grants on the renamed table. Cache
-   migration remains independent.
+   rows per login. Review any explicit SQL grants on the renamed table. With
+   a derived cache, [refresh the cache separately](#elected-source-maintenance-and-schema-upgrade)
+   before restarting readers and workers.
 3. Verify `SELECT version FROM git_rs.schema_version` returns `3`. Compare
    `access list REPO` to the recorded assignments. Migrated logins retain IDs,
    prefixes and roles as `legacy`. Classify each once with `access subject user`
@@ -807,17 +808,17 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-Upgrading from 0.1.15 or 0.1.16 to 0.1.17 does not change schemas or grants.
-Upgrade readers and workers together. Budget for a cold blame pass with the
+For 0.1.18 refresh the source and cache functions as described below, even
+when upgrading from 0.1.17. Plan for a cold blame pass with the
 new producer. For [dedicated graph warming](docs/warm-reconcile-runtime.md#deep-merge-histories)
 set `repositoryWarmer.graphSeconds` to the required path budget, up to 604800.
 If large results time out during cache publication, set `repositoryWarmer.graphPublishSeconds`
 to 2–3600 seconds instead of the default `jobSeconds`. Publication must still
 finish within the path budget. Individual reader holds stay short.
 
-From 0.1.14 or earlier, drain source writers, readers, workers and maintenance.
+Before upgrading, drain source writers, readers, workers and maintenance.
 Run `git-rs migrate` on the writable source primary, even on layout 3. For an
-existing derived cache, run `git-rs cache-migrate` as its owner, even on layout 4.
+existing derived cache, run `git-rs cache-migrate` as its owner, even on layout 5.
 Keep the same namespace, owner, object prefix and persistence policy. Then repeat
 `init-source` with the existing worker binding and `init-cache` where deployed.
 Where a repository warmer is configured, check `schema-ready` before restarting
@@ -830,7 +831,8 @@ For installations older than 0.1.11, upgrade in two operations:
 
 1. Drain incompatible processes, including old maintenance workers. Run `git-rs migrate`
    even for layout 3 before restarting an existing installation. Keep `maintenance.enabled=false`
-   until `git-rs schema-ready` succeeds and serving passes a native smoke test.
+   until readiness and a native smoke test pass. Use `git-rs schema-ready` with
+   a repository warmer and serving `/readyz` on source-only installations.
 2. Enable `maintenance.enabled=true` with the same image digest. Both replicas should
    become ready, but only one should answer `/leaderz` with 200. Validate a queued
    job and its immutable result before accepting maintenance.
@@ -956,8 +958,8 @@ constitutes an HA acceptance test.
 For durable derived history, set `GIT_RS_CACHE_PERSISTENT=1` on the migrator,
 bootstrap, readers and workers. Omit `GIT_RS_CACHE_NAMESPACE_BYTES`,
 `GIT_RS_CACHE_NAMESPACE_ROWS` and `GIT_RS_CACHE_TTL_SECONDS`. With existing
-writers quiesced, run `git-rs cache-migrate` as cache owner. This installs the
-additive layout-4 functions and converts only the specified owned namespace.
+writers quiesced, run `git-rs cache-migrate` as cache owner. This installs or
+refreshes layout 5 and converts only the specified owned namespace.
 `init-cache` alone cannot convert an existing bounded namespace. Existing live,
 unexpired results retain their identities. Expired and invalidated results are
 not revived. To return to bounded mode use a separate namespace and prefix.

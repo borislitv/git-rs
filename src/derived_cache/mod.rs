@@ -134,6 +134,7 @@ enum Read<T> {
 
 enum Publication<'a> {
     Opaque(&'a [u8]),
+    Chunk(codec::LogicalPayload<'a>),
     Manifest(&'a artifacts::ManifestCommit<'a>),
 }
 
@@ -439,6 +440,10 @@ impl DerivedCache {
         let (encoded, manifest) = match publication {
             Publication::Opaque(bytes) => {
                 opaque = codec::encode(bytes, &self.inner.budget, c.max_payload_bytes)?;
+                (&opaque, None)
+            }
+            Publication::Chunk(input) => {
+                opaque = input.encode(&self.inner.budget)?;
                 (&opaque, None)
             }
             Publication::Manifest(manifest) => (&manifest.root, Some(manifest)),

@@ -110,26 +110,24 @@ its replacement. A zero-unavailable rollout needs room on a fourth eligible host
    `LOGIN NOINHERIT` role. For a trusted worker, see [reuse of application credentials](#reuse-application-credentials).
    Supply `git-blame-signer` with `key`: exactly 32 random raw bytes shared by all readers
    and the warmer. Restart consumers when rotating the key.
-3. Use the `0.1.17` OCI chart with these example values. The package pins the matching server
+3. Use the `0.1.18` OCI chart with these example values. The package pins the matching server
    digest for `serve`, bootstrap and the warmer. For a source checkout, set
    `image.repository` and `image.digest` explicitly. With a released chart:
 
    ```bash
    chart=oci://ghcr.io/borislitv/charts/git-rs
    values=/path/to/site-values.yaml
-   helm upgrade --install git-prod "$chart" --version 0.1.17 -n git-prod -f "$values" \
+   helm upgrade --install git-prod "$chart" --version 0.1.18 -n git-prod -f "$values" \
      --wait --wait-for-jobs --timeout 25m
    ```
 
    One normal Job initializes empty source and cache schemas, registers the cache namespace and
    binds the dedicated worker login. There is no post-install hook waiting on a pod that itself
-   needs migrations. From 0.1.15 or 0.1.16 with unchanged settings, upgrade readers and workers
-   together and rewarm blame; the schemas and grants are unchanged.
-   From 0.1.14 or earlier, drain old serving, maintenance and warming processes
+   needs migrations. For upgrades to 0.1.18, drain old serving, maintenance and warming processes
    and run `git-rs migrate` with the new binary
    as source owner, even on layout 3. For an existing cache, also run
-   `git-rs cache-migrate` as cache owner before upgrading Helm, even on layout 4
-   with no change to cache policy. See [source upgrades](../../OPERATIONS.md#source-layout-3).
+   `git-rs cache-migrate` as cache owner before upgrading Helm, even on layout 5
+   with no change to cache policy. See [upgrade steps](../../OPERATIONS.md#elected-source-maintenance-and-schema-upgrade).
 
    With `repositoryWarmer.enabled`, **every new serving pod** runs `schema-ready` before
    `serve`, even after bootstrap has completed. Both PostgreSQL primaries must be reachable.
@@ -522,7 +520,7 @@ Edit `.local/values.yaml` for the selected profile and precreate the required Se
 
 ```sh
 helm upgrade --install git-rs oci://ghcr.io/borislitv/charts/git-rs \
-  --version 0.1.17 --namespace git-backend -f .local/values.yaml \
+  --version 0.1.18 --namespace git-backend -f .local/values.yaml \
   --wait --wait-for-jobs --timeout 15m
 kubectl -n git-backend exec deployment/git-rs -c backend -- \
   git-rs create team/project alice
@@ -542,8 +540,7 @@ a completed one. If it fails, inspect the logs, fix the cause and remove only
 the failed Job before retrying with the same template. After restoring a database,
 run `git-rs migrate` explicitly before resuming clients.
 
-From 0.1.15 or 0.1.16, upgrade readers and workers together and rewarm blame. No manual
-migration is required with unchanged settings. From 0.1.14 or earlier,
+For upgrades to 0.1.18, including from 0.1.17,
 [back up and drain old writers](../../OPERATIONS.md#source-layout-3) including
 serving, maintenance and warming processes **before** applying the new release.
 Readiness gates new pods, not old ones. Layout 3 alone is not sufficient:

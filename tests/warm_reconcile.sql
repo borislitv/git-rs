@@ -130,17 +130,23 @@ END $$;
 INSERT INTO git_rs.acl_members VALUES ('group:warmers','warm-reader');
 INSERT INTO git_rs.warm_repositories VALUES ('warm_fixture_a','*','warm-reader');
 GRANT EXECUTE ON FUNCTION git_rs.warm_claim(uuid),git_rs.warm_renew(uuid,uuid),
-    git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending() TO warm_fixture_a;
+    git_rs.warm_finish(uuid,uuid,integer),git_rs.warm_pending(),
+    git_rs.warm_repository_page(uuid),git_rs.warm_heads_for(uuid) TO warm_fixture_a;
 INSERT INTO git_rs.repositories(id,slug) VALUES
     ('ac000000-0000-0000-0000-000000000002','warm-stable-one'),
     ('ac000000-0000-0000-0000-000000000003','warm-stable-two'),
-    ('ac000000-0000-0000-0000-000000000004','warm-new');
+    ('ac000000-0000-0000-0000-000000000004','warm-new'),
+    ('ac000000-0000-0000-0000-000000000005','warm-nonheads');
+INSERT INTO git_rs.refs VALUES
+    ('ac000000-0000-0000-0000-000000000005',convert_to('refs/heads.foo','UTF8'),decode(repeat('66',20),'hex')),
+    ('ac000000-0000-0000-0000-000000000005',convert_to('refs/heads0/foo','UTF8'),decode(repeat('66',20),'hex')),
+    ('ac000000-0000-0000-0000-000000000003',convert_to('refs/heads/','UTF8')||decode('ff','hex'),decode(repeat('66',20),'hex'));
 INSERT INTO git_rs.refs
 SELECT id,convert_to('refs/heads/main','UTF8'),decode(repeat('77',20),'hex')
 FROM git_rs.repositories WHERE slug IN ('warm-stable-one','warm-stable-two','warm-new');
 INSERT INTO git_rs.acl_grants(repo_id,principal,role)
 SELECT id,'group:warmers','reader' FROM git_rs.repositories
-WHERE slug IN ('warm-stable-one','warm-stable-two');
+WHERE slug IN ('warm-stable-one','warm-stable-two','warm-nonheads');
 INSERT INTO git_rs.warm_progress(worker,repo_id,observed,principal,due,lease_until)
 SELECT 'warm_fixture_a',id,generation,'warm-reader',
        statement_timestamp()-CASE slug WHEN 'warm-example' THEN interval '3 minutes'
@@ -151,6 +157,16 @@ FROM git_rs.repositories WHERE slug IN ('warm-example','warm-stable-one','warm-s
 SET SESSION AUTHORIZATION warm_fixture_a;
 DO $$
 BEGIN
+    IF ARRAY(SELECT git_rs.warm_repository_page(NULL)) IS DISTINCT FROM ARRAY[
+        'ac000000-0000-0000-0000-000000000001'::uuid,
+        'ac000000-0000-0000-0000-000000000002'::uuid,
+        'ac000000-0000-0000-0000-000000000003'::uuid]
+       OR ARRAY(SELECT git_rs.warm_repository_page('ac000000-0000-0000-0000-000000000002'))
+          IS DISTINCT FROM ARRAY['ac000000-0000-0000-0000-000000000003'::uuid]
+       OR EXISTS (SELECT FROM git_rs.warm_heads_for('ac000000-0000-0000-0000-000000000005'))
+       OR NOT EXISTS (SELECT FROM git_rs.warm_heads_for('ac000000-0000-0000-0000-000000000003') s(line)
+                      WHERE split_part(line,chr(9),4)='726566732f68656164732fff')
+       THEN RAISE EXCEPTION 'wrong repository page, branch range or raw head'; END IF;
     IF NOT git_rs.warm_pending() OR
        git_rs.warm_claim('ac000000-0000-0000-0000-000000000011')
            IS DISTINCT FROM 'ac000000-0000-0000-0000-000000000001'::uuid THEN

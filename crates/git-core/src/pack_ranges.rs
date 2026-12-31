@@ -189,9 +189,39 @@ impl Deref for IndexBytes {
     }
 }
 
+// On 64-bit targets the mask occupies the former padding in (u64, u32).
+// The offset and ordinal are sorted physically. Masks are independent buckets
+// populated after sorting from the full, verified index, never an authority.
+#[derive(Clone, Copy)]
+struct Physical {
+    offset: u64,
+    position: u32,
+    mask: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    prefix: u32,
+    mask: u32,
+}
+
+impl Probe {
+    fn new(id: &oid) -> Self {
+        let b = id.as_bytes();
+        Self {
+            prefix: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            mask: (1 << (b[4] & 31)) | (1 << (b[5] & 31)),
+        }
+    }
+
+    fn bucket(self, count: usize) -> usize {
+        ((u64::from(self.prefix) * count as u64) >> 32) as usize
+    }
+}
+
 struct Index {
     file: gix_pack::index::File<IndexBytes>,
-    offsets: Vec<(u64, u32)>,
+    offsets: Vec<Physical>,
     pack_size: u64,
     _capacity: CapacityReservation,
 }
@@ -727,7 +757,7 @@ impl<S: PackSource> RangePackSet<S> {
             .ok_or_else(|| invalid("range-backed pack is truncated"))?;
         self.check_pack(pack, size, &file, control)?;
         let metadata_bytes = count
-            .checked_mul(std::mem::size_of::<(u64, u32)>())
+            .checked_mul(std::mem::size_of::<Physical>())
             .ok_or_else(|| invalid("range-backed index metadata overflow"))?;
         let mut owner = std::mem::size_of::<Index>() + 2 * std::mem::size_of::<usize>();
         if shared.is_some() {
@@ -744,7 +774,7 @@ impl<S: PackSource> RangePackSet<S> {
         };
         let mut offsets = Vec::new();
         offsets.try_reserve_exact(count)?;
-        capacity.resize(offsets.capacity() * std::mem::size_of::<(u64, u32)>() + owner)?;
+        capacity.resize(offsets.capacity() * std::mem::size_of::<Physical>() + owner)?;
         let mut previous: Option<ObjectId> = None;
         for position in 0..file.num_objects() {
             if position % 1024 == 0 {
@@ -759,25 +789,29 @@ impl<S: PackSource> RangePackSet<S> {
             if offset < 12 || offset >= end {
                 return Err(invalid("pack index points outside its physical entries"));
             }
-            offsets.push((offset, position));
+            offsets.push(Physical {
+                offset,
+                position,
+                mask: 0,
+            });
         }
-        sort_controlled(&mut offsets, &self.budget, control, |a, b| a.0.cmp(&b.0))?;
-        if offsets.first().is_some_and(|(offset, _)| *offset != 12) || (count == 0 && end != 12) {
+        sort_controlled(&mut offsets, &self.budget, control, |a, b| {
+            a.offset.cmp(&b.offset)
+        })?;
+        if offsets.first().is_some_and(|p| p.offset != 12) || (count == 0 && end != 12) {
             return Err(invalid(
                 "pack index has inconsistent physical entry offsets",
             ));
         }
-        for chunk in offsets.chunks(1024) {
-            control.check()?;
-            if chunk.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        for pos in 0..count {
+            if pos % 1024 == 0 {
+                control.check()?;
+            }
+            if pos != 0 && offsets[pos - 1].offset == offsets[pos].offset {
                 return Err(invalid("pack index has duplicate physical entry offsets"));
             }
-        }
-        for boundary in (1024..offsets.len()).step_by(1024) {
-            control.check()?;
-            if offsets[boundary - 1].0 == offsets[boundary].0 {
-                return Err(invalid("pack index has duplicate physical entry offsets"));
-            }
+            let probe = Probe::new(file.oid_at_index(pos as u32));
+            offsets[probe.bucket(count)].mask |= probe.mask;
         }
         control.check()?;
         let index = Arc::new(Index {
@@ -1144,6 +1178,7 @@ impl<S: PackSource> RangePackSet<S> {
         if id.kind() != self.identity.object_hash {
             return Err(invalid("range-backed object hash format mismatch"));
         }
+        let probe = (self.indexes.borrow().len() > 1).then(|| Probe::new(id));
         for (ordinal, pack) in packs.into_iter().enumerate() {
             if ordinal % 32 == 31 {
                 control.check()?;
@@ -1158,6 +1193,14 @@ impl<S: PackSource> RangePackSet<S> {
                 indexes = self.indexes.borrow();
             }
             let index = indexes[pack].as_ref().expect("index was acquired");
+            if let Some(probe) = probe
+                && index
+                    .offsets
+                    .get(probe.bucket(index.offsets.len()))
+                    .is_none_or(|entry| entry.mask & probe.mask != probe.mask)
+            {
+                continue;
+            }
             if let Some(position) = index.file.lookup(id) {
                 control.check()?;
                 return Ok(Some(PackLocation {
@@ -1176,20 +1219,17 @@ impl<S: PackSource> RangePackSet<S> {
         let index = indexes[location.pack].as_ref().expect("index was acquired");
         let position = index
             .offsets
-            .binary_search_by_key(&location.offset, |(offset, _)| *offset)
+            .binary_search_by_key(&location.offset, |entry| entry.offset)
             .map_err(|_| invalid("delta base does not point to a physical entry"))?;
         let end = match index.offsets.get(position + 1) {
-            Some((offset, _)) => *offset,
-            None => {
-                self.source.pack_size(location.pack)?
-                    - self.identity.object_hash.len_in_bytes() as u64
-            }
+            Some(entry) => entry.offset,
+            None => index.pack_size - self.identity.object_hash.len_in_bytes() as u64,
         };
         Ok(Frame {
             location,
             id: index
                 .file
-                .oid_at_index(index.offsets[position].1)
+                .oid_at_index(index.offsets[position].position)
                 .to_owned(),
             end,
         })
@@ -2010,7 +2050,7 @@ impl<S: PackSource> crate::SnapshotSession<RangePackSet<S>> {
             .expect("retained copy was located")
             .clone();
         let mut active = [None; 65];
-        for &(offset, _) in &index.offsets {
+        for &Physical { offset, .. } in &index.offsets {
             self.provider.prepare(
                 PackLocation { pack, offset },
                 &self.control,
