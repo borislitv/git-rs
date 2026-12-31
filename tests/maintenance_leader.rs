@@ -288,7 +288,10 @@ fn access_catalog_larger_than_sql_capture_preserves_every_grant() -> Result<()> 
 
         // Do not drain stdout until the child exits. This result is much
         // larger than a pipe, so it must stop during the SQL row stream.
-        let mut child = Command::new(env!("CARGO_BIN_EXE_git-rs"))
+        // The prebuilt suite runs in a different filesystem from Cargo.
+        let server = std::env::var_os("CARGO_BIN_EXE_git-rs")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_git-rs").into());
+        let mut child = Command::new(server)
             .args(["access", "list", "catalog"])
             .env("GIT_RS_OPERATION_SECONDS", "2")
             .env_remove("GIT_RS_DEBUG_TIMINGS")

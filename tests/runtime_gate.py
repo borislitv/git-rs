@@ -348,6 +348,7 @@ def serial_sql(args, local, oracle, token, cpus, deadline):
         "--label", gate.LABEL + token, "--cgroup-parent", args.slice, "--cpuset-cpus", cpus,
         "--cpus", "1", "--memory", "1024m", "--memory-swap", "1024m", "--pids-limit", "96",
         "--user", f"{os.getuid()}:{os.getgid()}", "--env-file", environment,
+        "--env", "CARGO_BIN_EXE_git-rs=/usr/local/bin/git-rs",
         "--mount", f"type=bind,src={target},dst=/contracts,readonly",
         "--tmpfs", "/tmp:rw,nosuid,size=64m,mode=1777"]
     try:
