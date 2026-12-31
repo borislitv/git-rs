@@ -16,6 +16,7 @@ use std::{
 const BASE_SLOTS: usize = 256;
 const FLIGHTS: usize = 256;
 const MAX_KEY: usize = 2048;
+const ENTRY_OVERHEAD: usize = size_of::<CachedBytes>() + size_of::<CapacityBuffer>() + 80;
 
 pub struct CachedBytes {
     bytes: Arc<CapacityBuffer>,
@@ -86,6 +87,7 @@ pub struct Cache {
     removed: Mutex<Vec<Entry>>,
     budget: CapacityBudget,
     flight_budget: CapacityBudget,
+    data_bytes: usize,
     slots: usize,
     max_entry: usize,
     dense_limit: usize,
@@ -98,7 +100,7 @@ impl Cache {
         let dense_limit = (capacity / 4) * 3;
         Self {
             dense_limit,
-            ..Self::new(capacity, dense_limit)
+            ..Self::catalog(capacity, dense_limit)
         }
     }
 
@@ -106,8 +108,31 @@ impl Cache {
         self.dense_limit
     }
 
-    pub(crate) fn fits_catalog(&self, packs: usize) -> bool {
-        self.dense_limit > 0 && packs <= self.slots / 2
+    pub(crate) fn fits_catalog(&self, packs: impl ExactSizeIterator<Item = (u64, u64)>) -> bool {
+        let mut dense = self.dense_limit();
+        if dense == 0 || packs.len() > self.slots / 2 {
+            return false;
+        }
+        // Both keys and owners must coexist with the bytes. Allow an extra
+        // index length for parsed offsets (16 bytes per >=20-byte object ID)
+        // and a page for the shared index and parsed file owners.
+        const OWNERS: usize = 2 * (ENTRY_OVERHEAD + MAX_KEY) + 4096;
+        let mut room = self.data_bytes;
+        for (pack, index) in packs {
+            if pack > dense as u64 || index > self.max_entry as u64 {
+                return false;
+            }
+            dense -= pack as usize;
+            let charge = (index as usize)
+                .saturating_mul(2)
+                .saturating_add(pack as usize)
+                .saturating_add(OWNERS);
+            let Some(left) = room.checked_sub(charge) else {
+                return false;
+            };
+            room = left;
+        }
+        true
     }
 
     /// Keep a large immutable index eligible for single-flight across lanes
@@ -119,6 +144,10 @@ impl Cache {
         } else {
             8 << 20
         };
+        Self::catalog(capacity, limit)
+    }
+
+    fn catalog(capacity: usize, limit: usize) -> Self {
         // Even a tiny pack needs separate index and data entries. A scan just
         // larger than a fixed LRU table misses on every subsequent pass. Allow
         // one slot per 4 KiB, capped at four per supported pack (index, first
@@ -144,6 +173,7 @@ impl Cache {
         let extra = (entries.capacity() + removed.capacity() - 2 * BASE_SLOTS)
             * std::mem::size_of::<Entry>();
         let slots = slots.min(entries.capacity()).min(removed.capacity());
+        let data_bytes = (capacity - flights).saturating_sub(extra);
         Self {
             state: Mutex::new(State {
                 entries,
@@ -152,8 +182,9 @@ impl Cache {
                 invalidation: 0,
             }),
             removed: Mutex::new(removed),
-            budget: CapacityBudget::new((capacity - flights).saturating_sub(extra)),
+            budget: CapacityBudget::new(data_bytes),
             flight_budget: CapacityBudget::new(flights),
+            data_bytes,
             slots,
             max_entry,
             dense_limit: 0,
@@ -346,11 +377,9 @@ impl Cache {
         drop(busy);
         let _loading = Loading(flight);
         let mut metadata = None;
-        let overhead =
-            std::mem::size_of::<CachedBytes>() + std::mem::size_of::<CapacityBuffer>() + 80;
         for _ in 0..=self.slots {
             check()?;
-            if let Ok(reservation) = self.budget.reservation(overhead + key.len()) {
+            if let Ok(reservation) = self.budget.reservation(ENTRY_OVERHEAD + key.len()) {
                 metadata = Some(reservation);
                 break;
             }
@@ -379,7 +408,7 @@ impl Cache {
         };
         let mut name = String::new();
         name.try_reserve_exact(key.len())?;
-        metadata.resize(overhead + name.capacity())?;
+        metadata.resize(ENTRY_OVERHEAD + name.capacity())?;
         name.push_str(key);
         for end in (0..size).step_by(32 * 1024) {
             check()?;
@@ -462,6 +491,43 @@ mod tests {
         assert_eq!(fresh.unwrap()[0], 0);
         cache.invalidate_prefix("source:");
         assert_eq!(cache.allocated(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_admission_accounts_for_indexes_owners_and_table_capacity() {
+        let cache = Cache::dense(1 << 30);
+        let catalog = |pack, index| std::iter::repeat_n((pack, index), 129);
+        assert!(!cache.fits_catalog(catalog((769 << 20) / 129, 2048)));
+        assert!(cache.fits_catalog(catalog((750 << 20) / 129, (100 << 20) / 129)));
+        assert!(!cache.fits_catalog(catalog((750 << 20) / 129, (340 << 20) / 129)));
+        // Raw bytes and parsed offsets fit exactly, leaving no room for owners.
+        assert!(!cache.fits_catalog(catalog((750 << 20) / 129, (137 << 20) / 129)));
+        assert!(!cache.fits_catalog(catalog(u64::MAX, 1)));
+        assert!(!cache.fits_catalog(catalog(1, u64::MAX)));
+    }
+
+    #[test]
+    fn dense_catalog_keeps_both_parts_past_the_fixed_slot_boundary() -> Result<()> {
+        let cache = Cache::dense(8 << 20);
+        for count in [128, 129, 300] {
+            assert!(cache.fits_catalog(std::iter::repeat_n((2048, 2048), count)));
+            for pass in 0..2 {
+                for pack in 0..count {
+                    for part in ["index", "full"] {
+                        let key = format!("dense:{pack}:{part}");
+                        let data = cache.get_or_load(&key, 2048, |out| {
+                            assert_eq!(pass, 0, "unexpected refetch of {key}");
+                            out.fill(pack as u8);
+                            Ok(())
+                        })?;
+                        assert_eq!(data.unwrap()[0], pack as u8);
+                    }
+                }
+            }
+            cache.invalidate_prefix("dense:");
+            assert_eq!(cache.allocated(), 0);
+        }
         Ok(())
     }
 

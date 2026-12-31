@@ -1,10 +1,7 @@
 //! Continuous branch-head reconciliation. Counts select work, never authorize
 //! a cache read or publication. Every file reacquires its live SQL scope.
 use super::{
-    derive::{
-        Environment,
-        segments::{Parent, Parents},
-    },
+    derive::{Environment, segments::Parent},
     initial, setting,
 };
 use crate::blame::history_index::{Block, ROWS, Row, Store};
@@ -20,7 +17,6 @@ use crate::{
 };
 use git_rs_core::{CapacityBudget, Control, SnapshotSession};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     thread,
@@ -36,6 +32,71 @@ const MAX_EDGES: usize = 8_000_000;
 const SELECTION_BYTES: usize = 8 << 20;
 const RETAINED_BYTES: usize = 512 << 20;
 type Id = gix_hash::ObjectId;
+
+// Keep exact IDs and parent hints in small sorted pages. A per-commit
+// BTreeMap node estimate would evict even a path-free 4,194,304-commit
+// census at every rotation. Charge actual page capacity and directory keys.
+#[derive(Default)]
+pub(in crate::blame) struct Parents {
+    pages: BTreeMap<Id, Vec<(Id, Parent)>>,
+    slots: usize,
+    len: usize,
+}
+
+impl Parents {
+    fn cost(&self) -> usize {
+        self.pages.len() * 160 + self.slots * size_of::<(Id, Parent)>()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(in crate::blame) fn get(&self, id: &Id) -> Option<&Parent> {
+        let (_, page) = self.pages.range(..=*id).next_back()?;
+        let i = page.binary_search_by_key(id, |&(key, _)| key).ok()?;
+        Some(&page[i].1)
+    }
+
+    fn contains_key(&self, id: &Id) -> bool {
+        self.get(id).is_some()
+    }
+
+    // Only unseen commits are inserted. The first page covers the entire
+    // lower tail; subsequent pages start at their smallest ID.
+    fn insert(&mut self, id: Id, parent: Parent) {
+        const PAGE: usize = 128;
+        if self.pages.is_empty() {
+            self.pages.insert(Id::from([0; 20]), Vec::new());
+        }
+        let (_, page) = self.pages.range_mut(..=id).next_back().expect("first page");
+        let i = page.partition_point(|&(key, _)| key < id);
+        self.slots -= page.capacity();
+        if page.len() == page.capacity() {
+            page.reserve_exact(8);
+        }
+        page.insert(i, (id, parent));
+        self.len += 1;
+        if page.len() == PAGE {
+            let right = page.split_off(PAGE / 2);
+            page.shrink_to_fit();
+            self.slots += page.capacity() + right.capacity();
+            self.pages.insert(right[0].0, right);
+        } else {
+            self.slots += page.capacity();
+        }
+    }
+
+    fn extend(&mut self, delta: Self) {
+        if self.len == 0 {
+            *self = delta;
+            return;
+        }
+        for (id, parent) in delta.pages.into_values().flatten() {
+            self.insert(id, parent);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Counts {
@@ -307,10 +368,14 @@ impl Turn {
 struct Selection {
     tips: BTreeMap<Oid, BTreeSet<Vec<u8>>>,
     bytes: usize,
+    // Above the cross-sweep cache limit, keep just the current tip for
+    // this pass. Its storage still competes for the shared retention cap.
+    active: Option<(Oid, BTreeSet<Vec<u8>>, usize)>,
 }
 
 impl Selection {
     fn retain(&mut self, heads: &[Head]) {
+        self.active = None;
         let live: BTreeSet<_> = heads.iter().map(|h| h.tip).collect();
         self.tips.retain(|tip, paths| {
             if live.contains(tip) {
@@ -329,19 +394,21 @@ impl Selection {
         &mut self,
         tip: Oid,
         scan: impl FnOnce() -> Result<BTreeSet<Vec<u8>>>,
-    ) -> Result<Cow<'_, BTreeSet<Vec<u8>>>> {
+    ) -> Result<&BTreeSet<Vec<u8>>> {
         use std::collections::btree_map::Entry;
+        if self.active.as_ref().is_some_and(|a| a.0 == tip) {
+            return Ok(&self.active.as_ref().expect("active tip").1);
+        }
         match self.tips.entry(tip) {
-            Entry::Occupied(entry) => Ok(Cow::Borrowed(entry.into_mut())),
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let paths = scan()?;
                 let bytes = Self::cost(&paths);
                 if self.bytes + bytes > SELECTION_BYTES {
-                    // This is an optimization, never a limit on eligible work.
-                    return Ok(Cow::Owned(paths));
+                    return Ok(&self.active.insert((tip, paths, bytes)).1);
                 }
                 self.bytes += bytes;
-                Ok(Cow::Borrowed(entry.insert(paths)))
+                Ok(entry.insert(paths))
             }
         }
     }
@@ -438,6 +505,10 @@ fn census_room(
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The completed census moves straight into the caller; avoid boxing this transient result"
+)]
 enum Walk {
     Complete(Index),
     Recount,
@@ -674,11 +745,14 @@ fn pass(
     if let Some(duration) = limits.graph
         && let Some(head) = heads.first()
     {
-        if claim.is_none() || !Operation::new(5).enter(warm::single_repository)? {
+        let Some(claim) = claim else {
+            return Err(invalid("graph warm requires an exact repository binding"));
+        };
+        if !Operation::new(5).enter(warm::single_repository)? {
             return Err(invalid("graph warm requires an exact repository binding"));
         }
         if heads != index.heads {
-            graph::preload(env, head, limits, duration)?;
+            graph::preload(env, head, claim, limits, duration)?;
         }
     }
     if heads != index.heads {
@@ -761,7 +835,7 @@ fn pass(
             // Only a dedicated, single-repository queue owner can acquire
             // graph lanes. A selection does not confer any source authority.
             let selected = selected?;
-            let paths = cursor.remaining(number, prefix, &selected);
+            let paths = cursor.remaining(number, prefix, selected);
             let progress = graph::warm(
                 env,
                 head,
@@ -781,7 +855,7 @@ fn pass(
             cursor.failures += progress.failed;
         } else if let Ok(selected) = selected {
             // A selection is not evidence that a body is ready or still authorized.
-            let mut paths = cursor.remaining(number, prefix, &selected).peekable();
+            let mut paths = cursor.remaining(number, prefix, selected).peekable();
             while let Some(path) = paths.next() {
                 match initial::run_head(
                     env,
@@ -832,6 +906,7 @@ fn pass(
             cursor.resume = initial::Resume::default();
             cursor.failures += 1;
         }
+        index.selection.active = None;
         if let Some(&(number, i, _)) = order.peek()
             && turn.rotate()?
         {
@@ -859,9 +934,10 @@ fn pass(
 
 impl Index {
     fn cost(&self) -> usize {
-        512 + self.seen.len() * 128
+        512 + self.seen.cost()
             + self.counts.bytes
             + self.selection.bytes
+            + self.selection.active.as_ref().map_or(0, |a| a.2)
             + self.partial.as_ref().map_or(0, |p| {
                 p.delta.cost() + p.need.len() * 128 + p.pending.capacity() * size_of::<Id>()
             })
@@ -964,7 +1040,10 @@ impl Retained {
         )
     }
 
-    fn put(&mut self, repo: String, index: Index, paused: Option<Cursor>) {
+    fn put(&mut self, repo: String, mut index: Index, paused: Option<Cursor>) {
+        if paused.as_ref().is_none_or(|c| c.head.is_none()) {
+            index.selection.active = None;
+        }
         if let Some(mut cursor) = paused {
             if self.cursor_bytes + cursor.cost() > RETAINED_BYTES {
                 cursor.resume.evict();
@@ -972,18 +1051,46 @@ impl Retained {
             self.cursor_bytes += cursor.cost();
             self.cursors.insert(repo.clone(), cursor);
         }
-        let cost = index.cost();
+        let mut cost = index.cost();
+        if self.cursor_bytes + cost > RETAINED_BYTES
+            && let Some((_, _, bytes)) = index.selection.active.take()
+        {
+            // Prefer a tip rescan to replaying the entire census.
+            cost -= bytes;
+        }
         let retain = (!index.heads.is_empty() || index.partial.is_some())
             && self.cursor_bytes + cost <= RETAINED_BYTES;
         if retain {
             self.index_bytes += cost;
-        }
-        while self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
-            let (_, evicted) = self.indexes.pop_first().expect("charged retained index");
-            self.index_bytes -= evicted.cost();
-        }
-        if retain {
             self.indexes.insert(repo, index);
+        }
+        if self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
+            // A tip can be resolved again without replaying its history.
+            // Consider all active selections, not just this turn's tip.
+            for index in self.indexes.values_mut() {
+                if let Some((_, _, bytes)) = index.selection.active.take() {
+                    self.index_bytes -= bytes;
+                    if self.index_bytes + self.cursor_bytes <= RETAINED_BYTES {
+                        return;
+                    }
+                }
+            }
+            // Evict cross-sweep caches before interrupting an active walk.
+            // If even the paused walks cannot coexist, use stable victim
+            // order rather than evicting each other's frontier every turn.
+            let idle = self
+                .indexes
+                .extract_if(.., |repo, _| !self.cursors.contains_key(repo));
+            for (_, evicted) in idle {
+                self.index_bytes -= evicted.cost();
+                if self.index_bytes + self.cursor_bytes <= RETAINED_BYTES {
+                    return;
+                }
+            }
+            while self.index_bytes + self.cursor_bytes > RETAINED_BYTES {
+                let (_, evicted) = self.indexes.pop_first().expect("charged retained index");
+                self.index_bytes -= evicted.cost();
+            }
         }
     }
 }
@@ -1294,6 +1401,92 @@ mod tests {
     }
 
     #[test]
+    fn rotating_walks_keep_exact_parent_hints_without_revisiting_rows() {
+        let id = |n: u32| {
+            let mut raw = [0; 20];
+            raw[..4].copy_from_slice(&n.wrapping_mul(2654435761).to_be_bytes());
+            Id::from(raw)
+        };
+        let mut retained = Retained::default();
+        let mut visits = 0;
+        // Leave each repository 64 KiB for 1024 commits and its cursor.
+        // The old per-row weight would evict a peer in the third round.
+        for round in 1..=4 {
+            for repo in ["left", "right"] {
+                let (mut index, cursor, turn) = retained.take(repo);
+                assert!(turn.enabled);
+                let walk = index.partial.get_or_insert_with(|| {
+                    Box::new(Census {
+                        delta: Index {
+                            counts: Counts {
+                                bytes: RETAINED_BYTES / 2 - (64 << 10),
+                                ..Counts::default()
+                            },
+                            ..Index::default()
+                        },
+                        need: BTreeSet::new(),
+                        pending: Vec::new(),
+                        head: 0,
+                    })
+                });
+                let seen = &mut walk.delta.seen;
+                for n in seen.len() as u32..round * 256 {
+                    visits += 1;
+                    seen.insert(id(n), Parent::One(id(n + 1)));
+                }
+                retained.put(repo.into(), index, Some(cursor));
+                assert!(retained.cursor_bytes + retained.index_bytes <= RETAINED_BYTES);
+            }
+        }
+        assert_eq!(visits, 2048);
+        for repo in ["left", "right"] {
+            let (index, _, _) = retained.take(repo);
+            let mut seen = index.partial.unwrap().delta.seen;
+            let mut delta = Parents::default();
+            delta.insert(id(1024), Parent::Merge);
+            delta.insert(id(1025), Parent::Root);
+            seen.extend(delta);
+            for n in 0..1024 {
+                assert!(matches!(seen.get(&id(n)), Some(Parent::One(p)) if *p == id(n + 1)));
+            }
+            assert!(matches!(seen.get(&id(1024)), Some(Parent::Merge)));
+            assert!(matches!(seen.get(&id(1025)), Some(Parent::Root)));
+            assert!(!seen.contains_key(&id(1026)));
+        }
+        assert_eq!((retained.index_bytes, retained.cursor_bytes), (0, 0));
+    }
+
+    #[test]
+    fn competing_wide_tips_discard_selections_before_either_census() {
+        let mut retained = Retained::default();
+        for repo in ["left", "right"] {
+            let mut index = Index::default();
+            // Model the retained weights without allocating hundreds of MiB.
+            index.counts.bytes = 220 << 20;
+            index.selection.active = Some((Oid([1; 20]), BTreeSet::new(), 60 << 20));
+            index.partial = Some(Box::new(Census {
+                delta: Index::default(),
+                head: 0,
+                pending: Vec::new(),
+                need: BTreeSet::new(),
+            }));
+            let mut cursor = Cursor::default();
+            cursor.resume_at(0, b"main", Oid([1; 20]), b"next", false);
+            retained.put(repo.into(), index, Some(cursor));
+        }
+        assert!(retained.index_bytes + retained.cursor_bytes <= RETAINED_BYTES);
+        let mut active = 0;
+        for repo in ["left", "right"] {
+            let (index, cursor, _) = retained.take(repo);
+            assert_eq!(index.counts.bytes, 220 << 20);
+            assert_eq!(cursor.next.unwrap().boundary.path, b"next");
+            active += usize::from(index.selection.active.is_some());
+        }
+        assert_eq!(active, 1);
+        assert_eq!((retained.index_bytes, retained.cursor_bytes), (0, 0));
+    }
+
+    #[test]
     fn target_cursor_survives_index_eviction_and_includes_unfinished_path() {
         let paths = BTreeSet::from([b"first".to_vec(), b"long".to_vec(), b"next".to_vec()]);
         let mut cursor = Cursor {
@@ -1320,6 +1513,9 @@ mod tests {
             ..Index::default()
         };
         retained.put("long".into(), large_walk(), Some(cursor));
+        retained.put("idle".into(), large_walk(), None);
+        assert!(retained.indexes.contains_key("long"));
+        assert!(!retained.indexes.contains_key("idle"));
         retained.put("peer".into(), large_walk(), Some(Cursor::default()));
         let (evicted, cursor, _) = retained.take("long");
         assert!(evicted.partial.is_none());
@@ -1348,9 +1544,22 @@ mod tests {
             bytes: SELECTION_BYTES,
             ..Selection::default()
         };
-        for _ in 0..2 {
-            assert_eq!(*full.paths(tip, || Ok(paths.clone()))?, paths);
+        let mut cursor = Cursor::default();
+        let mut visited = Vec::new();
+        let mut scans = 0;
+        for _ in 0..paths.len() {
+            let selected = full.paths(tip, || {
+                scans += 1;
+                Ok(paths.clone())
+            })?;
+            let mut pending = cursor.remaining(0, false, selected);
+            visited.push(pending.next().unwrap().clone());
+            if let Some(next) = pending.next() {
+                cursor.resume_at(0, b"main", tip, next, false);
+            }
         }
+        assert!(visited.iter().eq(paths.iter()));
+        assert_eq!(scans, 1);
         assert!(full.tips.is_empty());
         Ok(())
     }

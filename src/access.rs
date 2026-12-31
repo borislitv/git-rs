@@ -4,7 +4,9 @@ use crate::{
     Result, auth, database, invalid,
     metadata::{sql, text},
     metrics::{self, Dependency, Metric},
+    process::{self, Operation},
     protocol::{hex, unhex},
+    receive_io::PollOutput,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -332,6 +334,19 @@ fn one(scope: Scope<'_>, change: Change) -> Result<Value> {
 
 /// Print exactly one JSON document on success. Batch edits use stdin only.
 pub fn run(args: &[String]) -> Result<()> {
+    if matches!(args.first().map(String::as_str), Some("list" | "explain")) {
+        let operation = Operation::current().unwrap_or_else(|| Operation::new(process::DEADLINE));
+        if let Some(sink) = PollOutput::stdout(operation.clone())? {
+            // The checkout and every pipe/socket write, including the final
+            // buffered tail after COMMIT, share one absolute deadline.
+            return operation.enter(|| {
+                let mut output = BufWriter::with_capacity(4096, sink);
+                run_with_io(args, std::io::empty(), &mut output)?;
+                output.flush()?;
+                Ok(())
+            });
+        }
+    }
     let mut output = BufWriter::new(std::io::stdout().lock());
     run_with_io(args, std::io::stdin().lock(), &mut output)?;
     output.flush()?;
@@ -339,6 +354,8 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 /// Trusted operator entry point with caller-provided patch and result streams.
+/// Snapshot rows are streamed while holding a checkout. Custom writers must
+/// not block indefinitely; use `run` for an exclusive stdout pipe or socket.
 pub fn run_with_io(args: &[String], input: impl Read, mut output: impl Write) -> Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let result = match args.as_slice() {

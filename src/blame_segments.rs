@@ -34,6 +34,7 @@ const REDUCE_HEADROOM: usize = 256 * MIB;
 const METADATA_WEIGHT: u64 = 1;
 const CHANGE_WEIGHT: u64 = 256;
 const MIN_ESTIMATED_EDGES: usize = 1024;
+const MAX_UNCHANGED_PROBE_EDGES: usize = 1024;
 const MAX_SIZE_SAMPLES: usize = 64;
 const SIZE_UNIT: u64 = 64 * 1024;
 
@@ -50,30 +51,122 @@ pub(in crate::blame) enum Parent {
     One(gix_hash::ObjectId),
     Merge,
 }
-pub(in crate::blame) type Parents = std::collections::BTreeMap<gix_hash::ObjectId, Parent>;
+pub(in crate::blame) use crate::blame::reconcile::Parents;
+
+// One path in one verified session. At a given depth the component and the
+// required entry kind are fixed. Cache only fully scanned, unambiguous edges;
+// a slot collision costs a fresh scan, never a different path's answer.
+struct PathPlan<'a, P> {
+    session: &'a SnapshotSession<P>,
+    path: &'a [u8],
+    previous: Option<(gix_hash::ObjectId, gix_hash::ObjectId)>,
+    edges: [Option<TreeEdge>; 128],
+}
+
+#[derive(Clone, Copy)]
+struct TreeEdge {
+    tree: gix_hash::ObjectId,
+    depth: usize,
+    next: gix_hash::ObjectId,
+}
+
+impl<'a, P: VerifiedObjectProvider> PathPlan<'a, P> {
+    fn new(session: &'a SnapshotSession<P>, path: &'a [u8]) -> Self {
+        Self {
+            session,
+            path,
+            previous: None,
+            edges: [None; 128],
+        }
+    }
+
+    fn blob(
+        &mut self,
+        root: gix_hash::ObjectId,
+        control: &Control,
+    ) -> Result<Option<gix_hash::ObjectId>> {
+        use gix_object::{Kind, TreeRefIter};
+
+        control.check()?;
+        if let Some((tree, blob)) = self.previous
+            && tree == root
+        {
+            return Ok(Some(blob));
+        }
+        let mut tree = root;
+        let mut parts = self.path.split(|&byte| byte == b'/').enumerate().peekable();
+        while let Some((depth, part)) = parts.next() {
+            control.check()?;
+            let slot = (usize::from(tree.as_bytes()[0]) + depth) % self.edges.len();
+            if let Some(edge) = self.edges[slot]
+                && edge.tree == tree
+                && edge.depth == depth
+            {
+                tree = edge.next;
+                continue;
+            }
+            let object = self
+                .session
+                .verified_object(&tree)?
+                .ok_or_else(|| invalid("missing segment tree"))?;
+            if object.header().kind != Kind::Tree {
+                return Err(invalid("segment tree has wrong object type"));
+            }
+            let mut found = None;
+            let mut entries = TreeRefIter::from_bytes(object.as_slice(), tree.kind());
+            loop {
+                let entry = entries.next_controlled(&|| {
+                    control
+                        .check()
+                        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
+                });
+                control.check()?;
+                let Some(entry) = entry? else { break };
+                let name: &[u8] = entry.filename.as_ref();
+                if name == part && found.replace((entry.oid.to_owned(), entry.mode)).is_some() {
+                    return Err(invalid("ambiguous segment tree path"));
+                }
+            }
+            let Some((next, mode)) = found else {
+                return Ok(None);
+            };
+            let eligible = if parts.peek().is_none() {
+                mode.is_blob()
+            } else {
+                mode.is_tree()
+            };
+            if !eligible {
+                return Ok(None);
+            }
+            self.edges[slot] = Some(TreeEdge { tree, depth, next });
+            tree = next;
+        }
+        self.previous = Some((root, tree));
+        Ok(Some(tree))
+    }
+}
 
 // Cheap scheduling proof only: use verified objects and the maintained
 // fallible parsers. The producer checks applicability again at each lane.
 fn linear_step<P: VerifiedObjectProvider>(
-    session: &SnapshotSession<P>,
-    request: BlameRequest<'_>,
+    plan: &mut PathPlan<'_, P>,
+    id: &gix_hash::oid,
     control: &Control,
     metadata_limit: usize,
 ) -> Result<Option<LinearStep>> {
-    use gix_object::{CommitRefIter, Kind, TreeRefIter, commit::ref_iter::Token};
+    use gix_object::{CommitRefIter, Kind, commit::ref_iter::Token};
 
-    let commit = session
-        .verified_object(request.commit)?
+    let commit = plan
+        .session
+        .verified_object(id)?
         .ok_or_else(|| invalid("missing segment commit"))?;
     if commit.header().kind != Kind::Commit {
         return Err(invalid("segment commit has wrong object type"));
     }
     let bytes = commit.as_slice();
-    let mut tokens = CommitRefIter::from_bytes(
-        &bytes[..bytes.len().min(metadata_limit)],
-        request.commit.kind(),
-    );
-    let Some(Ok(Token::Tree { id: mut tree })) = tokens.next() else {
+    let mut tokens =
+        CommitRefIter::from_bytes(&bytes[..bytes.len().min(metadata_limit)], id.kind());
+    let Some(Ok(Token::Tree { id: tree })) = tokens.next() else {
         return Err(invalid("invalid segment commit tree"));
     };
     let mut parent = None;
@@ -90,36 +183,9 @@ fn linear_step<P: VerifiedObjectProvider>(
         }
     }
     drop(commit);
-    let mut parts = request.path.split(|&byte| byte == b'/').peekable();
-    while let Some(part) = parts.next() {
-        control.check()?;
-        let object = session
-            .verified_object(&tree)?
-            .ok_or_else(|| invalid("missing segment tree"))?;
-        if object.header().kind != Kind::Tree {
-            return Err(invalid("segment tree has wrong object type"));
-        }
-        let mut found = None;
-        for entry in TreeRefIter::from_bytes(object.as_slice(), tree.kind()) {
-            control.check()?;
-            let entry = entry?;
-            let name: &[u8] = entry.filename.as_ref();
-            if name == part && found.replace((entry.oid.to_owned(), entry.mode)).is_some() {
-                return Err(invalid("ambiguous segment tree path"));
-            }
-        }
-        let Some((id, mode)) = found else {
-            return Ok(None);
-        };
-        if parts.peek().is_none() {
-            return Ok(mode.is_blob().then_some(LinearStep { blob: id, parent }));
-        }
-        if !mode.is_tree() {
-            return Ok(None);
-        }
-        tree = id;
-    }
-    Ok(None)
+    Ok(plan
+        .blob(tree, control)?
+        .map(|blob| LinearStep { blob, parent }))
 }
 
 /// Scheduler-only window. The summary producer independently validates the
@@ -133,6 +199,7 @@ pub(in crate::blame) fn warm_window<P: VerifiedObjectProvider>(
     parents: Option<&Parents>,
 ) -> Result<Option<(Option<CoreEndpoint>, usize)>> {
     let mut cursor = request.commit.to_owned();
+    let mut plan = PathPlan::new(session, request.path);
     for traversed in 0..=edges {
         control.check()?;
         if traversed > 0
@@ -148,16 +215,7 @@ pub(in crate::blame) fn warm_window<P: VerifiedObjectProvider>(
                 Parent::Root => {}
             }
         }
-        let Some(step) = linear_step(
-            session,
-            BlameRequest {
-                commit: &cursor,
-                path: request.path,
-            },
-            control,
-            metadata_limit,
-        )?
-        else {
+        let Some(step) = linear_step(&mut plan, &cursor, control, metadata_limit)? else {
             return Ok(None);
         };
         if step.parent.is_none() {
@@ -266,18 +324,15 @@ fn scan<P: VerifiedObjectProvider>(
     let mut cursor = request.commit.to_owned();
     let mut weight = 0u64;
     let mut changes = 0;
+    let mut plan = PathPlan::new(session, request.path);
     for _ in 0..ceiling {
         control.check()?;
-        let Some(step) = linear_step(
-            session,
-            BlameRequest {
-                commit: &cursor,
-                path: request.path,
-            },
-            control,
-            metadata_limit,
-        )?
-        else {
+        // Don't walk an entire metadata-only history just to decline lanes.
+        // This is a scheduling miss, not proof of a root or a complete result.
+        if changes == 0 && stats.scanned_edges >= MAX_UNCHANGED_PROBE_EDGES {
+            return Ok(None);
+        }
+        let Some(step) = linear_step(&mut plan, &cursor, control, metadata_limit)? else {
             // A merge or absent path, including after a good prefix, is not
             // a terminal root. Let the ordinary backend follow the history.
             return Ok(None);
@@ -560,12 +615,14 @@ fn cold_inner(
     point_charge.resize(points.capacity() * size_of::<Point>())?;
     let started = Instant::now();
     let scanned = (|| {
-        let provider = crate::repository::blame_source::LazySnapshot::new(
+        let provider = crate::repository::blame_source::LazySnapshot::open(
             source.clone(),
             env.store.clone(),
             env.files.clone(),
             budget.clone(),
             limits,
+            env.resources,
+            false,
             control,
         )?
         .with_observer(env.observer.clone());
@@ -715,4 +772,84 @@ pub(in crate::blame) fn report_verification(
         counts.journal_records,
         counts.journal_mismatches,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blame::derive::tests::Objects;
+    use gix_object::Kind;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn unchanged_history_reads_wide_tree_once_per_plan_and_declines_long_probe() -> Result<()> {
+        let mut objects = Objects::new();
+        let blob = objects.insert(Kind::Blob, b"one\n".to_vec());
+        let mut tree = Vec::new();
+        for n in 0..4096 {
+            tree.extend_from_slice(format!("100644 {n:0240}\0").as_bytes());
+            tree.extend_from_slice(blob.as_bytes());
+        }
+        tree.extend_from_slice(b"100644 file\0");
+        tree.extend_from_slice(blob.as_bytes());
+        let tree = objects.insert(Kind::Tree, tree);
+        let mut tip = objects.commit(tree, None);
+        for _ in 0..MAX_UNCHANGED_PROBE_EDGES {
+            tip = objects.commit(tree, Some(tip));
+        }
+        let reads = objects.tree_reads.clone();
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let session = objects.open(&control, &CapacityBudget::new(16 << 20))?;
+        let request = BlameRequest {
+            commit: &tip,
+            path: b"file",
+        };
+        let mut points = Vec::new();
+        let mut stats = SegmentStatistics::default();
+        assert_eq!(
+            scan(
+                &session,
+                request,
+                &control,
+                65536,
+                MAX_UNCHANGED_PROBE_EDGES + 1,
+                &mut points,
+                &mut stats,
+            )?,
+            None
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(points.iter().all(|point| point.blob == blob));
+        let (end, edges) = warm_window(&session, request, &control, 65536, 16, None)?.unwrap();
+        assert_eq!(edges, 16);
+        assert_eq!(end.unwrap().blob, blob);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tree_reused_at_another_depth_resolves_the_remaining_path() -> Result<()> {
+        let mut objects = Objects::new();
+        let first = objects.insert(Kind::Blob, b"first\n".to_vec());
+        let second = objects.insert(Kind::Blob, b"second\n".to_vec());
+        let file =
+            |blob: gix_hash::ObjectId| [b"100644 file\0".as_slice(), blob.as_bytes()].concat();
+        let dir = |tree: gix_hash::ObjectId| [b"40000 dir\0".as_slice(), tree.as_bytes()].concat();
+        let leaf = objects.insert(Kind::Tree, file(second));
+        let shared = objects.insert(Kind::Tree, [dir(leaf), file(first)].concat());
+        let root = objects.insert(Kind::Tree, dir(shared));
+        let duplicate = objects.insert(Kind::Tree, [file(first), file(second)].concat());
+        let control = Control::new(Instant::now() + Duration::from_secs(5));
+        let session = objects.open(&control, &CapacityBudget::new(1 << 20))?;
+        let mut plan = PathPlan::new(&session, b"dir/file");
+        assert_eq!(plan.blob(root, &control)?, Some(first));
+        assert_eq!(plan.blob(shared, &control)?, Some(second));
+        assert_eq!(plan.blob(root, &control)?, Some(first));
+        let mut flat = PathPlan::new(&session, b"file");
+        assert_eq!(flat.blob(shared, &control)?, Some(first));
+        assert!(flat.blob(duplicate, &control).is_err());
+        control.cancel();
+        assert!(plan.blob(root, &control).is_err());
+        Ok(())
+    }
 }

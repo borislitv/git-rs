@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,7 @@ fn commit(tree: ObjectId, parents: &[ObjectId], time: u64) -> Physical {
 struct Source {
     identity: SnapshotIdentity,
     objects: BTreeMap<ObjectId, Physical>,
+    lookups: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -74,6 +75,7 @@ impl VerifiedObjectProvider for Source {
         &self.identity
     }
     fn header(&self, id: &oid, _: &Control) -> Result<Option<Header>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         Ok(self.objects.get(id).map(|value| Header {
             kind: value.kind,
             size: value.bytes.len() as u64,
@@ -87,6 +89,7 @@ impl VerifiedObjectProvider for Source {
         _: ReadLimits,
     ) -> Result<Option<Object>> {
         control.check()?;
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         self.objects
             .get(id)
             .map(|value| copied(value, budget))
@@ -161,6 +164,7 @@ fn command_bytes(commands: &[(ObjectId, ObjectId, &[u8])], capabilities: &[u8]) 
 
 struct Fixture {
     budget: CapacityBudget,
+    lookups: Arc<AtomicUsize>,
     control: Control,
     dropped: Arc<AtomicBool>,
 }
@@ -169,6 +173,7 @@ impl Fixture {
     fn new() -> Self {
         Self {
             budget: CapacityBudget::new(32 * 1024 * 1024),
+            lookups: Arc::new(AtomicUsize::new(0)),
             control: Control::new(Instant::now() + Duration::from_secs(10)),
             dropped: Arc::new(AtomicBool::new(false)),
         }
@@ -203,6 +208,7 @@ impl Fixture {
         let identity = Self::identity();
         let source = Source {
             identity: identity.clone(),
+            lookups: self.lookups.clone(),
             objects: objects
                 .iter()
                 .cloned()
@@ -254,6 +260,97 @@ fn an_existing_tag_target_needs_one_verified_read_and_still_checks_type() {
         let result = session.run(batch, &Refs(BTreeMap::new()), &mut f.incoming(&[]));
         assert_eq!(result.is_ok(), valid);
     }
+    assert_eq!(f.budget.used(), 0);
+}
+
+#[test]
+fn blob_aliases_share_a_typed_read_without_spending_prior_graph_slots() {
+    let blob = physical(Kind::Blob, vec![b'x'; 4096]);
+    let mut bytes = Vec::new();
+    for i in 0..64 {
+        bytes.extend_from_slice(format!("100644 alias-{i:02}\0").as_bytes());
+        bytes.extend_from_slice(blob.id.as_slice());
+    }
+    let tree = physical(Kind::Tree, bytes);
+    let history = ClosedHistory {
+        identity: Fixture::identity(),
+        closed: BTreeSet::from([blob.id]),
+    };
+    let objects = [tree, blob];
+    let [tree, blob] = &objects;
+    for (proven, incoming) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Fixture::new();
+        let incoming = if incoming { &objects[1..] } else { &[] };
+        let blob_bytes = (1 + incoming.len()) * blob.bytes.len();
+        let result = f
+            .session_with_read_limits(
+                &objects,
+                ReceiveLimits {
+                    max_object_reads: 2 + incoming.len(),
+                    max_decoded_bytes: (tree.bytes.len() + blob_bytes) as u64,
+                    ..ReceiveLimits::default()
+                },
+                ReadLimits {
+                    max_graph_objects: if proven { 1 } else { 2 },
+                    ..ReadLimits::default()
+                },
+            )
+            .run_with_prior_closure(
+                f.batch(&command_bytes(
+                    &[
+                        (zero(), tree.id, b"refs/tags/tree"),
+                        (zero(), blob.id, b"refs/tags/blob"),
+                    ],
+                    b"",
+                )),
+                &Refs(BTreeMap::new()),
+                &mut f.incoming(incoming),
+                proven.then_some(&history as &dyn PriorClosure),
+            )
+            .unwrap();
+        assert_eq!(f.lookups.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            result.into_target_proofs().unwrap().warning_free(),
+            [true; 2]
+        );
+        assert_eq!(f.budget.used(), 0);
+    }
+}
+
+#[test]
+fn prior_blob_alias_cannot_satisfy_a_directory_edge() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, []);
+    let mut bytes = b"40000 directory\0".to_vec();
+    bytes.extend_from_slice(blob.id.as_slice());
+    let tree = physical(Kind::Tree, bytes);
+    let history = ClosedHistory {
+        identity: Fixture::identity(),
+        closed: BTreeSet::from([blob.id]),
+    };
+    let batch = f.batch(&command_bytes(
+        &[
+            (zero(), blob.id, b"refs/tags/blob"),
+            (zero(), tree.id, b"refs/tags/tree"),
+        ],
+        b"",
+    ));
+    let error = f
+        .session(&[blob, tree], ReceiveLimits::default())
+        .run_with_prior_closure(
+            batch,
+            &Refs(BTreeMap::new()),
+            &mut f.incoming(&[]),
+            Some(&history),
+        )
+        .err()
+        .expect("a proven blob is not a tree");
+    assert!(
+        error
+            .to_string()
+            .contains("receive graph edge type mismatch")
+    );
+    assert_eq!(f.lookups.load(Ordering::Relaxed), 2);
     assert_eq!(f.budget.used(), 0);
 }
 
@@ -519,6 +616,51 @@ fn gitmodules_tree(blob: ObjectId, name: &[u8]) -> Physical {
 }
 
 #[test]
+fn prior_blob_aliases_validate_gitmodules_once_but_warn_each_naming_tree() {
+    let f = Fixture::new();
+    let blob = physical(Kind::Blob, b"[submodule \"x\"\npath = sub\n".to_vec());
+    let tree = gitmodules_tree(blob.id, b".gitmodules");
+    let other = gitmodules_tree(blob.id, b".GITMODULES");
+    let regular = gitmodules_tree(blob.id, b"regular");
+    let history = ClosedHistory {
+        identity: Fixture::identity(),
+        closed: BTreeSet::from([blob.id]),
+    };
+    let batch = f.batch(&command_bytes(
+        &[
+            (zero(), blob.id, b"refs/tags/raw"),
+            (zero(), tree.id, b"refs/tags/config"),
+            (zero(), regular.id, b"refs/tags/regular"),
+            (zero(), other.id, b"refs/tags/other"),
+        ],
+        b"",
+    ));
+    let result = f
+        .session(
+            &[blob, tree, other, regular],
+            ReceiveLimits {
+                max_object_reads: 5,
+                ..ReceiveLimits::default()
+            },
+        )
+        .run_with_prior_closure(
+            batch,
+            &Refs(BTreeMap::new()),
+            &mut f.incoming(&[]),
+            Some(&history),
+        )
+        .unwrap();
+    assert_eq!(f.lookups.load(Ordering::Relaxed), 5);
+    assert_eq!(result.warnings().len(), 1);
+    assert_eq!(result.warnings()[0].kind, WarningKind::GitmodulesParse);
+    assert_eq!(
+        result.into_target_proofs().unwrap().warning_free(),
+        [true, false, true, false]
+    );
+    assert_eq!(f.budget.used(), 0);
+}
+
+#[test]
 fn gitmodules_config_policy_checks_all_values_and_preserves_historical_warnings() {
     let mut mismatches = Vec::new();
     for (label, bytes, accepted, warning) in gitmodules_cases() {
@@ -747,6 +889,92 @@ fn command_count_byte_and_capacity_limits_are_checked_before_returning_a_batch()
         0,
         "admit the maintained reader before reading input"
     );
+}
+
+#[test]
+fn aliases_and_distinct_old_tips_share_one_ancestry_walk_across_prior_history() {
+    let f = Fixture::new();
+    let tree = physical(Kind::Tree, []);
+    let root = commit(tree.id, &[], 1);
+    let middle = commit(tree.id, &[root.id], 2);
+    let tip = commit(tree.id, &[middle.id], 3);
+    let unrelated = commit(tree.id, &[], 4);
+    let history = ClosedHistory {
+        identity: Fixture::identity(),
+        closed: BTreeSet::from([middle.id]),
+    };
+    let commands: &[(ObjectId, ObjectId, &[u8])] = &[
+        (root.id, tip.id, b"refs/heads/a"),
+        (unrelated.id, tip.id, b"refs/heads/other"),
+        (middle.id, tip.id, b"refs/heads/near"),
+        (root.id, tip.id, b"refs/heads/b"),
+        (root.id, tip.id, b"refs/tags/release"),
+        (root.id, tip.id, b"refs/notes/commits"),
+        (unrelated.id, tip.id, b"refs/heads/also-other"),
+    ];
+    let refs = Refs(
+        commands
+            .iter()
+            .map(|(old, _, name)| (name.to_vec(), *old))
+            .collect(),
+    );
+    // Closure: tip, middle and tree. Old targets: root and unrelated.
+    // One exhaustive walk (because of unrelated): tip, middle and root.
+    let result = f
+        .session_with_read_limits(
+            &[tree, root, middle, tip, unrelated],
+            ReceiveLimits {
+                max_object_reads: 8,
+                ..ReceiveLimits::default()
+            },
+            ReadLimits {
+                max_graph_edges: 7,
+                max_graph_objects: 3,
+                ..ReadLimits::default()
+            },
+        )
+        .run_with_prior_closure(
+            f.batch(&command_bytes(commands, b"atomic")),
+            &refs,
+            &mut f.incoming(&[]),
+            Some(&history),
+        )
+        .unwrap();
+    assert_eq!(
+        result.fast_forward(),
+        [true, false, true, true, false, true, false]
+    );
+    assert!(f.lookups.load(Ordering::Relaxed) <= 8);
+    drop(result);
+    assert_eq!(f.budget.used(), 0);
+}
+
+#[test]
+fn non_commit_notes_endpoint_does_not_authorize_an_identical_branch_update() {
+    let f = Fixture::new();
+    let tree = physical(Kind::Tree, []);
+    let tip = commit(tree.id, &[], 1);
+    let commands: &[(ObjectId, ObjectId, &[u8])] = &[
+        (tree.id, tip.id, b"refs/notes/commits"),
+        (tree.id, tip.id, b"refs/heads/main"),
+    ];
+    let refs = Refs(
+        commands
+            .iter()
+            .map(|(old, _, name)| (name.to_vec(), *old))
+            .collect(),
+    );
+    let error = f
+        .session(&[tree, tip], ReceiveLimits::default())
+        .run(
+            f.batch(&command_bytes(commands, b"atomic")),
+            &refs,
+            &mut f.incoming(&[]),
+        )
+        .err()
+        .expect("branches require physical commit endpoints");
+    assert!(error.to_string().contains("old branch target"));
+    assert_eq!(f.budget.used(), 0);
 }
 
 #[test]

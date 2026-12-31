@@ -4,7 +4,9 @@ use crate::{
     derived_cache::{ArtifactKey, CacheConfig},
     invalid,
 };
-use git_rs_core::{CapacityBudget, CapacityBuffer, CapacityReservation, Control};
+use git_rs_core::{
+    CapacityBudget, CapacityBuffer, CapacityReservation, Control, objects::VerifiedObject,
+};
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use openssl::{
@@ -12,7 +14,10 @@ use openssl::{
     pkey::{PKey, Private},
     sign::Signer,
 };
-use std::{fs, io::Read, mem::size_of, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::hash_map::RandomState, fs, hash::BuildHasher, io::Read, mem::size_of,
+    os::unix::fs::MetadataExt, path::Path,
+};
 
 pub(super) const WORK_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const UNIT_BYTES: usize = 4 * 1024 * 1024;
@@ -350,12 +355,138 @@ struct Record {
     key: UnitKey,
     bytes: CapacityBuffer,
     imported: bool,
-    used: bool,
 }
+
+// Fixed slots: bucket heads and collision links never resize or accumulate
+// tombstones. Vacant slots reuse their collision link for the free list.
+const NONE: u16 = RECORDS as u16;
+const _: () = assert!(RECORDS <= 64 * 64);
+const VICTIM: usize = 0;
+const EXPORT: usize = 1;
+
+#[derive(Clone, Copy)]
+struct Links {
+    prev: u16,
+    next: u16,
+}
+struct Slot {
+    head: u16,
+    next: u16,
+    links: [Links; 2],
+}
+
+// A local record participates in two distinct orders: FIFO within its
+// eviction class and wire order across both classes. Replacement unlinks
+// arbitrary slots from both, without moving any surviving record.
+struct Queue<const ORDER: usize> {
+    first: u16,
+    last: u16,
+    len: usize,
+}
+impl<const ORDER: usize> Queue<ORDER> {
+    fn new() -> Self {
+        Self {
+            first: NONE,
+            last: NONE,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, slots: &mut [Slot], id: u16) {
+        slots[id as usize].links[ORDER] = Links {
+            prev: self.last,
+            next: NONE,
+        };
+        if self.last == NONE {
+            self.first = id;
+        } else {
+            slots[self.last as usize].links[ORDER].next = id;
+        }
+        self.last = id;
+        self.len += 1;
+    }
+
+    fn remove(&mut self, slots: &mut [Slot], id: u16) {
+        let Links { prev, next } = slots[id as usize].links[ORDER];
+        if prev == NONE {
+            self.first = next;
+        } else {
+            slots[prev as usize].links[ORDER].next = next;
+        }
+        if next == NONE {
+            self.last = prev;
+        } else {
+            slots[next as usize].links[ORDER].prev = prev;
+        }
+        self.len -= 1;
+    }
+}
+
+struct Victims {
+    mappings: Queue<VICTIM>,
+    imports: Queue<VICTIM>,
+    objects: Queue<VICTIM>,
+    // Import fills consecutive slots once, before any local insertions.
+    // First use unlocks an object in *import*, not access, order. The
+    // summary selects the oldest non-empty word without scanning imports.
+    used: [u64; RECORDS.div_ceil(64)],
+    nonempty: u64,
+}
+impl Victims {
+    fn queue(&mut self, record: &Record) -> &mut Queue<VICTIM> {
+        if matches!(record.key, UnitKey::Mapping { .. }) {
+            &mut self.mappings
+        } else if record.imported {
+            &mut self.imports
+        } else {
+            &mut self.objects
+        }
+    }
+
+    fn mark_used(&mut self, id: u16) {
+        let word = id as usize / 64;
+        self.used[word] |= 1 << (id % 64);
+        self.nonempty |= 1 << word;
+    }
+
+    fn remove(&mut self, slots: &mut [Slot], id: u16, record: &Record) {
+        self.queue(record).remove(slots, id);
+        if record.imported && matches!(record.key, UnitKey::Object { .. }) {
+            let word = id as usize / 64;
+            self.used[word] &= !(1 << (id % 64));
+            if self.used[word] == 0 {
+                self.nonempty &= !(1 << word);
+            }
+        }
+    }
+
+    fn oldest(&self, mapping: bool) -> u16 {
+        if mapping && self.mappings.len >= MAX_MAPPINGS {
+            self.mappings.first
+        } else if self.nonempty != 0 {
+            let word = self.nonempty.trailing_zeros() as usize;
+            (word * 64 + self.used[word].trailing_zeros() as usize) as u16
+        } else if !mapping || self.objects.first != NONE {
+            // Metadata alone cannot evict unused imports or mappings.
+            self.objects.first
+        } else if self.imports.first != NONE {
+            self.imports.first
+        } else {
+            self.mappings.first
+        }
+    }
+}
+
 /// Complete typed records only. Metadata/backings share the derivation budget.
 /// Field ordering frees every record backing before refunding metadata capacity.
 pub(crate) struct BatchSnapshot {
-    records: Vec<Record>,
+    records: Vec<Option<Record>>,
+    slots: Vec<Slot>,
+    hash: RandomState,
+    free: u16,
+    victims: Victims,
+    local: Queue<EXPORT>,
+    local_mappings: usize,
     _metadata: CapacityReservation,
     budget: CapacityBudget,
     occupied: usize,
@@ -369,12 +500,43 @@ pub(crate) struct BatchSnapshot {
 }
 impl BatchSnapshot {
     pub fn new(budget: CapacityBudget) -> Result<Self> {
-        let mut charge = budget.reservation(RECORDS * size_of::<Record>())?;
+        let mut charge = budget.reservation(
+            size_of::<Self>() + RECORDS * (size_of::<Option<Record>>() + size_of::<Slot>()),
+        )?;
         let mut records = Vec::new();
+        let mut slots = Vec::new();
         records.try_reserve_exact(RECORDS)?;
-        charge.resize(records.capacity() * size_of::<Record>())?;
+        slots.try_reserve_exact(RECORDS)?;
+        charge.resize(
+            size_of::<Self>()
+                + records.capacity() * size_of::<Option<Record>>()
+                + slots.capacity() * size_of::<Slot>(),
+        )?;
+        // Initialize only the small index. Materialize record slots on demand.
+        for id in 0..NONE {
+            slots.push(Slot {
+                head: NONE,
+                next: id + 1,
+                links: [Links {
+                    prev: NONE,
+                    next: NONE,
+                }; 2],
+            });
+        }
         Ok(Self {
             records,
+            slots,
+            hash: RandomState::new(),
+            free: 0,
+            victims: Victims {
+                mappings: Queue::new(),
+                imports: Queue::new(),
+                objects: Queue::new(),
+                used: [0; RECORDS.div_ceil(64)],
+                nonempty: 0,
+            },
+            local: Queue::new(),
+            local_mappings: 0,
             _metadata: charge,
             budget,
             occupied: HEADER + TRAILER,
@@ -389,19 +551,40 @@ impl BatchSnapshot {
     pub fn budget(&self) -> &CapacityBudget {
         &self.budget
     }
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.records.len()
+    fn len(&self) -> usize {
+        self.victims.objects.len + self.victims.imports.len + self.mapping_count()
     }
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.len() == 0
     }
     pub fn mapping_count(&self) -> usize {
-        self.records
-            .iter()
-            .filter(|r| matches!(r.key, UnitKey::Mapping { .. }))
-            .count()
+        self.victims.mappings.len
     }
+
+    fn bucket(&self, key: &UnitKey) -> usize {
+        let hash = match key {
+            UnitKey::Object { oid, kind } => self.hash.hash_one((oid.as_bytes(), kind_tag(*kind))),
+            UnitKey::Mapping { .. } => self.hash.hash_one(key.wire()),
+        };
+        hash as usize % RECORDS
+    }
+
+    fn record(&self, id: u16) -> &Record {
+        self.records[id as usize].as_ref().expect("occupied slot")
+    }
+
+    fn find(&self, key: &UnitKey) -> (usize, Option<u16>) {
+        let bucket = self.bucket(key);
+        let mut id = self.slots[bucket].head;
+        while id != NONE {
+            if &self.record(id).key == key {
+                return (bucket, Some(id));
+            }
+            id = self.slots[id as usize].next;
+        }
+        (bucket, None)
+    }
+
     pub fn load(
         &mut self,
         key: UnitKey,
@@ -409,9 +592,10 @@ impl BatchSnapshot {
         control: &Control,
     ) -> Result<Option<usize>> {
         control.check()?;
-        let Some(record) = self.records.iter_mut().find(|record| record.key == key) else {
+        let (_, Some(id)) = self.find(&key) else {
             return Ok(None);
         };
+        let record = self.record(id);
         if record.bytes.as_slice().len() > into.len() {
             return Ok(None);
         }
@@ -421,9 +605,12 @@ impl BatchSnapshot {
             control,
         )?;
         let length = record.bytes.as_slice().len();
-        record.used = true;
-        if record.imported && matches!(key, UnitKey::Mapping { .. }) {
-            self.imported_mapping_loads = self.imported_mapping_loads.saturating_add(1);
+        if record.imported {
+            if matches!(key, UnitKey::Mapping { .. }) {
+                self.imported_mapping_loads = self.imported_mapping_loads.saturating_add(1);
+            } else {
+                self.victims.mark_used(id);
+            }
         }
         Ok(Some(length))
     }
@@ -435,9 +622,10 @@ impl BatchSnapshot {
     ) -> Result<Option<git_rs_core::Object>> {
         control.check()?;
         let key = UnitKey::Object { oid, kind };
-        let Some(record) = self.records.iter_mut().find(|record| record.key == key) else {
+        let (_, Some(id)) = self.find(&key) else {
             return Ok(None);
         };
+        let record = self.record(id);
         let bytes = record.bytes.as_slice();
         let mut data = match self.budget.buffer(bytes.len()) {
             Ok(data) => data,
@@ -448,11 +636,11 @@ impl BatchSnapshot {
         };
         data.resize_controlled(bytes.len(), 0, control)?;
         copy(data.as_mut_slice(), bytes, control)?;
-        self.objects_reused = self.objects_reused.saturating_add(1);
         if record.imported {
+            self.victims.mark_used(id);
             self.imported_objects_reused = self.imported_objects_reused.saturating_add(1);
         }
-        record.used = true;
+        self.objects_reused = self.objects_reused.saturating_add(1);
         Ok(Some(git_rs_core::Object { kind, data }))
     }
     /// Optional storage policy: oversized units or full optional budget are skips.
@@ -470,48 +658,53 @@ impl BatchSnapshot {
         if let UnitKey::Object { oid, kind } = key {
             verify_object(oid, kind, bytes, control)?;
         }
-        if let Some(index) = self.records.iter().position(|r| r.key == key) {
-            if self.records[index].bytes.as_slice() == bytes {
+        self.store(key, bytes, control)
+    }
+
+    // Only the opaque immutable core witness binds kind, id and bytes together.
+    // Copy, never retain a decoder pin. Mutable inserts and frame import still
+    // verify the physical hash independently; replay seals a fresh owned copy.
+    pub(crate) fn insert_verified(
+        &mut self,
+        requested: &gix_hash::oid,
+        object: &VerifiedObject,
+        control: &Control,
+    ) -> Result<bool> {
+        control.check()?;
+        if object.id() != requested {
+            return Err(invalid("reusable physical object OID mismatch"));
+        }
+        let bytes = object.as_slice();
+        if bytes.len() > OBJECT_BYTES {
+            return Ok(false);
+        }
+        let key = UnitKey::Object {
+            oid: requested.to_owned(),
+            kind: object.header().kind,
+        };
+        self.store(key, bytes, control)
+    }
+
+    fn store(&mut self, key: UnitKey, bytes: &[u8], control: &Control) -> Result<bool> {
+        let (bucket, existing) = self.find(&key);
+        if let Some(id) = existing {
+            if self.record(id).bytes.as_slice() == bytes {
+                control.check()?;
                 return Ok(false);
             }
-            self.evict(index);
+            self.evict(id, bucket);
         }
-        while self.records.len() >= RECORDS
+        let mapping = matches!(key, UnitKey::Mapping { .. });
+        while self.free == NONE
             || self.occupied + RECORD_HEADER + bytes.len() > WORK_BYTES
-            || (matches!(key, UnitKey::Mapping { .. }) && self.mapping_count() >= MAX_MAPPINGS)
+            || (mapping && self.mapping_count() >= MAX_MAPPINGS)
         {
-            // Graph/source metadata is streamed again before the mapping seam.
-            // It must not evict imported mappings before their first use.
-            let mapping = matches!(key, UnitKey::Mapping { .. });
-            let victim = if mapping && self.mapping_count() >= MAX_MAPPINGS {
-                self.records
-                    .iter()
-                    .position(|r| matches!(r.key, UnitKey::Mapping { .. }))
-            } else {
-                self.records
-                    .iter()
-                    .position(|r| {
-                        matches!(r.key, UnitKey::Object { .. }) && (!r.imported || r.used)
-                    })
-                    .or_else(|| {
-                        if mapping {
-                            self.records
-                                .iter()
-                                .position(|r| matches!(r.key, UnitKey::Object { .. }))
-                        } else {
-                            None
-                        }
-                    })
-                    .or(if mapping && !self.records.is_empty() {
-                        Some(0)
-                    } else {
-                        None
-                    })
-            };
-            let Some(victim) = victim else {
+            control.check()?;
+            let victim = self.victims.oldest(mapping);
+            if victim == NONE {
                 return Ok(false);
-            };
-            self.evict(victim);
+            }
+            self.evict(victim, self.bucket(&self.record(victim).key));
         }
         let mut stored = match self.budget.buffer(bytes.len()) {
             Ok(stored) => stored,
@@ -525,39 +718,81 @@ impl BatchSnapshot {
         }
         stored.resize_controlled(bytes.len(), 0, control)?;
         copy(stored.as_mut_slice(), bytes, control)?;
-        self.occupied += RECORD_HEADER + stored.capacity();
-        self.records.push(Record {
-            key,
-            bytes: stored,
-            imported: false,
-            used: false,
-        });
-        if matches!(key, UnitKey::Mapping { .. }) {
+        self.install(
+            bucket,
+            Record {
+                key,
+                bytes: stored,
+                imported: false,
+            },
+        );
+        if mapping {
             self.mappings_inserted = self.mappings_inserted.saturating_add(1);
         }
         self.revision = self.revision.saturating_add(1);
         Ok(true)
     }
-    fn evict(&mut self, index: usize) {
-        let record = self.records.remove(index);
+
+    fn install(&mut self, bucket: usize, record: Record) {
+        let id = self.free;
+        let index = id as usize;
+        self.free = self.slots[index].next;
+        self.slots[index].next = self.slots[bucket].head;
+        self.slots[bucket].head = id;
+        self.victims.queue(&record).push(&mut self.slots, id);
+        if !record.imported {
+            self.local.push(&mut self.slots, id);
+            self.local_mappings += usize::from(matches!(record.key, UnitKey::Mapping { .. }));
+        }
+        self.occupied += RECORD_HEADER + record.bytes.capacity();
+        if index == self.records.len() {
+            self.records.push(Some(record));
+        } else {
+            self.records[index] = Some(record);
+        }
+    }
+
+    fn evict(&mut self, id: u16, bucket: usize) {
+        let index = id as usize;
+        let record = self.records[index].take().expect("occupied victim");
+        let next = self.slots[index].next;
+        let mut current = self.slots[bucket].head;
+        if current == id {
+            self.slots[bucket].head = next;
+        } else {
+            while self.slots[current as usize].next != id {
+                current = self.slots[current as usize].next;
+            }
+            self.slots[current as usize].next = next;
+        }
+        self.slots[index].next = self.free;
+        self.free = id;
+        self.victims.remove(&mut self.slots, id, &record);
+        if !record.imported {
+            self.local.remove(&mut self.slots, id);
+            self.local_mappings -= usize::from(matches!(record.key, UnitKey::Mapping { .. }));
+        }
         self.occupied -= RECORD_HEADER + record.bytes.capacity();
         drop(record); // free storage before its reservation is refunded
         self.revision = self.revision.saturating_add(1);
     }
+
     fn local_records(&self) -> impl Iterator<Item = &Record> + Clone {
-        self.records.iter().filter(|record| !record.imported)
+        let mut id = self.local.first;
+        std::iter::from_fn(move || {
+            if id == NONE {
+                return None;
+            }
+            let record = self.record(id);
+            id = self.slots[id as usize].links[EXPORT].next;
+            Some(record)
+        })
     }
 
     // A v1 frame has one owner. Do not trade a usable imported mapping set
     // for an empty roll, streamed metadata alone, or a smaller local prefix.
     pub(super) fn can_checkpoint(&self) -> bool {
-        if self.imported_mappings == 0 {
-            return self.local_records().next().is_some();
-        }
-        self.local_records()
-            .filter(|r| matches!(r.key, UnitKey::Mapping { .. }))
-            .count()
-            >= self.imported_mappings
+        self.local.len != 0 && self.local_mappings >= self.imported_mappings
     }
 
     pub(super) fn encode(&self, scope: &Scope, control: &Control) -> Result<CapacityBuffer> {
@@ -584,7 +819,7 @@ impl BatchSnapshot {
         out[80..116].copy_from_slice(&scope.writer.writer);
         out[116..148].copy_from_slice(&scope.producer);
         out[148..180].copy_from_slice(&scope.options);
-        out[180..184].copy_from_slice(&(records.clone().count() as u32).to_le_bytes());
+        out[180..184].copy_from_slice(&(self.local.len as u32).to_le_bytes());
         let mut offset = HEADER;
         for record in records {
             control.check()?;
@@ -644,7 +879,8 @@ impl BatchSnapshot {
         for _ in 0..count {
             control.check()?;
             let key = UnitKey::decode(reader.array()?, scope)?;
-            if batch.records.iter().any(|r| r.key == key) {
+            let (bucket, existing) = batch.find(&key);
+            if existing.is_some() {
                 return Err(invalid("duplicate reusable identity"));
             }
             let length = u32::from_le_bytes(reader.array()?) as usize;
@@ -669,16 +905,17 @@ impl BatchSnapshot {
             if let UnitKey::Object { oid, kind } = key {
                 verify_object(oid, kind, data.as_slice(), control)?;
             }
-            batch.occupied += RECORD_HEADER + data.capacity();
-            if batch.occupied > WORK_BYTES {
+            if batch.occupied + RECORD_HEADER + data.capacity() > WORK_BYTES {
                 return Err(invalid("import backing exceeds workset bound"));
             }
-            batch.records.push(Record {
-                key,
-                bytes: data,
-                imported: true,
-                used: false,
-            });
+            batch.install(
+                bucket,
+                Record {
+                    key,
+                    bytes: data,
+                    imported: true,
+                },
+            );
         }
         batch.imported_mappings = batch.mapping_count();
         if reader.remaining != TRAILER || batch.imported_mappings > MAX_MAPPINGS {
@@ -785,3 +1022,193 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 #[path = "blame_batch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use crate::derived_cache::KeyParts;
+    use std::time::{Duration, Instant};
+
+    fn scope() -> Scope {
+        let config = CacheConfig::new(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "22222222-2222-2222-2222-222222222222".into(),
+        );
+        Scope {
+            key: ArtifactKey::new(KeyParts {
+                repository: b"fixture",
+                security: b"alice",
+                object_format: "sha1",
+                kind: "complete-blame-workset",
+                inputs: &[b"generation-1", b"epoch-1", b"commit", b"path"],
+                options: b"native",
+                representation: "authenticated-complete-units-v1",
+                producer: "fixture-producer",
+            })
+            .unwrap(),
+            producer: [3; 32],
+            options: [4; 32],
+            writer: WriterProof::from_key(&config, &[7; 32]).unwrap(),
+        }
+    }
+
+    fn bytes(n: usize) -> [u8; 4] {
+        (n as u32).to_be_bytes()
+    }
+
+    fn blob(n: usize) -> UnitKey {
+        let mut loose = *b"blob 4\0....";
+        loose[7..].copy_from_slice(&bytes(n));
+        UnitKey::Object {
+            oid: ObjectId::from(openssl::sha::sha1(&loose)),
+            kind: Kind::Blob,
+        }
+    }
+
+    #[test]
+    fn full_import_unlocks_in_fifo_order_and_owned_witness_survives_slot_reuse() {
+        let control = Control::new(Instant::now() + Duration::from_secs(30));
+        let budget = CapacityBudget::new(4 << 20);
+        let scope = scope();
+        let mut original = BatchSnapshot::new(budget.clone()).unwrap();
+        for n in 0..RECORDS {
+            assert!(original.insert(blob(n), &bytes(n), &control).unwrap());
+        }
+        let frame = original.encode(&scope, &control).unwrap();
+        drop(original);
+        let mut live =
+            BatchSnapshot::decode(&[frame.as_slice()], &scope, budget.clone(), &control).unwrap();
+        drop(frame);
+
+        let insert =
+            |live: &mut BatchSnapshot, n| live.insert(blob(n), &bytes(n), &control).unwrap();
+        let load = |live: &mut BatchSnapshot, n| {
+            let mut out = [0; 4];
+            live.load(blob(n), &mut out, &control).unwrap().map(|_| out)
+        };
+        assert_eq!(live.load(blob(0), &mut [0; 3], &control).unwrap(), None);
+        assert!(!insert(&mut live, RECORDS), "no successful import use yet");
+
+        // A later slot was used first, and a failed short read must not have
+        // unlocked slot zero. Reusing the older slot must clear its use bit.
+        let last = RECORDS - 1;
+        assert_eq!(load(&mut live, last), Some(bytes(last)));
+        let older = 65;
+        let UnitKey::Object { oid, kind } = blob(older) else {
+            unreachable!()
+        };
+        let object = live.object(oid, kind, &control).unwrap().unwrap();
+        let id = oid.as_ref();
+        let witness = VerifiedObject::verify(
+            id,
+            object,
+            &control,
+            &budget,
+            git_rs_core::ReadLimits::default(),
+        )
+        .unwrap();
+        let wrong = ObjectId::from([1; 20]);
+        assert!(
+            live.insert_verified(wrong.as_ref(), &witness, &control)
+                .is_err()
+        );
+        assert!(!live.insert_verified(id, &witness, &control).unwrap());
+        assert_eq!(live.revision, 0);
+        assert!(insert(&mut live, RECORDS));
+        assert_eq!(load(&mut live, older), None);
+        assert_eq!(load(&mut live, last), Some(bytes(last)));
+        assert!(live.insert_verified(id, &witness, &control).unwrap());
+        assert_eq!(load(&mut live, last), None);
+        assert!(insert(&mut live, RECORDS + 1));
+        assert_eq!(load(&mut live, RECORDS), None);
+
+        for n in (0..last).rev() {
+            assert_eq!(load(&mut live, n), Some(bytes(n)));
+        }
+        let retained = budget.used();
+        for n in RECORDS + 2..3 * RECORDS {
+            assert!(insert(&mut live, n));
+        }
+        assert_eq!(budget.used(), retained);
+        let frame = live.encode(&scope, &control).unwrap();
+        let payload = &frame.as_slice()[HEADER..frame.as_slice().len() - TRAILER];
+        assert_eq!(payload.len(), RECORDS * (RECORD_HEADER + 4));
+        for (i, row) in payload
+            .as_chunks::<{ RECORD_HEADER + 4 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let n = 2 * RECORDS + i;
+            assert_eq!(&row[RECORD_HEADER..], &bytes(n));
+            assert_eq!(load(&mut live, n), Some(bytes(n)));
+        }
+        control.cancel();
+        assert!(live.insert_verified(id, &witness, &control).is_err());
+        drop(frame);
+        drop(live);
+        assert_eq!(witness.as_slice(), &bytes(older));
+        assert_eq!(budget.used(), witness.capacity());
+        drop(witness);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn replacement_moves_only_changed_mapping_and_signed_duplicates_fail_import() {
+        let control = Control::new(Instant::now() + Duration::from_secs(30));
+        let budget = CapacityBudget::new(4 << 20);
+        let scope = scope();
+        let mapping = |n| {
+            let mut before = [0; 20];
+            before[16..].copy_from_slice(&bytes(n));
+            UnitKey::Mapping {
+                before: ObjectId::from(before),
+                after: ObjectId::from([2; 20]),
+                tuning: 0,
+                producer: scope.producer,
+                options: scope.options,
+            }
+        };
+        let mut live = BatchSnapshot::new(budget.clone()).unwrap();
+        for n in 0..MAX_MAPPINGS {
+            assert!(live.insert(mapping(n), &bytes(n), &control).unwrap());
+        }
+        assert!(live.insert(blob(0), &bytes(0), &control).unwrap());
+        assert!(!live.insert(mapping(0), &bytes(0), &control).unwrap());
+        assert!(live.insert(mapping(1), b"edit", &control).unwrap());
+        for n in MAX_MAPPINGS..MAX_MAPPINGS + 2 {
+            assert!(live.insert(mapping(n), &bytes(n), &control).unwrap());
+        }
+        let mut out = [0; 4];
+        assert_eq!(live.load(mapping(0), &mut out, &control).unwrap(), None);
+        assert_eq!(live.load(mapping(2), &mut out, &control).unwrap(), None);
+        assert_eq!(live.load(mapping(1), &mut out, &control).unwrap(), Some(4));
+        assert_eq!(&out, b"edit");
+        let mut frame = live.encode(&scope, &control).unwrap();
+        drop(live);
+        let length = frame.as_slice().len() - TRAILER;
+        let rows = &mut frame.as_mut_slice()[HEADER..length];
+        let stride = RECORD_HEADER + 4;
+        let object = (MAX_MAPPINGS - 3) * stride;
+        assert_eq!(&rows[object..object + KEY_BYTES], &blob(0).wire());
+        let changed = object + stride;
+        assert_eq!(&rows[changed..changed + KEY_BYTES], &mapping(1).wire());
+
+        // Authenticate a duplicate key at the very end. All earlier import
+        // backing and index charges must be released on rejection.
+        rows.copy_within(0..KEY_BYTES, MAX_MAPPINGS * stride);
+        let tag = scope
+            .writer
+            .tag(&[frame.as_slice()], length, &control)
+            .unwrap();
+        frame.as_mut_slice()[length..].copy_from_slice(&tag);
+        let retained = budget.used();
+        let error = BatchSnapshot::decode(&[frame.as_slice()], &scope, budget.clone(), &control)
+            .err()
+            .expect("duplicate authenticated identity");
+        assert_eq!(error.to_string(), "duplicate reusable identity");
+        assert_eq!(budget.used(), retained);
+        drop(frame);
+        assert_eq!(budget.used(), 0);
+    }
+}

@@ -4,6 +4,10 @@ use crate::{
     Result, invalid,
     metrics::{self, ServiceEvent},
 };
+use rustix::{
+    io::Errno,
+    net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with},
+};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::{
@@ -12,6 +16,19 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+
+/// One nonblocking attempt. A full listen queue is not evidence of a stale
+/// socket; only the SSH client may retry, under its operation deadline.
+pub fn connect_nonblocking(address: &SocketAddrUnix) -> rustix::io::Result<UnixStream> {
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&fd, address)?;
+    Ok(UnixStream::from(fd))
+}
 
 pub struct ServingSocket {
     pub listener: UnixListener,
@@ -52,13 +69,11 @@ impl ServingSocket {
                 if !metadata.file_type().is_socket() {
                     return Err(invalid("refusing to replace non-socket path"));
                 }
-                match UnixStream::connect(path) {
-                    Ok(_) => return Err(invalid("serving socket is live")),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) => {}
+                match connect_nonblocking(&SocketAddrUnix::new(path)?) {
+                    Ok(_) | Err(Errno::AGAIN | Errno::INPROGRESS) => {
+                        return Err(invalid("serving socket is live"));
+                    }
+                    Err(Errno::CONNREFUSED | Errno::NOENT) => {}
                     Err(error) => return Err(error.into()),
                 }
                 fs::remove_file(path)?;

@@ -153,6 +153,7 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
         reads: &'a RefCell<Vec<u64>>,
         target_offset: u64,
         target_fault: &'a Cell<PayloadFault>,
+        discards: &'a Cell<usize>,
     }
 
     impl PackSource for Source<'_> {
@@ -164,6 +165,10 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
         }
         fn pack_hash(&self, _: usize) -> Result<ObjectId> {
             Ok(checksum(&self.pack[..self.pack.len() - 20]))
+        }
+        fn discard_cached(&self, pack: usize) {
+            assert_eq!(pack, 0);
+            self.discards.set(self.discards.get() + 1);
         }
         fn pack_digest(&self, _: usize) -> Result<[u8; 32]> {
             use sha2::{Digest, Sha256};
@@ -216,8 +221,10 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
     let idx = root.write("range-delta", &[(base, full), (target, ref_delta(base))]);
     let reads = RefCell::new(Vec::new());
     let target_fault = Cell::new(PayloadFault::None);
+    let discards = Cell::new(0);
     let control = Control::new(Instant::now() + Duration::from_secs(10));
-    let budget = CapacityBudget::new(8 * 1024 * 1024);
+    const CAPACITY: usize = 8 * 1024 * 1024;
+    let budget = CapacityBudget::new(CAPACITY);
     let limits = ReadLimits::default();
     let packs = RangePackSet::new(
         Source {
@@ -226,6 +233,7 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
             reads: &reads,
             target_offset,
             target_fault: &target_fault,
+            discards: &discards,
         },
         SnapshotIdentity {
             source: b"counted-synthetic-range".to_vec(),
@@ -244,6 +252,27 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
         .unwrap()
         .unwrap();
     assert_eq!(held_base.as_slice(), b"hello");
+    let small = ReadLimits {
+        max_decode_bytes: 16,
+        ..limits
+    };
+    assert!(matches!(
+        packs.verified_object(&target, &control, &budget, small),
+        Err(err) if err.to_string().contains("decoded-byte budget")
+    ));
+    // A cold delta declaration that cannot be verified may be corrupt.
+    assert_eq!(discards.replace(0), 1);
+    let pressure = budget.reservation(CAPACITY - budget.used()).unwrap();
+    assert!(matches!(
+        packs.verified_object(&target, &control, &budget, limits),
+        Err(err) if err.is::<git_rs_core::CapacityError>()
+    ));
+    drop(pressure);
+    assert_eq!(
+        discards.get(),
+        0,
+        "local capacity pressure must not flush shared ranges"
+    );
     reads.borrow_mut().clear();
 
     for (fault, message) in [
@@ -260,6 +289,11 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
         ));
         reads.borrow_mut().clear();
     }
+    assert_eq!(
+        discards.get(),
+        2,
+        "one invalidation per actual physical failure"
+    );
     target_fault.set(PayloadFault::None);
 
     let value = packs
@@ -282,8 +316,8 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
     );
     assert_eq!(
         count_at(12),
-        1,
-        "verify the physical base plan but reuse its decoded bytes"
+        0,
+        "a pinned verified base also supplies its complete physical plan"
     );
     drop(value);
 
@@ -335,6 +369,7 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
                 reads: &reads,
                 target_offset: fault_offset,
                 target_fault: &target_fault,
+                discards: &discards,
             },
             SnapshotIdentity {
                 source: b"counted-synthetic-range".to_vec(),
@@ -640,6 +675,108 @@ impl git_rs_core::pack::ranges::PackSource for TestCatalog {
 }
 
 #[test]
+fn a_bad_cached_ref_can_be_repaired_even_at_the_depth_boundary() -> CoreResult<()> {
+    use git_rs_core::pack::ranges::{PackSource, RangePackSet};
+    use git_rs_core::{SnapshotIdentity, VerifiedObjectProvider};
+    use gix_hash::ObjectId;
+    use std::cell::Cell;
+
+    struct Ranges {
+        files: TestCatalog,
+        bad_ref: Cell<Option<ObjectId>>,
+    }
+    impl PackSource for Ranges {
+        fn pack_count(&self) -> usize {
+            self.files.pack_count()
+        }
+        fn pack_size(&self, pack: usize) -> CoreResult<u64> {
+            self.files.pack_size(pack)
+        }
+        fn pack_hash(&self, pack: usize) -> CoreResult<ObjectId> {
+            self.files.pack_hash(pack)
+        }
+        fn pack_digest(&self, pack: usize) -> CoreResult<[u8; 32]> {
+            self.files.pack_digest(pack)
+        }
+        fn index(
+            &self,
+            pack: usize,
+            control: &Control,
+            budget: &CapacityBudget,
+        ) -> CoreResult<git_rs_core::CapacityBuffer> {
+            self.files.index(pack, control, budget)
+        }
+        fn discard_cached(&self, pack: usize) {
+            if pack == 1 {
+                self.bad_ref.set(None);
+            }
+        }
+        fn read_exact(
+            &self,
+            pack: usize,
+            offset: u64,
+            out: &mut [u8],
+            control: &Control,
+            budget: &CapacityBudget,
+        ) -> CoreResult<()> {
+            self.files.read_exact(pack, offset, out, control, budget)?;
+            if pack == 1
+                && offset == 12
+                && let Some(id) = self.bad_ref.get()
+            {
+                out[1..21].copy_from_slice(id.as_slice());
+            }
+            Ok(())
+        }
+    }
+
+    let dir = Directory::new();
+    let [base, parent, tip] = [blob(b"hello"), blob(b"hello!"), blob(b"hello!!")];
+    let mut delta = vec![0x76];
+    delta.extend_from_slice(parent.as_slice());
+    delta.extend(compressed(&[6, 7, 0x90, 6, 1, b'!']));
+    let paths = [
+        dir.write("tip", &[(tip, delta)]),
+        dir.write("parent", &[(parent, ref_delta(base))]),
+        dir.write("base", &[(base, full_hello())]),
+    ];
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let budget = CapacityBudget::new(4 << 20);
+    let limits = ReadLimits::default();
+    let provider = RangePackSet::new(
+        Ranges {
+            files: TestCatalog::from_files(&paths)?,
+            bad_ref: Cell::new(Some(tip)),
+        },
+        SnapshotIdentity {
+            source: b"cached-ref".to_vec(),
+            generation: b"one".to_vec(),
+            object_hash: gix_hash::Kind::Sha1,
+        },
+        budget.clone(),
+        limits,
+        acceleration(),
+        &control,
+    )?;
+    let shallow = ReadLimits {
+        max_delta_depth: 1,
+        ..limits
+    };
+    assert!(
+        matches!(provider.verified_object(&tip, &control, &budget, shallow),
+        Err(e) if e.to_string().contains("cycle"))
+    );
+    assert_eq!(
+        provider
+            .verified_object(&tip, &control, &budget, limits)?
+            .unwrap()
+            .as_slice(),
+        b"hello!!"
+    );
+    Ok(())
+}
+
+#[test]
 fn retained_pack_membership_survives_a_duplicate_in_the_compacted_subset() -> CoreResult<()> {
     let dir = Directory::new();
     let [a, b, c] = [blob(b"a"), blob(b"b"), blob(b"c")];
@@ -656,6 +793,8 @@ fn retained_pack_membership_survives_a_duplicate_in_the_compacted_subset() -> Co
         ReadLimits::default(),
         DecoderOptions::default(),
     )?;
+    let nested = std::iter::once_with(|| source.pack_location(&a).unwrap().unwrap().pack);
+    assert!(source.in_authenticated_packs(&a, nested)?);
     assert_eq!(source.pack_location(&a)?.unwrap().pack, 0);
     assert!(source.in_authenticated_packs(&a, [1])?);
     assert!(!source.in_authenticated_packs(&b, [1])?);
@@ -1742,7 +1881,13 @@ fn range_cache_transfers_adjacent_deltas_and_preserves_copy_contract() {
     let parent_stats = packs.cache_stats(&control).unwrap();
     assert_eq!((parent_stats.decodes, parent_stats.pinned_entries), (6, 1));
 
+    let before_header = reads.get();
     packs.header(&target, &control).unwrap().unwrap();
+    assert_eq!(
+        reads.get() - before_header,
+        2,
+        "only the target header and delta sizes"
+    );
     let before = reads.get();
     let refused = packs
         .verified_object(&target, &control, &budget, limits)
@@ -3643,6 +3788,45 @@ fn mapped_workspace_reclaims_only_an_unpinned_cached_base() -> CoreResult<()> {
 }
 
 #[test]
+fn prepared_base_can_be_evicted_to_inflate_the_child() -> CoreResult<()> {
+    let dir = Directory::new();
+    let bytes = vec![b'x'; 32 * 1024];
+    let base = blob(&bytes);
+    let target = blob(&bytes[..16 * 1024]);
+    let full = compressed_full_blob(&bytes);
+    // Stored instructions: 32 KiB -> 16 KiB, one COPY(0,1) per byte.
+    let mut instructions = vec![0x80, 0x80, 2, 0x80, 0x80, 1];
+    for _ in 0..16 * 1024 {
+        instructions.extend_from_slice(&[0x90, 1]);
+    }
+    let mut delta = Vec::new();
+    gix_pack::data::entry::Header::OfsDelta {
+        base_distance: full.len() as u64,
+    }
+    .write_to(instructions.len() as u64, &mut delta)?;
+    delta.extend(compressed(&instructions));
+    let path = dir.write("evict-before-inflate", &[(base, full), (target, delta)]);
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits::default();
+    let budget = CapacityBudget::new(INFLATE + 88 * 1024);
+    let session = TestCatalog::from_files(&[path])?.open(
+        &control,
+        &budget,
+        limits,
+        limits,
+        acceleration(),
+    )?;
+    drop(session.verified_object(&base)?.unwrap());
+    assert_eq!(
+        session.verified_object(&target)?.unwrap().as_slice(),
+        &bytes[..16 * 1024]
+    );
+    drop(session);
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn range_delta_reclaims_an_idle_grandparent_but_not_an_external_pin() -> CoreResult<()> {
     const SIZE: usize = 2 << 20;
     let dir = Directory::new();
@@ -5005,9 +5189,7 @@ fn fixed_slot_indexes_require_metadata_admission_before_any_object_is_read() {
         max_cache_entry_bytes: 1,
         ..DecoderOptions::default()
     };
-    // Each body slot needs at least an owner pointer, plus its full pack/offset
-    // key and slot number in the index. This lower bound ignores padding and all
-    // runtime/header metadata; it is not a copy of the accounting implementation.
+    // The slot directory and index must be admitted even with no payloads.
     let minimum = 4096 * (2 * std::mem::size_of::<usize>() + 4 + 8);
     let tight = CapacityBudget::new(minimum - 1);
     assert!(

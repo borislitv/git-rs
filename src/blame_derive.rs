@@ -19,7 +19,7 @@ use crate::{
     repository::blame_source::{LazySnapshot, Source},
 };
 use git_rs_core::{
-    CapacityBudget, Control, SnapshotSession,
+    CapacityBudget, CapacityError, Control, SnapshotSession,
     blame::{BlameError, BlameOptions, BlameRequest, CompleteBlame, CompletedUse},
     porcelain::{CompletePorcelain, Porcelain},
 };
@@ -212,20 +212,25 @@ pub(super) fn derive_source(
             Ok(None)
         }
     };
-    let mut early_claim = None;
-    let mut cached = read_body()?;
-    if reconcile && cached.is_none() {
-        early_claim = claim_body()?;
-        match &early_claim {
-            Some(BuildLookup::Claimed(_)) => {
-                // A foreground writer might have completed between our miss and claim.
-                cached = read_body()?;
-            }
-            Some(BuildLookup::Pending) => return Ok(Outcome::NotFound),
-            None => return Err(invalid("warm cache build unavailable")),
-        }
-    }
+    let hit = |bytes, phase| -> Result<Outcome> {
+        observe(&env.observer, phase, control)?;
+        observe(&env.observer, Phase::Complete, control)?;
+        source.check()?;
+        Ok(Outcome::Complete(Body {
+            bytes,
+            source: source.clone(),
+            work: None,
+        }))
+    };
     let attempt_map = !reconcile && env.reuse && completed::enabled(&env);
+    let mut cached = lineage::resident_or_body(
+        env.writer.as_ref().filter(|_| attempt_map),
+        &body_key,
+        source.snapshot.generation,
+        query.groups,
+        control,
+        read_body,
+    )?;
     let mut imported = None;
     let mut phase = Phase::CacheHit;
     let index = (attempt_map && cached.is_none())
@@ -234,17 +239,10 @@ pub(super) fn derive_source(
     if !reconcile && cached.is_none() {
         if let Some(store) = &index
             && let Some((result, _)) =
-                lineage::lookup(store, &query, None, &preflight, budget, control)?
+                lineage::lookup(store, &query, &body_key, None, &preflight, budget, control)?
         {
             drop(preflight);
-            observe(&env.observer, Phase::CacheHit, control)?;
-            observe(&env.observer, Phase::Complete, control)?;
-            source.check()?;
-            return Ok(Outcome::Complete(Body {
-                bytes: result,
-                source,
-                work: None,
-            }));
+            return hit(result, Phase::CacheHit);
         }
         if attempt_map {
             imported = completed::exact(&env, &source, &principal, request, control, budget)?;
@@ -252,23 +250,17 @@ pub(super) fn derive_source(
         // An exact map may be the only surviving artifact for the target. Do
         // not read below it while looking for an unchanged-parent body.
         if imported.is_none() {
-            cached = lookup::parent_body(&env, &source, &preflight, &principal, request, control)?;
+            cached = lookup::parent_body(&env, &source, &preflight, &principal, request, control)?
+                .map(Bytes::Cached);
             phase = Phase::ParentBodyHit;
         }
     }
-    if let Some(body) = cached {
+    if let Some(bytes) = cached {
         drop(preflight);
-        observe(&env.observer, phase, control)?;
-        observe(&env.observer, Phase::Complete, control)?;
-        source.check()?;
-        return Ok(Outcome::Complete(Body {
-            bytes: Bytes::Cached(body),
-            source,
-            work: None,
-        }));
+        return hit(bytes, phase);
     }
     let started = std::time::Instant::now();
-    // A reconciler which claimed the exact target must produce a locally
+    // A reconciler claiming the exact target must produce a locally
     // certifiable result. It must not re-sign a composed answer.
     let discovery = if !reconcile && imported.is_none() {
         replacement::discover(
@@ -290,8 +282,15 @@ pub(super) fn derive_source(
         replacement::Discovery::Lineage(candidate) => {
             let fresh = candidate.depth;
             if let Some(store) = &index
-                && let Some((bytes, reused)) =
-                    lineage::lookup(store, &query, Some(candidate), &preflight, budget, control)?
+                && let Some((bytes, reused)) = lineage::lookup(
+                    store,
+                    &query,
+                    &body_key,
+                    Some(candidate),
+                    &preflight,
+                    budget,
+                    control,
+                )?
             {
                 drop(preflight);
                 let statistics = WorkStatistics {
@@ -334,6 +333,34 @@ pub(super) fn derive_source(
             }));
         }
     }
+    // Even an expired build consumes a namespace row. Resolve only on a
+    // miss, before either the body or the WorkSet can claim a durable slot.
+    let can_claim = if env.derived.is_some() && control.remaining().as_secs() > 0 {
+        match preflight.verify_blame_target(request) {
+            Ok(()) => true,
+            Err(error @ (BlameError::NotFound | BlameError::BlobTooLarge)) => {
+                control.check()?;
+                source.check()?;
+                return Ok(if error == BlameError::NotFound {
+                    Outcome::NotFound
+                } else {
+                    Outcome::TooLarge
+                });
+            }
+            // Discovery may still pin a speculative map. Don't let an
+            // optional probe prevent the ordinary capacity retry below.
+            Err(BlameError::Capacity(CapacityError::Allocation | CapacityError::Exhausted))
+                if !reconcile =>
+            {
+                false
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        // Neither claim can start with less than a whole second remaining,
+        // but an authenticated checkpoint can still be read.
+        true
+    };
     let mut preflight = if !reconcile && env.writer.is_some() && env.derived.is_some() {
         // Release discovery state before admitting any attribution attempt.
         drop(preflight);
@@ -351,17 +378,26 @@ pub(super) fn derive_source(
     let (mut body_build, claim_phase) = if imported.is_some() {
         (None, None)
     } else {
-        let claim = if reconcile {
-            early_claim
-        } else {
-            claim_body()?
-        };
+        let claim = if can_claim { claim_body()? } else { None };
+        if reconcile {
+            match &claim {
+                Some(BuildLookup::Claimed(_)) => {
+                    // A foreground writer might have completed between miss and claim.
+                    if let Some(body) = read_body()? {
+                        drop(preflight);
+                        return hit(Bytes::Cached(body), Phase::CacheHit);
+                    }
+                }
+                Some(BuildLookup::Pending) => return Ok(Outcome::NotFound),
+                None => return Err(invalid("warm cache build unavailable")),
+            }
+        }
         let (build, phase) = classify(claim);
         (build, Some(phase))
     };
     // Both attempts share one opportunity to import and roll a checkpoint.
     // A setup failure before open leaves it available to the fallback.
-    let mut checkpoint_pending = env.reuse;
+    let mut checkpoint_pending = env.reuse && can_claim;
     let Attempt {
         outcome,
         publishable,
@@ -789,4 +825,222 @@ fn run_attempt(
         publishable,
         certificate: certificate.map(|blame| (session, blame)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{blame::ResourceProfile, derived_cache::CacheConfig, metadata::Snapshot};
+    use git_rs_core::{
+        Object, ReadLimits, SnapshotIdentity, VerifiedObjectProvider, blame::lineage::Replay,
+    };
+    use gix_hash::ObjectId;
+    use gix_object::Kind;
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    pub(super) struct Objects {
+        identity: SnapshotIdentity,
+        data: BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+        pub(super) tree_reads: Arc<AtomicUsize>,
+    }
+
+    impl Objects {
+        pub(super) fn new() -> Self {
+            Self {
+                identity: SnapshotIdentity {
+                    source: b"synthetic".to_vec(),
+                    generation: vec![1],
+                    object_hash: gix_hash::Kind::Sha1,
+                },
+                data: BTreeMap::new(),
+                tree_reads: Arc::default(),
+            }
+        }
+
+        pub(super) fn insert(&mut self, kind: Kind, bytes: Vec<u8>) -> ObjectId {
+            let mut hash = openssl::sha::Sha1::new();
+            hash.update(format!("{kind} {}\0", bytes.len()).as_bytes());
+            hash.update(&bytes);
+            let id = ObjectId::from(hash.finish());
+            self.data.insert(id, (kind, bytes));
+            id
+        }
+
+        pub(super) fn commit(&mut self, tree: ObjectId, parent: Option<ObjectId>) -> ObjectId {
+            let parent = parent.map_or_else(String::new, |id| format!("parent {id}\n"));
+            let author = "A <a@example.invalid> 1 +0000";
+            self.insert(
+                Kind::Commit,
+                format!("tree {tree}\n{parent}author {author}\ncommitter {author}\n\ntest\n")
+                    .into_bytes(),
+            )
+        }
+
+        pub(super) fn open(
+            self,
+            control: &Control,
+            budget: &CapacityBudget,
+        ) -> Result<SnapshotSession<Self>> {
+            let identity = self.identity.clone();
+            SnapshotSession::open(
+                self,
+                &identity,
+                control.clone(),
+                budget.clone(),
+                BlameOptions::default().read_limits(),
+            )
+        }
+    }
+
+    impl VerifiedObjectProvider for Objects {
+        fn identity(&self) -> &SnapshotIdentity {
+            &self.identity
+        }
+
+        fn header(
+            &self,
+            id: &gix_hash::oid,
+            control: &Control,
+        ) -> Result<Option<gix_object::Header>> {
+            control.check()?;
+            Ok(self
+                .data
+                .get(&id.to_owned())
+                .map(|(kind, bytes)| gix_object::Header {
+                    kind: *kind,
+                    size: bytes.len() as u64,
+                }))
+        }
+
+        fn object(
+            &self,
+            id: &gix_hash::oid,
+            control: &Control,
+            budget: &CapacityBudget,
+            limits: ReadLimits,
+        ) -> Result<Option<Object>> {
+            control.check()?;
+            let Some(&(kind, ref bytes)) = self.data.get(&id.to_owned()) else {
+                return Ok(None);
+            };
+            if kind == Kind::Tree {
+                self.tree_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if bytes.len() > limits.max_object_bytes {
+                return Err(invalid("oversized synthetic object"));
+            }
+            let mut data = budget.buffer(bytes.len())?;
+            data.extend_controlled(bytes, limits.max_object_bytes, control)?;
+            Ok(Some(Object { kind, data }))
+        }
+    }
+
+    #[test]
+    #[ignore = "requires owned cache connection settings for the projection workspace"]
+    fn only_a_matching_resident_group_selection_skips_body_io() -> Result<()> {
+        let mut config = CacheConfig::new(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "22222222-2222-2222-2222-222222222222".into(),
+        );
+        config.persistent = true;
+        let signer = WriterProof::from_key(&config, &[7; 32])?;
+        let rotated = WriterProof::from_key(&config, &[8; 32])?;
+        let cache = DerivedCache::open(config)?;
+        let workspace = cache.group_workspace().unwrap();
+        let resident = CapacityBudget::new(workspace.0);
+        let budget = CapacityBudget::new(64 << 20);
+        let control = Control::new(Instant::now() + Duration::from_secs(10));
+        let mut objects = Objects::new();
+        let mut tip = None;
+        for data in [b"one\ntwo\n".as_slice(), b"one\nthree\n"] {
+            let blob = objects.insert(Kind::Blob, data.to_vec());
+            let tree = objects.insert(
+                Kind::Tree,
+                [b"100644 file\0".as_slice(), blob.as_bytes()].concat(),
+            );
+            tip = Some(objects.commit(tree, tip));
+        }
+        let tip = tip.unwrap();
+        let session = objects.open(&control, &budget)?;
+        let query = Request::parse(&tip.to_string(), "path=file")?;
+        let request = BlameRequest {
+            commit: &tip,
+            path: query.path(),
+        };
+        let snapshot = Snapshot {
+            id: "synthetic".to_owned(),
+            generation: 1,
+            storage_epoch: 2,
+            default_ref: Vec::new(),
+            refs: BTreeMap::new(),
+            packs: Vec::new(),
+        };
+        let options = BlameOptions::default();
+        let key = |principal| {
+            artifact_key(
+                &snapshot,
+                principal,
+                &query,
+                &options,
+                ResourceProfile::BaselineV1,
+            )
+        };
+        let body = key("alice")?;
+        let block = session.lineage_block(request, 2)?.unwrap();
+        let mut replay = Replay::new(query.commit().0, &control, &budget);
+        assert!(replay.authenticated(block.bytes())?.is_none());
+        let (groups, table) = replay.groups_with_table(
+            &session,
+            request,
+            (1, 2),
+            options.output_limit(),
+            Some(&resident),
+        )?;
+        let digest = openssl::sha::sha256(format!("{tip}file\0one\nthree\n").as_bytes());
+        signer.groups.insert(
+            body.clone(),
+            1,
+            table.unwrap(),
+            digest,
+            resident.used(),
+            workspace,
+        );
+        let mut headers = Vec::new();
+        for line in 1..=2 {
+            let result = lineage::resident_or_body(
+                Some(&signer),
+                &body,
+                1,
+                Some((line, line)),
+                &control,
+                || panic!("resident selection attempted to open the full body"),
+            )?;
+            let Some(Bytes::Resident(selection)) = result else {
+                panic!("no resident response");
+            };
+            let (part, hash) = selection.parts();
+            assert!(!part.is_empty());
+            assert_eq!(hash, digest);
+            headers.extend_from_slice(part);
+        }
+        assert!(headers.iter().eq(groups.headers().flatten()));
+        let other = key("bob")?;
+        for (proof, key, generation, lines) in [
+            (&signer, &body, 1, None),
+            (&signer, &other, 1, Some((1, 1))),
+            (&signer, &body, 2, Some((1, 1))),
+            (&rotated, &body, 1, Some((1, 1))),
+        ] {
+            let fallback =
+                lineage::resident_or_body(Some(proof), key, generation, lines, &control, || {
+                    Err(invalid("expected body lookup"))
+                });
+            assert!(fallback.is_err());
+        }
+        Ok(())
+    }
 }

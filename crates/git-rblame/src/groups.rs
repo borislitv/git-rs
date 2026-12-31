@@ -1,5 +1,5 @@
 use super::{DEFAULT_OUTPUT, Options, Result};
-use flate2::bufread::GzDecoder;
+use flate2::write::GzDecoder;
 use openssl::sha::Sha256;
 use std::io::{self, Read, Write};
 
@@ -88,6 +88,179 @@ fn parse_group<'a>(input: &mut &'a [u8]) -> Result<Group<'a>> {
     })
 }
 
+fn append(bytes: &mut Vec<u8>, data: &[u8], max: usize) -> io::Result<()> {
+    if data.len() > max - bytes.len() {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    if data.len() > bytes.capacity() - bytes.len() {
+        let needed = bytes.len() + data.len();
+        let capacity = bytes.capacity().saturating_mul(2).max(needed).min(max);
+        bytes
+            .try_reserve_exact(capacity - bytes.len())
+            .map_err(io::Error::other)?;
+    }
+    bytes.extend_from_slice(data);
+    Ok(())
+}
+
+pub(super) struct Blob {
+    selected: Vec<u8>,
+    total: usize,
+    digest: [u8; 32],
+}
+
+// Bind the entire local object, including both sides of a range, but retain
+// only its selected bytes. A line crossing a read boundary keeps its number.
+pub(super) fn read_blob(
+    mut source: impl Read,
+    size: usize,
+    id: &str,
+    path: &[u8],
+    options: &Options,
+) -> Result<Blob> {
+    let mut digest = Sha256::new();
+    digest.update(id.as_bytes());
+    digest.update(path);
+    digest.update(&[0]);
+    let mut selected = Vec::new();
+    if options.range.is_none() {
+        selected
+            .try_reserve_exact(size)
+            .map_err(|_| "unsupported blob size")?;
+    }
+    let mut remaining = size;
+    let mut total = 0;
+    let mut needs_lf = false;
+    let mut block = [0u8; 65536];
+    loop {
+        let n = match source.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("Git unavailable"),
+        };
+        remaining = remaining.checked_sub(n).ok_or("unsupported blob size")?;
+        let chunk = &block[..n];
+        digest.update(chunk);
+        needs_lf = !chunk.ends_with(b"\n");
+        let keep = if let Some((first, last)) = options.range {
+            let mut start = if total < first - 1 { n } else { 0 };
+            let mut end = if total < last { n } else { 0 };
+            for (i, &byte) in chunk.iter().enumerate() {
+                if byte == b'\n' {
+                    total += 1;
+                    if total == first - 1 {
+                        start = i + 1;
+                    }
+                    if total == last {
+                        end = i + 1;
+                    }
+                }
+            }
+            &chunk[start..end]
+        } else {
+            total += chunk.iter().filter(|&&b| b == b'\n').count();
+            chunk
+        };
+        append(&mut selected, keep, size).map_err(|_| "unsupported blob size")?;
+    }
+    if remaining != 0 {
+        return Err("local Git lookup failed");
+    }
+    if needs_lf {
+        total += 1;
+        digest.update(b"\n");
+    }
+    Ok(Blob {
+        selected,
+        total,
+        digest: digest.finish(),
+    })
+}
+
+struct Headers {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl Write for Headers {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        append(&mut self.bytes, buf, self.max)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) struct Body {
+    remaining: usize,
+    decoder: Result<GzDecoder<Headers>>,
+}
+
+impl Body {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            decoder: Ok(GzDecoder::new(Headers {
+                bytes: Vec::new(),
+                // The completion record is outside the logical header budget.
+                max: limit.max(DEFAULT_OUTPUT) + 36,
+            })),
+        }
+    }
+
+    pub(super) fn push(&mut self, chunk: &[u8]) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(chunk.len())
+            .ok_or("oversized response")?;
+        // A single-member decoder stops consuming at its trailer. write_all
+        // rejects any tail, even in a later chunk. Keep HTTP errors dominant.
+        if let Ok(decoder) = &mut self.decoder
+            && decoder.write_all(chunk).is_err()
+        {
+            self.decoder = Err(BAD);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<Vec<u8>> {
+        Ok(self.decoder?.finish().map_err(|_| BAD)?.bytes)
+    }
+}
+
+// Every increase in decimal width adds one byte to the remaining lines.
+fn decimal_bytes(first: usize, count: usize, min_width: u32) -> u64 {
+    let last = first + (count - 1);
+    let width = (first.ilog10() + 1).max(min_width);
+    let mut bytes = u64::from(width) * count as u64;
+    for power in width..=last.ilog10() {
+        bytes += (last - 10usize.pow(power) + 1) as u64;
+    }
+    bytes
+}
+
+impl Group<'_> {
+    // Count prefixes once per clipped group; the selected content is counted
+    // separately. At most 128 Mi lines each expand by at most 2 GiB + framing.
+    fn prefix_bytes(&self, porcelain: bool) -> u64 {
+        let count = self.end - self.target + 1;
+        if porcelain {
+            let fixed = self.commit.len() + b"  \n\t".len() + self.metadata.len();
+            fixed as u64 * count as u64
+                + decimal_bytes(self.source, count, 1)
+                + decimal_bytes(self.target, count, 1)
+                + u64::from(2 + count.ilog10()) // space and count on the first line
+        } else {
+            let author = self.author.iter().filter(|b| !b.is_ascii_control()).count();
+            let fixed = 12 + b" (".len() + author + b" ) ".len();
+            fixed as u64 * count as u64 + decimal_bytes(self.target, count, 6)
+        }
+    }
+}
+
 pub(super) struct Answer {
     headers: Vec<u8>,
     blob: Vec<u8>,
@@ -97,107 +270,70 @@ pub(super) struct Answer {
     porcelain: bool,
 }
 
-// Count exactly the bytes the renderer will write, including decimal widths,
-// range clipping, author filtering and the final newline.
-struct Budget(usize);
-
-impl Write for Budget {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(buf.len())
-            .ok_or(io::ErrorKind::FileTooLarge)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Verify completion, binding, coverage and output size before exposing the
 /// answer. Replay immutable compact data rather than buffering expanded output.
 pub(super) fn prepare(
-    wire: &[u8],
-    blob: Vec<u8>,
-    id: &str,
-    path: &[u8],
+    mut bytes: Vec<u8>,
+    blob: Blob,
     options: &Options,
     limit: usize,
 ) -> Result<Answer> {
-    let mut decoder = GzDecoder::new(wire);
-    // Keep the 36-byte terminator outside the logical header budget. A single
-    // short group can also be requested with a tighter local display limit.
-    let max = limit.max(DEFAULT_OUTPUT) + 36;
-    let mut bytes = Vec::new();
-    let mut block = [0u8; 65536];
-    loop {
-        let n = decoder.read(&mut block).map_err(|_| BAD)?;
-        if n == 0 {
-            break;
-        }
-        if n > max - bytes.len() {
-            return Err(BAD);
-        }
-        if n > bytes.capacity() - bytes.len() {
-            let capacity = (bytes.capacity() * 2).max(bytes.len() + n).min(max);
-            bytes
-                .try_reserve_exact(capacity - bytes.len())
-                .map_err(|_| BAD)?;
-        }
-        bytes.extend_from_slice(&block[..n]);
-    }
-    if !decoder.into_inner().is_empty() {
-        return Err(BAD);
-    }
-    let mut digest = Sha256::new();
-    digest.update(id.as_bytes());
-    digest.update(path);
-    digest.update(&[0]);
-    digest.update(&blob);
-    if !blob.is_empty() && !blob.ends_with(b"\n") {
-        digest.update(b"\n");
-    }
     let headers = bytes
-        .strip_suffix(&digest.finish())
+        .strip_suffix(&blob.digest)
         .and_then(|b| b.strip_suffix(b"end\n"))
         .ok_or(BAD)?;
     bytes.truncate(headers.len());
-    let total = blob.split_inclusive(|b| *b == b'\n').count();
-    let (first, last) = options.range.unwrap_or((1, total));
-    let last = last.min(total);
+    let (first, last) = options.range.unwrap_or((1, blob.total));
+    let last = last.min(blob.total);
     if options.range.is_some() && first > last {
         return Err("range outside blob");
     }
     let answer = Answer {
         headers: bytes,
-        blob,
-        total,
+        blob: blob.selected,
+        total: blob.total,
         first,
         last,
         porcelain: options.porcelain,
     };
-    answer.write_to(&mut Budget(limit)).map_err(|error| {
-        if error.kind() == io::ErrorKind::FileTooLarge {
-            "oversized blame output"
-        } else {
-            BAD
+    let mut prefixes = 0;
+    let mut covered = 0;
+    let coverage = answer.visit(|group| {
+        prefixes += group.prefix_bytes(answer.porcelain);
+        covered = group.end - first + 1;
+        if prefixes > limit as u64 {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
-    })?;
+        Ok(())
+    });
+    let remaining = (limit as u64)
+        .checked_sub(prefixes)
+        .ok_or("oversized blame output")? as usize;
+    let missing_lf = !answer.blob.is_empty() && !answer.blob.ends_with(b"\n");
+    let mut content = answer.blob.len() + usize::from(missing_lf);
+    if content > remaining && covered < last - (first - 1) {
+        // If a later group is malformed, only charge content up to the last
+        // valid group, as the renderer would. Valid answers never rescan here.
+        content = answer
+            .blob
+            .split_inclusive(|b| *b == b'\n')
+            .take(covered)
+            .map(<[u8]>::len)
+            .sum();
+    }
+    if content > remaining {
+        return Err("oversized blame output");
+    }
+    coverage.map_err(|_| BAD)?;
     Ok(answer)
 }
 
 impl Answer {
-    pub(super) fn write_to(&self, output: &mut impl Write) -> io::Result<()> {
+    fn visit(&self, mut emit: impl FnMut(Group<'_>) -> io::Result<()>) -> io::Result<()> {
         let mut input = self.headers.as_slice();
-        let mut lines = self
-            .blob
-            .split_inclusive(|b| *b == b'\n')
-            .skip(self.first - 1);
         let mut next = self.first;
-        let mut cleaned = Vec::new();
         while !input.is_empty() {
-            let group = parse_group(&mut input).map_err(io::Error::other)?;
+            let mut group = parse_group(&mut input).map_err(io::Error::other)?;
             if group.end > self.total
                 || group.target.max(self.first) != next
                 || group.end < next
@@ -205,8 +341,25 @@ impl Answer {
             {
                 return Err(io::Error::other(BAD));
             }
+            group.source += next - group.target;
+            group.target = next;
+            group.end = group.end.min(self.last);
+            next = group.end + 1;
+            emit(group)?;
+        }
+        if next != self.last + 1 {
+            return Err(io::Error::other(BAD));
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_to(&self, output: &mut impl Write) -> io::Result<()> {
+        let mut lines = self.blob.split_inclusive(|b| *b == b'\n');
+        let mut cleaned = Vec::new();
+        self.visit(|group| {
             let commit = group.commit;
-            let stop = group.end.min(self.last);
+            let next = group.target;
+            let stop = group.end;
             // Filter once per group, not once per expanded line.
             let mut author = group.author;
             if !self.porcelain && author.iter().any(u8::is_ascii_control) {
@@ -226,7 +379,8 @@ impl Answer {
                     output.write_all(group.metadata)?;
                     output.write_all(b"\t")?;
                 } else {
-                    write!(output, "{} (", &commit[..12])?;
+                    output.write_all(&commit.as_bytes()[..12])?;
+                    output.write_all(b" (")?;
                     output.write_all(author)?;
                     write!(output, " {n:>6}) ")?;
                 }
@@ -235,12 +389,8 @@ impl Answer {
                     output.write_all(b"\n")?;
                 }
             }
-            next = stop + 1;
-        }
-        if next != self.last + 1 {
-            return Err(io::Error::other(BAD));
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -261,6 +411,22 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    fn checked(
+        wire: &[u8],
+        blob: &[u8],
+        id: &str,
+        path: &[u8],
+        options: &Options,
+        limit: usize,
+    ) -> Result<Answer> {
+        let blob = read_blob(blob, blob.len(), id, path, options)?;
+        let mut body = Body::new(DEFAULT_OUTPUT);
+        for chunk in wire.chunks(7) {
+            body.push(chunk)?;
+        }
+        prepare(body.finish()?, blob, options, limit)
+    }
+
     fn render(
         wire: &[u8],
         blob: &[u8],
@@ -268,7 +434,7 @@ mod tests {
         path: &[u8],
         options: &Options,
     ) -> Result<Vec<u8>> {
-        let answer = prepare(wire, blob.to_vec(), id, path, options, DEFAULT_OUTPUT)?;
+        let answer = checked(wire, blob, id, path, options, DEFAULT_OUTPUT)?;
         let mut out = Vec::new();
         answer.write_to(&mut out).unwrap();
         Ok(out)
@@ -297,7 +463,7 @@ mod tests {
                 range,
                 ..Options::default()
             };
-            let check = |limit| prepare(&wire, b"x\ny".to_vec(), &id, b"f", &options, limit);
+            let check = |limit| checked(&wire, b"x\ny", &id, b"f", &options, limit);
             assert_eq!(
                 check(expected.len() - 1).err(),
                 Some("oversized blame output")
@@ -307,6 +473,120 @@ mod tests {
             answer.write_to(&mut out).unwrap();
             assert_eq!(out, expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn narrow_eof_range_keeps_raw_tail_and_binds_skipped_bytes() {
+        let id = "a".repeat(40);
+        let fields = format!("{FIELDS}filename f\n");
+        let mut data = vec![b'\n'; 1_000_000];
+        data[0] = b'a';
+        let tail = b"\xff\t\0\r";
+        data.extend_from_slice(tail);
+        let mut digest = Sha256::new();
+        digest.update(format!("{id}f\0").as_bytes());
+        digest.update(&data);
+        digest.update(b"\n");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writeln!(encoder, "{id} 98 999999 2\n{fields}end").unwrap();
+        encoder.write_all(&digest.finish()).unwrap();
+        let wire = encoder.finish().unwrap();
+        for porcelain in [false, true] {
+            let options = Options {
+                range: Some((999_999, 1_000_001)),
+                porcelain,
+                ..Options::default()
+            };
+            let prefix = if porcelain {
+                format!("{id} 98 999999 2\n{fields}\t\n{id} 99 1000000\n{fields}\t")
+            } else {
+                "aaaaaaaaaaaa (Test 999999) \naaaaaaaaaaaa (Test 1000000) ".into()
+            };
+            let expected = [prefix.as_bytes(), tail, b"\n"].concat();
+            let check = |limit| checked(&wire, &data, &id, b"f", &options, limit);
+            assert_eq!(
+                check(expected.len() - 1).err(),
+                Some("oversized blame output")
+            );
+            let answer = check(expected.len()).unwrap();
+            assert_eq!(answer.blob, [b"\n".as_slice(), tail].concat());
+            let mut out = Vec::new();
+            answer.write_to(&mut out).unwrap();
+            assert_eq!(out, expected);
+        }
+        let options = Options {
+            range: Some((1_000_000, 1_000_000)),
+            porcelain: true,
+            ..Options::default()
+        };
+        let prefix = format!("{id} 99 1000000 1\n{fields}\t");
+        let expected = [prefix.as_bytes(), tail, b"\n"].concat();
+        assert_eq!(render(&wire, &data, &id, b"f", &options).unwrap(), expected);
+        data[0] = b'x';
+        assert_eq!(render(&wire, &data, &id, b"f", &options), Err(BAD));
+    }
+
+    #[test]
+    fn malformed_tail_charges_only_previous_valid_groups() {
+        let id = "a".repeat(40);
+        let options = Options::default();
+        let data = b"x\nuncovered";
+        let check = |limit| {
+            let blob = read_blob(&data[..], data.len(), &id, b"f", &options).unwrap();
+            let mut headers = format!("{id} 1 1 1\n{FIELDS}filename f\nbad\nend\n").into_bytes();
+            headers.extend_from_slice(&blob.digest);
+            prepare(headers, blob, &options, limit).err()
+        };
+        let first = b"aaaaaaaaaaaa (Test      1) x\n";
+        assert_eq!(check(first.len()), Some(BAD));
+        assert_eq!(check(first.len() - 1), Some("oversized blame output"));
+    }
+
+    #[test]
+    fn selection_spans_reads_and_skips_a_partial_final_line() {
+        let mut data = vec![b'x'; 65_535];
+        data.extend_from_slice(b"\nfirst\r\n");
+        data.extend(std::iter::repeat_n(b'y', 65_536));
+        data.extend_from_slice(b"\nignored");
+        let options = Options {
+            range: Some((2, 3)),
+            ..Options::default()
+        };
+        let blob = read_blob(&data[..], data.len(), "id", b"f", &options).unwrap();
+        assert_eq!(blob.total, 4);
+        assert_eq!(blob.selected, &data[65_536..data.len() - 7]);
+    }
+
+    #[test]
+    fn one_complete_member_with_independent_wire_and_inflate_limits() {
+        let id = "a".repeat(40);
+        let wire = response(&id, &format!("{FIELDS}filename f\n"));
+        let decode = |wire: &[u8], limit, chunk_size| {
+            let mut body = Body::new(limit);
+            for chunk in wire.chunks(chunk_size) {
+                body.push(chunk)?;
+            }
+            body.finish()
+        };
+        let exact = decode(&wire, wire.len(), 1).unwrap();
+        assert_eq!(decode(&wire, wire.len() - 1, 1), Err("oversized response"));
+        let doubled = wire.repeat(2);
+        for size in [1, wire.len(), doubled.len()] {
+            assert_eq!(decode(&doubled, doubled.len(), size), Err(BAD));
+        }
+        let mut corrupt = wire.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert_eq!(decode(&corrupt, wire.len(), 1), Err(BAD));
+        let mut decoder = GzDecoder::new(Headers {
+            bytes: Vec::new(),
+            max: exact.len() - 1,
+        });
+        assert!(
+            decoder
+                .write_all(&wire)
+                .and_then(|_| decoder.finish())
+                .is_err()
+        );
     }
 
     #[test]

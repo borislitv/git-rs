@@ -853,6 +853,14 @@ impl<P: VerifiedObjectProvider> SnapshotSession<P> {
         Ok(self.blame_commit_prefix(commit, &object)?.is_some())
     }
 
+    /// Resolve the literal target and check the physical blob header without
+    /// loading its contents. This does not authorize access or replace the
+    /// producer's own checks when attribution begins.
+    pub fn verify_blame_target(&self, request: BlameRequest<'_>) -> Result<(), BlameError> {
+        self.validate_blame_request(request)?;
+        self.blame_target(request)
+    }
+
     /// Prove one unchanged byte-path edge for the fixed whole-file profile.
     /// Roots, merges, insufficient graph budget and ineligible paths return None.
     /// Missing referenced objects, malformed data and source failures are errors.

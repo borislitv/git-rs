@@ -49,6 +49,7 @@ impl Drop for Permit {
 pub struct Operation {
     deadline: Instant,
     cancelled: AtomicBool,
+    parent: Option<Arc<Operation>>,
     timing: (u64, Instant),
 }
 thread_local! { static OPERATION: RefCell<Option<Arc<Operation>>> = const { RefCell::new(None) }; }
@@ -66,8 +67,26 @@ impl Operation {
         Arc::new(Self {
             deadline,
             cancelled: AtomicBool::new(false),
+            parent: None,
             timing,
         })
+    }
+
+    /// Nested work inherits cancellation, but stopping it cannot stop its owner.
+    pub(crate) fn child(self: &Arc<Self>, deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            deadline: deadline.min(self.deadline),
+            cancelled: AtomicBool::new(false),
+            parent: Some(self.clone()),
+            timing: self.timing,
+        })
+    }
+
+    pub(crate) fn bounded(deadline: Instant) -> Arc<Self> {
+        match Self::current() {
+            Some(parent) => parent.child(deadline),
+            None => Self::until(deadline),
+        }
     }
 
     pub fn deadline(&self) -> Instant {
@@ -75,11 +94,22 @@ impl Operation {
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
-            Err(invalid("operation cancelled or deadline exceeded"))
-        } else {
-            Ok(())
+        // The deadline already includes all ancestors. Their cancellation can
+        // change at any time, including on a different heartbeat thread.
+        let mut current = self;
+        loop {
+            if current.cancelled.load(Ordering::Acquire) {
+                return Err(invalid("operation cancelled or deadline exceeded"));
+            }
+            let Some(parent) = current.parent.as_deref() else {
+                break;
+            };
+            current = parent;
         }
+        if Instant::now() >= self.deadline {
+            return Err(invalid("operation cancelled or deadline exceeded"));
+        }
+        Ok(())
     }
 
     pub fn new(seconds: u64) -> Arc<Self> {
@@ -147,15 +177,7 @@ impl Operation {
 }
 
 pub fn check_operation() -> Result<()> {
-    OPERATION.with(|slot| {
-        if slot.borrow().as_ref().is_some_and(|operation| {
-            operation.cancelled.load(Ordering::Acquire) || Instant::now() >= operation.deadline
-        }) {
-            Err(invalid("operation cancelled or deadline exceeded"))
-        } else {
-            Ok(())
-        }
-    })
+    OPERATION.with(|slot| slot.borrow().as_deref().map_or(Ok(()), Operation::check))
 }
 
 pub(crate) fn remaining() -> Result<Duration> {

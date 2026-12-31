@@ -263,6 +263,110 @@ fn tag_peeling_obeys_graph_limits_without_charging_the_terminal_object() {
 }
 
 #[test]
+fn growing_the_tip_list_can_evict_a_checked_tag_chain() -> Result<()> {
+    let mut objects = source();
+    let root = commit(&mut objects, &[], 1, "root");
+    let mut target = root;
+    let mut kind = Kind::Commit;
+    for depth in 0..256 {
+        let data = format!("object {target}\ntype {kind}\ntag v{depth}\n\nrelease\n");
+        target = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Tag, data.as_bytes())?;
+        objects
+            .objects
+            .insert(target, (Kind::Tag, data.into_bytes()));
+        kind = Kind::Tag;
+    }
+    let session = open(
+        objects,
+        ReadLimits {
+            max_graph_objects: 2048,
+            ..ReadLimits::default()
+        },
+    );
+    // The final 1,024 -> 2,048 tip relocation alone needs 60 of 64 KiB.
+    let aliases: Vec<_> = (0..1024).map(|n| format!("refs/heads/b{n}")).collect();
+    let refs = std::iter::once((b"refs/tags/release".as_slice(), target))
+        .chain(aliases.iter().map(|name| (name.as_bytes(), root)));
+    assert_eq!(
+        session
+            .reachable_from_refs(refs)?
+            .iter()
+            .collect::<Vec<_>>(),
+        [root]
+    );
+    Ok(())
+}
+
+#[test]
+fn disjoint_full_length_tag_chains_fit_the_per_chain_budget() -> Result<()> {
+    let mut objects = source();
+    let root = commit(&mut objects, &[], 1, "root");
+    let mut refs = Vec::new();
+    for branch in 0..64 {
+        let mut target = root;
+        let mut kind = Kind::Commit;
+        for depth in 0..64 {
+            let data = format!("object {target}\ntype {kind}\ntag v{branch}-{depth}\n\nrelease\n");
+            target = gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Tag, data.as_bytes())?;
+            objects
+                .objects
+                .insert(target, (Kind::Tag, data.into_bytes()));
+            kind = Kind::Tag;
+        }
+        refs.push((format!("refs/tags/v{branch}"), target));
+    }
+    // open() admits 64 KiB, enough for a chain but not a batch-wide index
+    // of all 4,096 intermediate tags.
+    let session = open(
+        objects,
+        ReadLimits {
+            max_graph_objects: 64,
+            ..ReadLimits::default()
+        },
+    );
+    let reachable =
+        session.reachable_from_refs(refs.iter().map(|(name, id)| (name.as_bytes(), *id)))?;
+    assert_eq!(reachable.iter().collect::<Vec<_>>(), [root]);
+    Ok(())
+}
+
+#[test]
+fn reused_tag_suffix_still_counts_toward_each_chain_and_checks_its_incoming_type() -> Result<()> {
+    let mut objects = source();
+    let root = commit(&mut objects, &[], 1, "root");
+    let mut tag = |target: ObjectId, kind: Kind, name: &str| {
+        let data = format!("object {target}\ntype {kind}\ntag {name}\n\n{name}\n");
+        let id =
+            gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Tag, data.as_bytes()).unwrap();
+        objects.objects.insert(id, (Kind::Tag, data.into_bytes()));
+        id
+    };
+    let inner = tag(root, Kind::Commit, "inner");
+    let middle = tag(inner, Kind::Tag, "middle");
+    let outer = tag(middle, Kind::Tag, "outer");
+    let wrong = tag(inner, Kind::Commit, "wrong");
+    let other = tag(root, Kind::Commit, "other");
+    let other_outer = tag(other, Kind::Tag, "other-outer");
+    let session = open(
+        objects,
+        ReadLimits {
+            max_graph_objects: 2,
+            ..ReadLimits::default()
+        },
+    );
+    let walk =
+        |a, b| session.reachable_from_refs([(b"refs/tags/a".as_slice(), a), (b"refs/tags/b", b)]);
+    assert_eq!(
+        walk(middle, other_outer)?.iter().collect::<Vec<_>>(),
+        [root]
+    );
+    assert!(walk(middle, outer).is_err());
+    let error = walk(inner, wrong).err().unwrap();
+    assert!(error.to_string().contains("tag target type mismatch"));
+    Ok(())
+}
+
+#[test]
 fn malformed_parent_is_not_silently_ignored_by_graph_walk() {
     let mut source = source();
     let data = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent broken\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\ninvalid\n";

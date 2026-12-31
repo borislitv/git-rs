@@ -243,7 +243,6 @@ fn parallel(batch: &[Window], work: impl Fn(Window) -> Produced + Sync) -> Resul
 // signed records remain the recovery path on eviction or process restart.
 pub(super) struct Checkpoint {
     target: super::Target,
-    pub(super) remaining: Duration,
     progress: Prefix,
 }
 
@@ -530,9 +529,9 @@ pub(super) fn build(
         }
         if let Some(target) = suspend {
             resume.lineage_floor = fresh + reused;
+            resume.remaining = Some(end.saturating_duration_since(Instant::now()));
             resume.lineage = Some(Box::new(Checkpoint {
                 target,
-                remaining: end.saturating_duration_since(Instant::now()),
                 progress: Prefix {
                     budget,
                     wire,

@@ -3,7 +3,7 @@
 //! Estimates are admission budgets, not allocator-enforced or process RSS limits.
 use super::{
     hash,
-    payload::{Budget, OwnedBytes},
+    payload::{Budget, OwnedBytes, Reservation},
 };
 use crate::{Result, invalid, process};
 use std::{error::Error, fmt, sync::Arc};
@@ -42,6 +42,50 @@ pub(super) fn corrupt(message: &str) -> Box<dyn Error + Send + Sync> {
 }
 fn metadata_error(message: &'static str) -> Box<dyn Error + Send + Sync> {
     corrupt(&format!("invalid cache encoding metadata: {message}"))
+}
+
+/// Per-ordinal read costs. Peak includes simultaneous wire, native and output
+/// admission; only the retained capacity survives into the next ordinal.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadCost {
+    pub retained: usize,
+    pub peak: usize,
+}
+
+pub(super) fn wire_bytes(stored: usize) -> Result<usize> {
+    stored
+        .checked_mul(4)
+        .and_then(|size| size.checked_add(65536))
+        .ok_or_else(|| invalid("cache wire allocation overflow"))
+}
+
+fn read_peak(logical: usize, stored: usize, encoding: Encoding, external: bool) -> Result<usize> {
+    let wire = wire_bytes(stored)?;
+    if encoding == Encoding::Raw && external {
+        // The object Vec transfers out of the wire reservation.
+        return Ok(wire);
+    }
+    let output = OwnedBytes::allocation_bytes(logical)?;
+    let native = match encoding {
+        Encoding::Raw => 0,
+        Encoding::Zstd => native::decoder_bytes()?,
+    };
+    wire.checked_add(output)
+        .and_then(|size| size.checked_add(native))
+        .ok_or_else(|| invalid("cache readback size overflow"))
+}
+
+/// Before staging the representation is unknown. Reject only if neither the
+/// cheapest raw path nor even a one-byte compressed frame could fit.
+pub(super) fn minimum_read_peak(logical: usize) -> Result<usize> {
+    Ok(
+        read_peak(logical, logical, Encoding::Raw, true)?.min(read_peak(
+            logical,
+            1,
+            Encoding::Zstd,
+            false,
+        )?),
+    )
 }
 
 pub(super) struct Metadata {
@@ -100,9 +144,25 @@ impl Metadata {
         Ok(metadata)
     }
 
+    pub fn read_cost(&self, external: bool) -> Result<ReadCost> {
+        Ok(ReadCost {
+            retained: self.logical_size,
+            peak: read_peak(self.logical_size, self.stored_size, self.encoding, external)?,
+        })
+    }
+
     pub fn verify_stored(&self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() != self.stored_size || hash(bytes)? != self.stored_digest {
+        if bytes.len() != self.stored_size {
             return Err(corrupt("cache stored payload integrity mismatch"));
+        }
+        let digest = hash(bytes)?;
+        if digest != self.stored_digest {
+            return Err(corrupt("cache stored payload integrity mismatch"));
+        }
+        if self.encoding == Encoding::Raw
+            && (bytes.len() != self.logical_size || digest != self.logical_digest)
+        {
+            return Err(corrupt("cache logical payload integrity mismatch"));
         }
         Ok(())
     }
@@ -165,6 +225,50 @@ pub(super) fn encode<'a>(
     Ok(encoded)
 }
 
+pub(super) enum Stored<'a> {
+    Inline(&'a [u8]),
+    Object(Vec<u8>, &'a mut Reservation),
+}
+impl Stored<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Object(bytes, _) => bytes,
+        }
+    }
+}
+
+/// A build pin needs verified identity, not another owner of the input.
+/// Raw physical and logical identities are equal by Metadata::parse.
+pub(super) fn verify(
+    stored: Stored<'_>,
+    metadata: &Metadata,
+    budget: &Arc<Budget>,
+) -> Result<ReadCost> {
+    let mut cost = metadata.read_cost(matches!(&stored, Stored::Object(..)))?;
+    match stored {
+        Stored::Inline(bytes) if metadata.encoding == Encoding::Raw => {
+            metadata.verify_stored(bytes)?;
+        }
+        other => cost.retained = retain(other, metadata, budget)?.bytes.capacity(),
+    }
+    Ok(cost)
+}
+
+pub(super) fn retain(
+    stored: Stored<'_>,
+    metadata: &Metadata,
+    budget: &Arc<Budget>,
+) -> Result<OwnedBytes> {
+    match stored {
+        Stored::Object(bytes, wire) if metadata.encoding == Encoding::Raw => {
+            metadata.verify_stored(&bytes)?;
+            OwnedBytes::from_reserved(bytes, wire)
+        }
+        other => decode(other.bytes(), metadata, budget),
+    }
+}
+
 /// PG passes a borrowed binary Row slice; no temporary compressed Vec is needed.
 pub(super) fn decode(
     bytes: &[u8],
@@ -176,20 +280,13 @@ pub(super) fn decode(
     }
     metadata.verify_stored(bytes)?;
     let owner = match metadata.encoding {
-        Encoding::Raw => {
-            let mut owner = OwnedBytes::allocate(metadata.logical_size, budget)?;
-            for (source, target) in bytes
-                .chunks(STEP_BYTES)
-                .zip(owner.bytes.chunks_mut(STEP_BYTES))
-            {
-                process::check_operation()?;
-                target.copy_from_slice(source);
-            }
+        Encoding::Raw => OwnedBytes::copy_from_slice(bytes, budget)?,
+        Encoding::Zstd => {
+            let owner = native::decode(bytes, metadata.logical_size, budget)?;
+            metadata.verify_logical(&owner.bytes)?;
             owner
         }
-        Encoding::Zstd => native::decode(bytes, metadata.logical_size, budget)?,
     };
-    metadata.verify_logical(&owner.bytes)?;
     process::check_operation()?;
     Ok(owner)
 }
@@ -222,6 +319,10 @@ mod native {
         estimate
             .checked_add(ACCOUNTING_HEADROOM)
             .ok_or_else(|| invalid("cache zstd native admission overflow"))
+    }
+
+    pub(super) fn decoder_bytes() -> Result<usize> {
+        charge(DECODER_BYTES)
     }
 
     fn check_context(actual: usize, estimate: usize) -> Result<()> {
@@ -359,7 +460,7 @@ mod native {
         // window when native zstd takes its complete-frame shortcut.
         check_header(bytes, logical_size)?;
         let estimate = DECODER_BYTES;
-        let _native = budget.reserve(charge(estimate)?)?;
+        let _native = budget.reserve(decoder_bytes()?)?;
         let mut owner = OwnedBytes::allocate(logical_size, budget)?;
         let mut context = DCtx::try_create()
             .ok_or_else(|| invalid("cache zstd decompression context allocation failed"))?;

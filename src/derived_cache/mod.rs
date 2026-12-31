@@ -104,10 +104,37 @@ pub enum Lookup {
     Pending,
 }
 
-enum Read {
-    Hit(Payload),
+// Both read modes validate the exact logical identity under the same fences.
+// Only a consumer of the bytes needs to retain an admitted allocation.
+type ReadMode<T> = fn(codec::Stored<'_>, &codec::Metadata, &Arc<Budget>) -> Result<T>;
+
+struct Verified<T> {
+    data: T,
+    hold: ReadHold,
+    digest: [u8; 32],
+    size: usize,
+}
+
+impl Verified<OwnedBytes> {
+    fn into_payload(self, key: &ArtifactKey, access: Arc<dyn Access>) -> Payload {
+        Payload {
+            data: Arc::new(self.data),
+            hold: Some(Arc::new(self.hold)),
+            access,
+            key: key.clone(),
+        }
+    }
+}
+
+enum Read<T> {
+    Hit(Verified<T>),
     Miss,
     Unavailable,
+}
+
+enum Publication<'a> {
+    Opaque(&'a [u8]),
+    Manifest(&'a artifacts::ManifestCommit<'a>),
 }
 
 impl DerivedCache {
@@ -225,13 +252,18 @@ impl DerivedCache {
         key: &ArtifactKey,
         access: Arc<dyn Access>,
     ) -> Result<Option<Payload>> {
-        Ok(match self.read(key, access)? {
-            Read::Hit(payload) => Some(payload),
+        Ok(match self.read(key, access.as_ref(), codec::retain)? {
+            Read::Hit(payload) => Some(payload.into_payload(key, access)),
             Read::Miss | Read::Unavailable => None,
         })
     }
 
-    fn read(&self, key: &ArtifactKey, access: Arc<dyn Access>) -> Result<Read> {
+    fn read<T>(
+        &self,
+        key: &ArtifactKey,
+        access: &dyn Access,
+        mode: ReadMode<T>,
+    ) -> Result<Read<T>> {
         process::check_operation()?;
         access.check(key)?;
         self.inner.ensure_policy()?;
@@ -241,17 +273,18 @@ impl DerivedCache {
         let rows = self.inner.pg.query(
             "SELECT * FROM git_rs_cache.acquire_read_v5($1::text::uuid,$2::text::uuid,$3,$4,$5::text::uuid,$6,$7,true)",
             &[&c.namespace, &c.owner, &&key.hash[..], &key.canonical, &reader, &c.read_seconds, &(c.max_payload_bytes as i64)], 1, 1024)?;
-        self.load_read(key, access, reader, started, rows)
+        self.load_read(key, access, reader, started, rows, mode)
     }
 
-    fn load_read(
+    fn load_read<T>(
         &self,
         key: &ArtifactKey,
-        access: Arc<dyn Access>,
+        access: &dyn Access,
         reader: String,
         started: Instant,
         rows: Vec<tokio_postgres::Row>,
-    ) -> Result<Read> {
+        mode: ReadMode<T>,
+    ) -> Result<Read<T>> {
         let c = &self.inner.config;
         let Some(row) = rows.first() else {
             return Ok(Read::Miss);
@@ -261,11 +294,11 @@ impl DerivedCache {
         let hold = ReadHold {
             cache: self.inner.clone(),
             reader,
-            payload: id.clone(),
+            payload: id,
             deadline: started + Duration::from_millis(lifetime),
         };
-        let loaded = (|| -> Result<OwnedBytes> {
-            hold.check()?;
+        let loaded = (|| -> Result<_> {
+            hold.check_local()?;
             let metadata = codec::Metadata::parse(
                 row.try_get(5)?,
                 row.try_get(2)?,
@@ -275,70 +308,70 @@ impl DerivedCache {
                 c.max_payload_bytes,
             )?;
             let object_key: Option<&str> = row.try_get(3)?;
+            if object_key.is_some() {
+                // A separate store cannot check the lease as part of GET.
+                hold.check()?;
+            }
             // Binary PG protocol/Row and HTTP transfer scratch remain real
             // allocations. Admit conservatively before fetching the stored body.
-            let mut wire = self.inner.budget.reserve(
-                metadata
-                    .stored_size
-                    .checked_mul(4)
-                    .and_then(|size| size.checked_add(65536))
-                    .ok_or_else(|| invalid("cache wire allocation overflow"))?,
-            )?;
-            let data = if let Some(object_key) = object_key {
+            let mut wire = self
+                .inner
+                .budget
+                .reserve(codec::wire_bytes(metadata.stored_size)?)?;
+            let inline;
+            let stored = if let Some(object_key) = object_key {
                 let bytes = self
                     .inner
                     .objects
                     .as_ref()
                     .ok_or_else(|| invalid("cache object storage not configured"))?
                     .get(object_key, metadata.stored_size)?;
-                if metadata.encoding == codec::Encoding::Raw {
-                    metadata.verify_stored(&bytes)?;
-                    metadata.verify_logical(&bytes)?;
-                    OwnedBytes::from_reserved(bytes, &mut wire)?
-                } else {
-                    codec::decode(&bytes, &metadata, &self.inner.budget)?
-                }
+                codec::Stored::Object(bytes, &mut wire)
             } else {
+                // The inline SELECT itself fences the live hold in DB time.
                 let stored_size = i32::try_from(metadata.stored_size)?;
-                let rows = self.inner.pg.query(
+                inline = self.inner.pg.query_before(
+                    hold.deadline,
                     "SELECT p.body FROM git_rs_cache.payloads p JOIN git_rs_cache.read_holds h ON h.namespace=p.namespace AND h.payload=p.id WHERE p.namespace=$1::text::uuid AND p.id=$2::text::uuid AND h.reader=$3::text::uuid AND h.lease_until>clock_timestamp() AND octet_length(p.body)=$4",
-                    &[&c.namespace, &id, &hold.reader, &stored_size], 1, metadata.stored_size)?;
-                let Some(row) = rows.first() else {
-                    hold.check()?;
+                    &[&c.namespace, &hold.payload, &hold.reader, &stored_size], 1, metadata.stored_size)?;
+                let Some(row) = inline.first() else {
                     return Err(corrupt("cache payload absent under a live hold"));
                 };
-                codec::decode(row.try_get::<_, &[u8]>(0)?, &metadata, &self.inner.budget)?
+                codec::Stored::Inline(row.try_get(0)?)
             };
-            hold.check()?;
-            Ok(data)
+            let data = mode(stored, &metadata, &self.inner.budget)?;
+            Ok((data, metadata.logical_digest, metadata.logical_size))
         })();
+        // An expired lease cannot prove corruption, including an empty inline
+        // SELECT. Keep the final source check after the last blocking cache I/O.
+        let loaded = match loaded {
+            Err(error) if !error.is::<Corrupt>() => Err(error),
+            result => hold.check().and(result),
+        };
+        process::check_operation()?;
+        access.check(key)?;
         match loaded {
-            Ok(data) => {
-                access.check(key)?;
-                Ok(Read::Hit(Payload {
-                    data: Arc::new(data),
-                    hold: Some(Arc::new(hold)),
-                    access,
-                    key: key.clone(),
-                }))
-            }
+            Ok((data, digest, size)) => Ok(Read::Hit(Verified {
+                data,
+                hold,
+                digest,
+                size,
+            })),
             Err(error) => {
-                process::check_operation()?;
-                access.check(key)?;
                 if !error.is::<Corrupt>() {
                     return Ok(Read::Unavailable);
                 }
                 // Compare payload identity: an old corrupt read cannot invalidate
                 // a new owner's successful replacement.
-                let _ = self.invalidate(key, &id);
+                let _ = self.invalidate(key, &hold.payload);
                 Ok(Read::Miss)
             }
         }
     }
 
     pub fn get_or_claim(&self, key: &ArtifactKey, access: Arc<dyn Access>) -> Result<Lookup> {
-        match self.read(key, access.clone())? {
-            Read::Hit(payload) => return Ok(Lookup::Hit(payload)),
+        match self.read(key, access.as_ref(), codec::retain)? {
+            Read::Hit(payload) => return Ok(Lookup::Hit(payload.into_payload(key, access))),
             // A healthy ready row blocks claim. Let Coordinator fall back to
             // local computation instead of polling it as a pending writer.
             Read::Unavailable => return Err(invalid("cache read unavailable")),
@@ -390,23 +423,26 @@ impl DerivedCache {
     }
 
     pub fn publish(&self, claim: &Claim, access: &dyn Access, bytes: &[u8]) -> Result<bool> {
-        self.publish_inner(claim, access, bytes, None)
+        self.publish_inner(claim, access, Publication::Opaque(bytes))
     }
 
     fn publish_inner(
         &self,
         claim: &Claim,
         access: &dyn Access,
-        bytes: &[u8],
-        manifest: Option<&artifacts::ManifestCommit<'_>>,
+        publication: Publication<'_>,
     ) -> Result<bool> {
         self.check_claim(claim)?;
         access.check(&claim.key)?;
         let c = &self.inner.config;
-        if bytes.len() > c.max_payload_bytes {
-            return Err(invalid("artifact payload limit exceeded"));
-        }
-        let encoded = codec::encode(bytes, &self.inner.budget, c.max_payload_bytes)?;
+        let opaque;
+        let (encoded, manifest) = match publication {
+            Publication::Opaque(bytes) => {
+                opaque = codec::encode(bytes, &self.inner.budget, c.max_payload_bytes)?;
+                (&opaque, None)
+            }
+            Publication::Manifest(manifest) => (&manifest.root, Some(manifest)),
+        };
         let metadata = &encoded.metadata;
         let stored = encoded.bytes();
         let external = stored.len() > c.inline_bytes;

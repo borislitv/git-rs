@@ -98,14 +98,14 @@ impl Health {
     fn start(address: SocketAddr, status: Arc<Status>, cache: Arc<Cache>) -> Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        eprintln!("health {}", listener.local_addr()?);
+        metrics::Startup::Health(listener.local_addr()?).announce();
         let stop = Arc::new(AtomicBool::new(false));
         let ending = stop.clone();
         let thread = std::thread::Builder::new()
             .name("git-rs-maintenance-health".into())
             .spawn(move || {
-                let admission = process::Admission::new(8);
-                let mut requests: Vec<JoinHandle<()>> = Vec::with_capacity(8);
+                const PROBES: usize = 8;
+                let mut requests: Vec<JoinHandle<()>> = Vec::with_capacity(PROBES);
                 while !ending.load(Ordering::Acquire) {
                     for index in (0..requests.len()).rev() {
                         if requests[index].is_finished() {
@@ -114,24 +114,33 @@ impl Health {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let Some(permit) = admission.try_admit() else {
+                            if requests.len() == PROBES {
+                                metrics::global().reject(metrics::Listener::Health);
                                 continue;
-                            };
+                            }
                             let (status, cache) = (status.clone(), cache.clone());
                             match std::thread::Builder::new()
                                 .name("git-rs-maintenance-probe".into())
                                 .spawn(move || {
-                                    let _permit = permit;
                                     let _response = probe(stream, &status, &cache);
                                 }) {
                                 Ok(thread) => requests.push(thread),
-                                Err(_) => break,
+                                Err(_) => {
+                                    metrics::global().reject(metrics::Listener::Health);
+                                    metrics::service_event(
+                                        metrics::ServiceEvent::RequestThreadStartFailed,
+                                    );
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(25))
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            metrics::service_event(metrics::ServiceEvent::HealthAcceptFailed);
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
                 for request in requests {

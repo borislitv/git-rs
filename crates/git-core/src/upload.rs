@@ -3,8 +3,9 @@
 
 use crate::{
     CapacityBuffer, MAX_REF_BYTES, MAX_REFS, SnapshotSession, VerifiedObjectProvider,
+    graph::{Seen, TagPeeler},
     objects::{Result, invalid},
-    storage::{ChargedVec, Set},
+    storage::{ChargedVec, Map, Set, sort_controlled},
     write_pack::PackWriteLimits,
 };
 use gix_hash::ObjectId;
@@ -40,6 +41,13 @@ struct VisibleRef<'a> {
     name: &'a [u8],
     id: ObjectId,
     peeled: Option<ObjectId>,
+    target_kind: Kind,
+}
+
+impl VisibleRef<'_> {
+    fn target(&self) -> ObjectId {
+        self.peeled.unwrap_or(self.id)
+    }
 }
 
 /// A pinned authorized ref view. Arbitrary physical catalog objects do not become
@@ -49,11 +57,12 @@ struct VisibleRef<'a> {
 pub struct UploadSession<'a, P> {
     snapshot: SnapshotSession<P>,
     refs: ChargedVec<VisibleRef<'a>>,
-    advertised: Set<ObjectId>,
+    // Only ref tips and final peeled IDs, never unadvertised intermediate tags.
+    advertised: Map<ObjectId, usize>,
     default_ref: CapacityBuffer,
     version: Version,
     pack_limits: PackWriteLimits,
-    visible_commits: Option<Set<ObjectId>>,
+    visible_commits: Option<Seen>,
 }
 
 impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
@@ -67,9 +76,12 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             return Err(invalid("upload server requires SHA-1 object format"));
         }
         validate_ref(default_ref)?;
-        let mut visible = ChargedVec::new(snapshot.capacity.clone(), MAX_REFS)?;
-        let mut advertised =
-            Set::new(snapshot.capacity.clone(), snapshot.limits.max_graph_objects)?;
+        let mut visible = ChargedVec::<VisibleRef<'a>>::new(snapshot.capacity.clone(), MAX_REFS)?;
+        let mut advertised = Map::<ObjectId, usize>::new(
+            snapshot.capacity.clone(),
+            snapshot.limits.max_graph_objects,
+        )?;
+        let mut peeler = TagPeeler::new(&snapshot, SnapshotSession::transfer_header)?;
         let mut previous: Option<&[u8]> = None;
         for (name, id) in refs {
             snapshot.control.check()?;
@@ -77,22 +89,43 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             if previous.is_some_and(|previous| previous >= name) {
                 return Err(invalid("upload refs must have unique byte-sorted names"));
             }
+            let prior = advertised.get(&id).map(|&index| &visible.as_slice()[index]);
             if name.starts_with(b"refs/heads/")
-                && snapshot
-                    .header(&id)?
+                && !prior.is_some_and(|reference| {
+                    reference.id == id && reference.name.starts_with(b"refs/heads/")
+                })
+                && peeler
+                    .admit(|| snapshot.header(&id))?
                     .is_none_or(|header| header.kind != Kind::Commit)
             {
                 return Err(invalid("upload branch target must be a physical commit"));
             }
-            let (target, _) = snapshot.peel_tags(id, SnapshotSession::transfer_header)?;
-            let peeled = (target != id).then_some(target);
-            advertised.insert(id, &snapshot.control)?;
-            if let Some(peeled) = peeled {
-                advertised.insert(peeled, &snapshot.control)?;
-            }
+            let (target, target_kind) = match prior {
+                Some(reference) => (reference.target(), reference.target_kind),
+                None => {
+                    let result = peeler.peel(id)?;
+                    let index = visible.as_slice().len();
+                    peeler.admit(|| advertised.insert(id, index, &snapshot.control))?;
+                    if result.0 != id && advertised.get(&result.0).is_none() {
+                        peeler.admit(|| advertised.insert(result.0, index, &snapshot.control))?;
+                    }
+                    result
+                }
+            };
             previous = Some(name);
-            visible.push(VisibleRef { name, id, peeled }, &snapshot.control)?;
+            peeler.admit(|| {
+                visible.push(
+                    VisibleRef {
+                        name,
+                        id,
+                        peeled: (target != id).then_some(target),
+                        target_kind,
+                    },
+                    &snapshot.control,
+                )
+            })?;
         }
+        drop(peeler);
         let default_ref = copy(&snapshot, default_ref)?;
         Ok(Self {
             snapshot,
@@ -328,14 +361,33 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         if stateless {
             require_end(input)?;
         }
-        let matches = |name: &[u8]| {
-            prefixes.as_slice().is_empty()
-                || prefixes
-                    .as_slice()
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix.as_slice()))
+        let mut sorted = ChargedVec::new(self.snapshot.capacity.clone(), MAX_REFS)?;
+        for prefix in prefixes.as_slice() {
+            sorted.push(prefix.as_slice(), &self.snapshot.control)?;
+        }
+        sort_controlled(
+            sorted.as_mut_slice(),
+            &self.snapshot.capacity,
+            &self.snapshot.control,
+            Ord::cmp,
+        )?;
+        // HEAD precedes every refs/ name. Retain a matching prefix until we
+        // leave its interval; duplicates and nested prefixes then expire too.
+        let mut remaining = sorted.as_slice();
+        let mut matches = |name: &[u8]| -> Result<bool> {
+            while let Some((&prefix, rest)) = remaining.split_first() {
+                if name.starts_with(prefix) {
+                    return Ok(true);
+                }
+                if prefix > name {
+                    return Ok(false);
+                }
+                self.snapshot.control.check()?;
+                remaining = rest;
+            }
+            Ok(sorted.as_slice().is_empty())
         };
-        if matches(b"HEAD") {
+        if matches(b"HEAD")? {
             if let Some(head) = self.head() {
                 self.ls_ref(
                     b"HEAD",
@@ -350,7 +402,7 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         }
         for reference in self.refs.as_slice() {
             self.snapshot.control.check()?;
-            if matches(reference.name) {
+            if matches(reference.name)? {
                 self.ls_ref(
                     reference.name,
                     Some(reference.id),
@@ -522,7 +574,7 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         }
         for id in request.wants.as_slice() {
             self.snapshot.control.check()?;
-            if !self.advertised.contains(id) {
+            if self.advertised.get(id).is_none() {
                 return Err(invalid("want was not an authorized advertised object"));
             }
         }
@@ -531,21 +583,19 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
 
     fn is_common(&mut self, id: &ObjectId) -> Result<bool> {
         if self.visible_commits.is_none() {
-            let reachable = self.snapshot.reachable_with(
-                self.refs
-                    .as_slice()
-                    .iter()
-                    .map(|reference| (reference.name, reference.id)),
-                SnapshotSession::transfer_header,
-            )?;
-            let mut visible = Set::new(
-                self.snapshot.capacity.clone(),
-                self.snapshot.limits.max_graph_objects,
-            )?;
-            for id in reachable.iter() {
-                visible.insert(id, &self.snapshot.control)?;
+            // A transfer header alone cannot prove a valid commit or its
+            // parents. Keep the exhaustive walk, but reuse the verified peel.
+            if self.refs.as_slice().len() > self.snapshot.limits.max_graph_objects {
+                return Err(invalid("ref count limit exceeded"));
             }
-            self.visible_commits = Some(visible);
+            let mut roots = Set::new(self.snapshot.capacity.clone(), MAX_REFS)?;
+            for reference in self.refs.as_slice() {
+                self.snapshot.control.check()?;
+                if reference.target_kind == Kind::Commit {
+                    roots.insert(reference.target(), &self.snapshot.control)?;
+                }
+            }
+            self.visible_commits = Some(self.snapshot.reachable_commits(roots.iter().copied())?);
         }
         self.snapshot.control.check()?;
         Ok(self
@@ -579,11 +629,6 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         sideband: usize,
         output: &mut impl Write,
     ) -> Result<()> {
-        let excluded = self.snapshot.select_objects(
-            common.iter().copied(),
-            None,
-            request.shallow.as_slice(),
-        )?;
         // A newly shallow merge cuts off *all* parents, including an old
         // frontier that we just told the client to remove. Walk those commits
         // explicitly so their missing ancestors also reach the output pack.
@@ -593,29 +638,19 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
             .iter()
             .chain(boundaries.unshallow())
             .copied();
-        let mut selection = self.snapshot.select_objects(
-            roots.clone(),
-            Some(&excluded),
+        let tags = if request.include_tag {
+            self.refs.as_slice()
+        } else {
+            &[]
+        };
+        let selection = self.snapshot.select_upload(
+            roots,
+            common,
+            request.shallow.as_slice(),
             boundaries.boundaries(),
+            tags.iter()
+                .map(|reference| (reference.id, reference.peeled)),
         )?;
-        if request.include_tag {
-            let mut tags = ChargedVec::new(self.snapshot.capacity.clone(), MAX_REFS)?;
-            for reference in self.refs.as_slice() {
-                if reference.peeled.is_some_and(|id| selection.contains(&id)) {
-                    tags.push(reference.id, &self.snapshot.control)?;
-                }
-            }
-            if !tags.as_slice().is_empty() {
-                // Don't retain a second full closure during the tagged walk.
-                drop(selection);
-                selection = self.snapshot.select_objects(
-                    roots.chain(tags.as_slice().iter().copied()),
-                    Some(&excluded),
-                    boundaries.boundaries(),
-                )?;
-            }
-        }
-        drop(excluded);
         if sideband == 0 {
             self.snapshot
                 .write_transfer_with_limits(&selection, output, self.pack_limits)?;
@@ -644,11 +679,45 @@ impl<'a, P: VerifiedObjectProvider> UploadSession<'a, P> {
         Ok(())
     }
 
+    fn find_ref(&self, name: &[u8]) -> Option<&VisibleRef<'a>> {
+        let refs = self.refs.as_slice();
+        let index = refs
+            .binary_search_by(|reference| reference.name.cmp(name))
+            .ok()?;
+        Some(&refs[index])
+    }
+
     fn head(&self) -> Option<&VisibleRef<'a>> {
-        self.refs
-            .as_slice()
-            .iter()
-            .find(|reference| reference.name == self.default_ref.as_slice())
+        self.find_ref(self.default_ref.as_slice())
+    }
+
+    fn deepen_not(&self, name: &[u8]) -> Result<ObjectId> {
+        let mut found = self.find_ref(name);
+        let mut full = [0; MAX_REF_BYTES];
+        for prefix in [b"refs/heads/".as_slice(), b"refs/tags/"] {
+            let len = prefix.len() + name.len();
+            if len > full.len() {
+                continue;
+            }
+            full[..prefix.len()].copy_from_slice(prefix);
+            full[prefix.len()..len].copy_from_slice(name);
+            if let Some(reference) = self.find_ref(&full[..len])
+                && found.replace(reference).is_some()
+            {
+                return Err(invalid("ambiguous deepen-not ref"));
+            }
+        }
+        if name == b"HEAD"
+            && let Some(head) = self.head()
+        {
+            // HEAD and a short name can match the very same catalog entry.
+            if found.is_some_and(|reference| reference.name != head.name) {
+                return Err(invalid("ambiguous deepen-not ref"));
+            }
+            found = Some(head);
+        }
+        let reference = found.ok_or_else(|| invalid("deepen-not ref is not advertised"))?;
+        Ok(reference.target())
     }
 }
 
@@ -724,24 +793,7 @@ impl Request {
             if self.depth.is_some() {
                 return Err(invalid("deepen-not cannot be combined with deepen"));
             }
-            let mut found = None;
-            for reference in session.refs.as_slice() {
-                let full = reference.name;
-                if full == name
-                    || full.strip_prefix(b"refs/heads/") == Some(name)
-                    || full.strip_prefix(b"refs/tags/") == Some(name)
-                    || name == b"HEAD" && full == session.default_ref.as_slice()
-                {
-                    if found.is_some() {
-                        return Err(invalid("ambiguous deepen-not ref"));
-                    }
-                    found = Some(reference.peeled.unwrap_or(reference.id));
-                }
-            }
-            self.deepen_not.push(
-                found.ok_or_else(|| invalid("deepen-not ref is not advertised"))?,
-                control,
-            )?;
+            self.deepen_not.push(session.deepen_not(name)?, control)?;
         } else {
             match line {
                 b"deepen-relative" if !self.relative => self.relative = true,

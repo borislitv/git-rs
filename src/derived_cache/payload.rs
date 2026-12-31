@@ -71,21 +71,36 @@ impl OwnedBytes {
         })
     }
 
+    pub(super) fn allocation_bytes(size: usize) -> Result<usize> {
+        size.checked_add(size.min(65536))
+            .ok_or_else(|| invalid("cache allocation size overflow"))
+    }
+
     /// Admission precedes allocation, including bounded capacity headroom.
     /// Native/wire workspace has its own independent reservation.
-    pub fn allocate(size: usize, budget: &Arc<Budget>) -> Result<Self> {
+    fn with_capacity(size: usize, budget: &Arc<Budget>) -> Result<Self> {
         process::check_operation()?;
-        let mut working = budget.reserve(
-            size.checked_add(size.min(65536))
-                .ok_or_else(|| invalid("cache allocation size overflow"))?,
-        )?;
+        let mut working = budget.reserve(Self::allocation_bytes(size)?)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size)?;
         let reservation = working.take(bytes.capacity())?;
-        let mut owner = Self {
+        Ok(Self {
             bytes,
             _reservation: reservation,
-        };
+        })
+    }
+
+    pub fn copy_from_slice(bytes: &[u8], budget: &Arc<Budget>) -> Result<Self> {
+        let mut owner = Self::with_capacity(bytes.len(), budget)?;
+        for chunk in bytes.chunks(super::codec::STEP_BYTES) {
+            process::check_operation()?;
+            owner.bytes.extend_from_slice(chunk);
+        }
+        Ok(owner)
+    }
+
+    pub fn allocate(size: usize, budget: &Arc<Budget>) -> Result<Self> {
+        let mut owner = Self::with_capacity(size, budget)?;
         while owner.bytes.len() < size {
             process::check_operation()?;
             owner.bytes.resize((owner.bytes.len() + 65536).min(size), 0);
@@ -109,11 +124,16 @@ pub(crate) struct ReadHold {
     pub deadline: Instant,
 }
 impl ReadHold {
-    pub fn check(&self) -> Result<()> {
+    pub fn check_local(&self) -> Result<()> {
         process::check_operation()?;
         if Instant::now() >= self.deadline {
             return Err(invalid("cache read hold expired"));
         }
+        Ok(())
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.check_local()?;
         let rows = self.cache.pg.query_before(
             self.deadline,
             "SELECT EXISTS(SELECT 1 FROM git_rs_cache.read_holds WHERE namespace=$1::text::uuid AND reader=$2::text::uuid AND payload=$3::text::uuid AND lease_until>clock_timestamp())",
@@ -161,18 +181,19 @@ impl Payload {
     pub fn is_empty(&self) -> bool {
         self.data.bytes.is_empty()
     }
+    pub(super) fn check(&self) -> Result<()> {
+        process::check_operation()?;
+        self.access.check(&self.key)?;
+        if let Some(hold) = &self.hold {
+            hold.check()?;
+        }
+        Ok(())
+    }
+
     pub fn with_bytes<T>(&self, consume: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
-        let check = || -> Result<()> {
-            process::check_operation()?;
-            self.access.check(&self.key)?;
-            if let Some(hold) = &self.hold {
-                hold.check()?;
-            }
-            Ok(())
-        };
-        check()?;
+        self.check()?;
         let value = consume(&self.data.bytes)?;
-        check()?;
+        self.check()?;
         Ok(value)
     }
 }

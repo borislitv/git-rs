@@ -377,14 +377,8 @@ impl RangeStore {
     pub(crate) fn new(source: Arc<Source>, store: Store, cache: Arc<Cache>) -> Self {
         // The catalog and cache capacity are immutable for this reader. Do
         // not scan every pack again for each entry or delta header.
-        let max = cache.dense_limit();
         let packs = &source.snapshot.packs;
-        let dense_catalog = max > 0
-            && cache.fits_catalog(packs.len())
-            && packs
-                .iter()
-                .try_fold(0u64, |sum, p| sum.checked_add(p.pack_size))
-                .is_some_and(|size| size <= max as u64);
+        let dense_catalog = cache.fits_catalog(packs.iter().map(|p| (p.pack_size, p.idx_size)));
         Self {
             store,
             cache,

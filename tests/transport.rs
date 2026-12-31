@@ -314,19 +314,20 @@ impl Drop for Backend {
     }
 }
 
-fn blocked_stderr_backend(timings: bool) -> (Backend, UnixStream) {
+fn diagnostic_command(timings: bool) -> (PathBuf, Command, UnixStream, UnixStream) {
     use std::os::fd::OwnedFd;
     let root = std::env::temp_dir().join(format!(
         "git-rs-diagnostics-{}",
         git_rs::scratch::identifier().unwrap()
     ));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let (reader, mut writer) = UnixStream::pair().unwrap();
+    let (reader, writer) = UnixStream::pair().unwrap();
     reader
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let stderr: OwnedFd = writer.try_clone().unwrap().into();
-    let child = Command::new(env!("CARGO_BIN_EXE_git-rs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_git-rs"));
+    command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("PGHOST", root.join("no-postgres"))
@@ -339,6 +340,93 @@ fn blocked_stderr_backend(timings: bool) -> (Backend, UnixStream) {
         .env("GIT_RS_S3_SECRET_KEY", "synthetic")
         .env("GIT_RS_OPERATION_SECONDS", "1")
         .env("GIT_RS_DEBUG_TIMINGS", if timings { "1" } else { "0" })
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr));
+    (root, command, reader, writer)
+}
+
+fn fill_stderr(writer: &mut UnixStream) {
+    writer.set_nonblocking(true).unwrap();
+    loop {
+        match writer.write(&[b'x'; 8192]) {
+            Ok(count) => assert!(count > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill service diagnostic sink: {error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+}
+
+#[test]
+fn full_stderr_before_startup_does_not_block_liveness_or_lose_handshakes() {
+    for maintenance in [false, true] {
+        let (root, mut command, reader, mut writer) = diagnostic_command(false);
+        fill_stderr(&mut writer);
+        if maintenance {
+            command.args(["maintenance", "--scratch"]).arg(&root);
+        } else {
+            command
+                .args(["serve", "--socket"])
+                .arg(root.join("ssh.sock"))
+                .args(["--dev-http", "127.0.0.1:0", "--dev-principal", "alice"]);
+        }
+        // We cannot consume the health address from stderr until /livez has
+        // succeeded. Select a loopback port just before starting the process.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut backend = Backend {
+            child: command
+                .arg("--health")
+                .arg(address.to_string())
+                .spawn()
+                .unwrap(),
+            root,
+            health: address.to_string(),
+            http: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut probe = loop {
+            match TcpStream::connect(address) {
+                Ok(stream) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    assert!(backend.child.try_wait().unwrap().is_none());
+                    assert!(Instant::now() < deadline, "listener did not start");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("connect health: {error}"),
+            }
+        };
+        probe
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        probe
+            .write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        probe.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(reply.ends_with("\r\n\r\nlive\n"));
+
+        let mut startup = BufReader::new(reader);
+        let mut line = String::new();
+        startup.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_start_matches('x'), format!("health {address}\n"));
+        if !maintenance {
+            line.clear();
+            startup.read_line(&mut line).unwrap();
+            assert!(line.starts_with("development HTTP 127.0.0.1:"));
+            line.clear();
+            startup.read_line(&mut line).unwrap();
+            assert_eq!(line, "SSH bridge ready\n");
+        }
+    }
+}
+
+fn blocked_stderr_backend(timings: bool) -> (Backend, UnixStream) {
+    let (root, mut command, reader, mut writer) = diagnostic_command(timings);
+    let child = command
         .args(["serve", "--socket"])
         .arg(root.join("ssh.sock"))
         .args([
@@ -349,8 +437,6 @@ fn blocked_stderr_backend(timings: bool) -> (Backend, UnixStream) {
             "--dev-principal",
             "alice",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
         .spawn()
         .unwrap();
     let mut backend = Backend {
@@ -376,15 +462,7 @@ fn blocked_stderr_backend(timings: bool) -> (Backend, UnixStream) {
             break;
         }
     }
-    writer.set_nonblocking(true).unwrap();
-    loop {
-        match writer.write(&[b'x'; 8192]) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) => panic!("fill service diagnostic sink: {error}"),
-        }
-    }
-    writer.set_nonblocking(false).unwrap();
+    fill_stderr(&mut writer);
     // Keep the reader alive but never consume it until the backend has exited.
     (backend, startup.into_inner())
 }

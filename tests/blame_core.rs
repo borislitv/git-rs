@@ -720,6 +720,49 @@ fn single_line_source(released: Arc<AtomicUsize>) -> (MemorySource, gix_hash::Ob
 }
 
 #[test]
+fn target_probe_accepts_symlinks_without_inflating_the_leaf_and_rejects_bad_types() -> Result<()> {
+    use gix_object::Kind;
+
+    let (mut source, _) = single_line_source(Arc::new(AtomicUsize::new(0)));
+    let blob = source.insert(Kind::Blob, &[b'x'; 65536]);
+    let wrong = source.insert(Kind::Tree, b"");
+    let tree = source.insert(
+        Kind::Tree,
+        &[
+            b"100644 broken\0".as_slice(),
+            wrong.as_bytes(),
+            b"120000 link\0",
+            blob.as_bytes(),
+        ]
+        .concat(),
+    );
+    let author = "A <a@example.invalid> 1 +0000";
+    let commit = source.insert(
+        Kind::Commit,
+        format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nroot\n").as_bytes(),
+    );
+    let identity = source.identity.clone();
+    let session = SnapshotSession::open(
+        source,
+        &identity,
+        Control::new(Instant::now() + Duration::from_secs(5)),
+        CapacityBudget::new(8192),
+        BlameOptions::default().read_limits(),
+    )?;
+    let probe = |path: &[u8]| {
+        session.verify_blame_target(BlameRequest {
+            commit: &commit,
+            path,
+        })
+    };
+    probe(b"link")?;
+    assert_eq!(probe(b"absent"), Err(BlameError::NotFound));
+    assert_eq!(probe(b"link/child"), Err(BlameError::NotFound));
+    assert!(matches!(probe(b"broken"), Err(BlameError::Corrupt(_))));
+    Ok(())
+}
+
+#[test]
 fn output_limit_and_history_depth_are_independently_cache_keyed() -> Result<()> {
     let default = BlameOptions::default();
     let max = BlameOptions::MAX_OUTPUT_LIMIT;
@@ -1538,6 +1581,85 @@ fn owned_source_s3_integrity_failure_has_no_complete_result_and_recovers() {
         assert_eq!(actual, fixture.expected);
         drop(body);
         assert_eq!(fixture.leases(), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires owned source/cache PostgreSQL and source S3 fixture"]
+fn missing_paths_do_not_consume_build_quota_or_displace_a_ready_body() {
+    use git_rs::{
+        blame::{Blame, Observer, Phase, Response},
+        derived_cache::{CacheConfig, DerivedCache},
+    };
+
+    #[derive(Default)]
+    struct Probe {
+        hits: AtomicUsize,
+        reads: Mutex<Vec<gix_hash::ObjectId>>,
+    }
+    impl Observer for Probe {
+        fn observe(&self, phase: Phase, _: &Control) -> Result<()> {
+            if phase == Phase::CacheHit {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn source_read(&self, id: &gix_hash::oid, _: bool, _: &Control) {
+            self.reads.lock().unwrap().push(id.to_owned());
+        }
+    }
+
+    let admin = cache_support::Admin::new();
+    for signed in [false, true] {
+        let namespace = cache_support::id();
+        let mut config = CacheConfig::new(namespace.clone(), cache_support::id());
+        // Signed publication may additionally store a checkpoint and a map.
+        config.namespace_rows = if signed { 64 } else { 16 };
+        let cache = DerivedCache::open(config.clone()).unwrap();
+        Operation::new(15).enter(|| cache.migrate()).unwrap();
+        let probe = Arc::new(Probe::default());
+        let blame = Blame::default().with_observer(probe.clone());
+        let blame = if signed {
+            blame
+                .with_authenticated_cache_key(config, &[7; 32])
+                .unwrap()
+        } else {
+            blame.with_cache(cache)
+        };
+        let fixture = source_support::Fixture::new(blame, 3);
+        let builds = || {
+            admin.scalar(&format!(
+                "SELECT count(*)::text FROM git_rs_cache.blame_builds WHERE namespace='{namespace}'"
+            ))
+        };
+        drop(fixture.complete());
+        until(|| fixture.engine.blame.admitted() == 0);
+        let before = builds();
+        for n in 0..16 {
+            let request = Request::parse(&fixture.commit, &format!("path=missing-{n}")).unwrap();
+            let response = Operation::new(20)
+                .enter(|| fixture.engine.blame(&fixture.slug, "bob", &request))
+                .unwrap();
+            assert!(matches!(response, Response::NotFound));
+            until(|| fixture.engine.blame.admitted() == 0);
+        }
+        assert_eq!(
+            builds(),
+            before,
+            "404 left durable claims (signed={signed})"
+        );
+        probe.reads.lock().unwrap().clear();
+        let body = fixture.complete();
+        assert_eq!(probe.hits.load(Ordering::Relaxed), 1);
+        let tip = gix_hash::ObjectId::from(fixture.request().commit().0);
+        let reads = probe.reads.lock().unwrap();
+        assert!(!reads.is_empty() && reads.iter().all(|id| *id == tip));
+        drop(reads);
+        let mut bytes = Vec::new();
+        Operation::new(10)
+            .enter(|| body.write_to(&mut bytes))
+            .unwrap();
+        assert_eq!(bytes, fixture.expected);
     }
 }
 

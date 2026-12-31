@@ -132,6 +132,41 @@ fn rewrite_rejects_collapsed_vertices_only_within_the_same_branch() -> Result<()
 }
 
 #[test]
+fn rewriting_aliases_validates_each_name_but_reads_the_same_history_once() -> Result<()> {
+    let budget = CapacityBudget::new(4 << 20);
+    let rewrite = |names: &[&[u8]]| -> Result<_> {
+        let mut source = Source::new();
+        let root = source.commit(&[], 1);
+        let tip = source.commit(&[root], 2);
+        let reads = source.reads.clone();
+        let result = source.open(budget.clone()).rewrite_history(
+            names.iter().map(|name| (*name, tip)),
+            1,
+            b"rewrite",
+        )?;
+        let refs: Vec<_> = result
+            .refs()
+            .map(|(name, id)| (name.to_vec(), id))
+            .collect();
+        Ok((reads.load(Ordering::Relaxed), refs))
+    };
+    let names: &[&[u8]] = &[b"refs/heads/main", b"refs/heads/alias", b"refs/heads/other"];
+    let (one, single) = rewrite(&names[..1])?;
+    let (many, aliases) = rewrite(names)?;
+    assert_eq!(many, one);
+    assert_eq!(
+        aliases,
+        names
+            .iter()
+            .map(|name| (name.to_vec(), single[0].1))
+            .collect::<Vec<_>>()
+    );
+    assert!(rewrite(&[names[0], b"refs/heads/bad..name"]).is_err());
+    assert_eq!(budget.used(), 0);
+    Ok(())
+}
+
+#[test]
 fn history_reads_each_physical_commit_once_and_retains_only_completed_ids() -> Result<()> {
     let mut source = Source::new();
     let root = source.commit(&[], 900);

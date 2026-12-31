@@ -13,6 +13,8 @@ mod xml;
 pub(crate) use multipart::{StagedPack, UploadPlan};
 pub(crate) use xml::VersioningBlocked;
 
+pub(crate) const SOURCE_RANGE_SECONDS: u64 = 110;
+
 #[cfg(test)]
 mod tests;
 
@@ -210,7 +212,7 @@ impl Store {
                 Some((offset, end, total)),
                 &mut destination,
                 length,
-                110,
+                SOURCE_RANGE_SECONDS,
                 control,
             )?;
             if destination.position() != length {

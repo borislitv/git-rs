@@ -232,6 +232,59 @@ impl Read for ReceiveInput {
     }
 }
 
+/// Exclusive CLI stdout. A pipe must have no competing writer: after writable
+/// readiness at most PIPE_BUF bytes can be written without blocking. Sockets
+/// use per-call nonblocking sends. Files/devices lack this stop contract.
+pub struct PollOutput {
+    fd: OwnedFd,
+    socket: bool,
+    control: IoControl,
+}
+
+impl PollOutput {
+    pub fn stdout(operation: Arc<process::Operation>) -> Result<Option<Self>> {
+        Self::from_fd(io::stdout().as_fd().try_clone_to_owned()?, operation)
+    }
+
+    pub fn from_fd(fd: OwnedFd, operation: Arc<process::Operation>) -> Result<Option<Self>> {
+        let socket = match FileType::from_raw_mode(fstat(&fd)?.st_mode) {
+            FileType::Fifo => false,
+            FileType::Socket if sockopt::socket_type(&fd)? == SocketType::STREAM => true,
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            fd,
+            socket,
+            control: IoControl::new(operation)?,
+        }))
+    }
+}
+
+impl Write for PollOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let bytes = &bytes[..bytes.len().min(4096)];
+        loop {
+            self.control.ready(&self.fd, PollFlags::OUT)?;
+            let result = if self.socket {
+                send(&self.fd, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
+            } else {
+                rustix::io::write(&self.fd, bytes)
+            };
+            match result {
+                Err(Errno::INTR | Errno::AGAIN) => continue,
+                result => return result.map_err(Into::into),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.control.check()
+    }
+}
+
 /// Owned stream output with the admission's original cancellation/deadline.
 /// Readiness never licenses a blocking send: MSG_DONTWAIT is per-call and no
 /// shared descriptor flags are changed. No global stdout lock or worker exists.

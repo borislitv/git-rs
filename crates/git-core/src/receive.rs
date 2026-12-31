@@ -191,7 +191,7 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
         if count > self.limits.max_incoming_objects {
             return Err(invalid("incoming object count limit exceeded"));
         }
-        let mut work = walk::Work::new(snapshot, self.limits, false)?;
+        let mut work = walk::Work::new(snapshot, self.limits, prior)?;
         let mut roots = ChargedVec::new(snapshot.capacity.clone(), count)?;
         for _ in 0..count {
             snapshot.control.check()?;
@@ -211,12 +211,19 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
             )?;
             // Never skip this call on a duplicate ID. Ingest membership must also
             // be established in the combined immutable provider, below.
-            work.inspect(&id, object.header().kind, object.as_slice(), |_| Ok(()))?;
-            let present = work.read(&id)?;
-            if present.header() != object.header() {
+            let header = object.header();
+            work.inspect(&id, header.kind, object.as_slice(), |_| Ok(()))?;
+            drop(object);
+            if work.read(&id)?.header() != header {
                 return Err(invalid("incoming object absent from combined snapshot"));
             }
-            roots.push(id, &snapshot.control)?;
+            if header.kind == gix_object::Kind::Blob {
+                // Both physical checks are complete. A later .gitmodules edge
+                // still needs its own filename-dependent validation.
+                work.complete_incoming_blob(id)?;
+            } else {
+                roots.push(id, &snapshot.control)?;
+            }
         }
         if incoming
             .next_object(&snapshot.control, &snapshot.capacity, snapshot.limits)?
@@ -225,8 +232,9 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
             return Err(invalid("incoming enumeration exceeds declared count"));
         }
         for id in roots.as_slice() {
-            work.closure(*id, None, prior)?;
+            work.closure(*id, None)?;
         }
+        drop(roots);
         let mut targets = ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
         for command in commands.commands() {
             if !command.new().is_null() {
@@ -234,31 +242,14 @@ impl<P: VerifiedObjectProvider> ReceiveSession<P> {
                     .name()
                     .starts_with(b"refs/heads/")
                     .then_some(gix_object::Kind::Commit);
-                work.closure(command.new(), kind, prior)?;
+                work.closure(command.new(), kind)?;
             }
             targets.push(
                 !command.new().is_null() && work.warning_free(&command.new()),
                 &snapshot.control,
             )?;
         }
-        let mut fast_forward =
-            ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
-        for command in commands.commands() {
-            let ff = if command.old().is_null() || command.old() == command.new() {
-                true
-            } else if command.new().is_null() || command.name().starts_with(b"refs/tags/") {
-                false
-            } else {
-                // Notes and other non-tag namespaces can also advance a commit
-                // history. Only branches require both endpoints to be commits.
-                work.is_fast_forward(
-                    command.old(),
-                    command.new(),
-                    command.name().starts_with(b"refs/heads/"),
-                )?
-            };
-            fast_forward.push(ff, &snapshot.control)?;
-        }
+        let fast_forward = work.fast_forwards(commands.commands())?;
         snapshot.control.check()?;
         Ok(ValidatedReceive {
             commands,
@@ -301,7 +292,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
         {
             return Err(invalid("packed receive inventory exceeds semantic limits"));
         }
-        let mut work = walk::Work::new(snapshot, self.limits, true)?;
+        let mut work = walk::Work::new(snapshot, self.limits, None)?;
         for entry in packed.checked_entries(snapshot.limits) {
             snapshot.control.check()?;
             let (id, kind) = entry?;
@@ -312,7 +303,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
             work.complete_packed_leaf(id, kind)?;
         }
         for (id, kind) in packed.entries() {
-            work.closure(id, Some(kind), None)?;
+            work.closure(id, Some(kind))?;
         }
         let mut fast_forward =
             ChargedVec::new(snapshot.capacity.clone(), commands.commands().len())?;
@@ -321,7 +312,7 @@ impl<'a, 'bytes> ReceiveSession<&'a packed::Packed<'bytes>> {
                 .name()
                 .starts_with(b"refs/heads/")
                 .then_some(gix_object::Kind::Commit);
-            work.closure(command.new(), kind, None)?;
+            work.closure(command.new(), kind)?;
             fast_forward.push(true, &snapshot.control)?;
         }
         snapshot.control.check()?;

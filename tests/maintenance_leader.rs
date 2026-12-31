@@ -285,6 +285,34 @@ fn access_catalog_larger_than_sql_capture_preserves_every_grant() -> Result<()> 
                 assert!(prefixes.contains(format!("{base}{n}/").as_str()));
             }
         }
+
+        // Do not drain stdout until the child exits. This result is much
+        // larger than a pipe, so it must stop during the SQL row stream.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_git-rs"))
+            .args(["access", "list", "catalog"])
+            .env("GIT_RS_OPERATION_SECONDS", "2")
+            .env_remove("GIT_RS_DEBUG_TIMINGS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("undrained access output held the SQL checkout past its deadline");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.starts_with(b"{\"version\":1,\"revision\":"));
+        assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_err());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("cancelled") || error.contains("deadline"),
+            "{error}"
+        );
         Ok(())
     })
 }
