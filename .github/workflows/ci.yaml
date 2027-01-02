@@ -457,7 +457,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: borislitv/gitoxide
-          ref: df250475adf2a484c120272ac903a007523a6fb2
+          ref: 55f0c3b70734e2c27d732132cee997f3b06eb3d3
           path: .local/gitoxide
           persist-credentials: false
       - name: Check out the pinned owned codec source
