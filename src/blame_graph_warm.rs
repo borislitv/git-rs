@@ -12,7 +12,7 @@ use crate::{
 };
 use git_rs_core::{
     CapacityBudget, CapacityBuffer, Control, SnapshotIdentity, SnapshotSession,
-    blame::{BlameError, BlameRequest},
+    blame::{BlameError, BlameProgress, BlameRequest},
     pack::ranges::{
         IndexedSource, PackSource, RangePackSet, SharedCatalog, SharedIndex, SharedRange,
     },
@@ -355,6 +355,7 @@ impl Batch<'_> {
     fn render(
         &self,
         slot: u8,
+        index: usize,
         path: &[u8],
         budget: &CapacityBudget,
         shared: &mut Option<SharedCatalog>,
@@ -371,13 +372,16 @@ impl Batch<'_> {
         };
         let pin = Pin {
             batch: self,
+            index,
             path,
             budget,
             identity: source.identity(),
-            live: Arc::new(Mutex::new((
+            live: Arc::new(Mutex::new(Reader {
                 slot,
-                RangeStore::new(source, self.env.store.clone(), self.env.files.clone()),
-            ))),
+                store: RangeStore::new(source, self.env.store.clone(), self.env.files.clone()),
+                source_calls: 0,
+                last_report: Instant::now(),
+            })),
         };
         let (body, _guard) = pin.with_renewal(control, |_| {
             let body = pin.compute(&query, shared, control)?;
@@ -393,7 +397,13 @@ impl Batch<'_> {
     }
 }
 
-type Live = Arc<Mutex<(u8, RangeStore)>>;
+struct Reader {
+    slot: u8,
+    store: RangeStore,
+    source_calls: u64,
+    last_report: Instant,
+}
+type Live = Arc<Mutex<Reader>>;
 
 // The cache lease must retain the actual overlapping source holds, not the
 // first snapshot or just its ID. Handoffs and ACL checks are mutually exclusive.
@@ -407,7 +417,7 @@ impl Access for GraphAccess {
     fn check(&self, key: &ArtifactKey) -> Result<()> {
         let live = self.live.lock().expect("graph publication");
         self.control.check()?;
-        check_source(live.1.held(), &self.key, key)?;
+        check_source(live.store.held(), &self.key, key)?;
         self.control.check()?;
         Ok(())
     }
@@ -415,6 +425,7 @@ impl Access for GraphAccess {
 
 struct Pin<'a> {
     batch: &'a Batch<'a>,
+    index: usize,
     path: &'a [u8],
     budget: &'a CapacityBudget,
     identity: SnapshotIdentity,
@@ -423,19 +434,19 @@ struct Pin<'a> {
 
 impl Pin<'_> {
     fn source(&self) -> Arc<Source> {
-        self.live.lock().expect("graph hold").1.held().clone()
+        self.live.lock().expect("graph hold").store.held().clone()
     }
 
     // Exactly one rotator. Overlap the two bounded SQL scopes and re-fence
     // the old one *after* obtaining its successor, including during CPU-only
     // work. Crossing a gap would allow stale, locally retained attribution.
     fn rotate(&self, control: &Control) -> Result<()> {
-        let slot = self.live.lock().expect("graph hold").0;
+        let slot = self.live.lock().expect("graph hold").slot;
         let other = if slot <= 32 { slot + 32 } else { slot - 32 };
         let next = self.batch.hold(other, self.path, self.budget, control)?;
         let mut live = self.live.lock().expect("graph hold");
-        live.1.handoff(next)?;
-        live.0 = other;
+        live.store.handoff(next)?;
+        live.slot = other;
         Ok(())
     }
 
@@ -540,7 +551,28 @@ impl Pin<'_> {
             commit: &tip,
             path: &query.path,
         };
-        let blame = session.blame_complete(request, &env.options)?;
+        let progress = BlameProgress::new();
+        let before = session.range_verification_stats();
+        let started = Instant::now();
+        let blame =
+            session.blame_complete_observed(request, &env.options, None, Some(&progress))?;
+        let walk = started.elapsed();
+        let after = session.range_verification_stats();
+        let stats = blame.statistics();
+        let reads = progress.snapshot();
+        eprintln!(
+            "graph_walk target={} walk_ms={} commits={} diffs={} blob_calls={} blob_ms={} sha1_ms={} sha1_bytes={} journal_hits={} avoided_bytes={}",
+            self.index,
+            walk.as_millis(),
+            stats.commits_traversed,
+            stats.mapping.computations,
+            reads.raw_blob_calls,
+            reads.raw_blob_elapsed.as_millis(),
+            (after.sha1_time - before.sha1_time).as_millis(),
+            after.sha1_bytes - before.sha1_bytes,
+            after.journal_hits - before.journal_hits,
+            after.avoided_sha1_bytes - before.avoided_sha1_bytes
+        );
         if !blame.can_certify_local_attribution() {
             return Err(invalid("graph result is not locally attributable"));
         }
@@ -563,8 +595,8 @@ impl Pin<'_> {
         control: &Control,
         work: impl FnOnce(&RangeStore, &Control) -> Result<T>,
     ) -> Result<T> {
-        let live = self.live.lock().expect("graph read");
-        let store = &live.1;
+        let mut live = self.live.lock().expect("graph read");
+        let store = &live.store;
         let op = &store.held().operation;
         let control = control.bounded_by(op.deadline());
         control.check()?;
@@ -572,6 +604,15 @@ impl Pin<'_> {
         let result = op.enter(|| work(store, &control))?;
         op.check()?;
         control.check()?;
+        live.source_calls += 1;
+        if live.source_calls.is_multiple_of(1024)
+            && live.last_report.elapsed() >= Duration::from_secs(600)
+        {
+            let calls = live.source_calls;
+            live.last_report = Instant::now();
+            drop(live);
+            eprintln!("graph_progress target={} source_calls={calls}", self.index);
+        }
         Ok(result)
     }
 }
@@ -581,28 +622,40 @@ impl IndexedSource for &Pin<'_> {
         self.live
             .lock()
             .expect("graph index")
-            .1
+            .store
             .index_identity(pack)
     }
 }
 impl PackSource for &Pin<'_> {
     fn pack_count(&self) -> usize {
-        self.live.lock().expect("graph catalog").1.pack_count()
+        self.live.lock().expect("graph catalog").store.pack_count()
     }
     fn pack_size(&self, pack: usize) -> Result<u64> {
-        self.live.lock().expect("graph catalog").1.pack_size(pack)
+        self.live
+            .lock()
+            .expect("graph catalog")
+            .store
+            .pack_size(pack)
     }
     fn pack_hash(&self, pack: usize) -> Result<gix_hash::ObjectId> {
-        self.live.lock().expect("graph catalog").1.pack_hash(pack)
+        self.live
+            .lock()
+            .expect("graph catalog")
+            .store
+            .pack_hash(pack)
     }
     fn pack_digest(&self, pack: usize) -> Result<[u8; 32]> {
-        self.live.lock().expect("graph catalog").1.pack_digest(pack)
+        self.live
+            .lock()
+            .expect("graph catalog")
+            .store
+            .pack_digest(pack)
     }
     fn discard_cached(&self, pack: usize) {
         self.live
             .lock()
             .expect("graph catalog")
-            .1
+            .store
             .discard_cached(pack);
     }
     fn index(
@@ -732,7 +785,7 @@ pub(super) fn warm<'a>(
                         q.2[slot as usize - 1] = Some(control.clone());
                         (index, path, start, op, control)
                     };
-                    let result = op.enter(|| batch.render(slot, path, &budget, &mut shared, &control));
+                    let result = op.enter(|| batch.render(slot, index, path, &budget, &mut shared, &control));
                     let lost = result.is_err() && Operation::new(5).enter(|| claim.renew()).is_err();
                     let elapsed = start.elapsed().as_secs();
                     let mut queue = queue.lock().expect("graph queue");

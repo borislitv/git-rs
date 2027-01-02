@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "git-rblame"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "flate2",
  "openssl",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "git-rs"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -792,7 +792,7 @@ dependencies = [
 [[package]]
 name = "gix-actor"
 version = "0.45.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-date",
@@ -803,7 +803,7 @@ dependencies = [
 [[package]]
 name = "gix-attributes"
 version = "0.38.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -819,7 +819,7 @@ dependencies = [
 [[package]]
 name = "gix-bitmap"
 version = "0.6.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-error",
 ]
@@ -827,7 +827,7 @@ dependencies = [
 [[package]]
 name = "gix-blame"
 version = "0.21.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-commitgraph",
  "gix-date",
@@ -844,7 +844,7 @@ dependencies = [
 [[package]]
 name = "gix-chunk"
 version = "0.10.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-error",
 ]
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "gix-command"
 version = "0.12.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -864,7 +864,7 @@ dependencies = [
 [[package]]
 name = "gix-commitgraph"
 version = "0.43.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-chunk",
@@ -877,7 +877,7 @@ dependencies = [
 [[package]]
 name = "gix-config"
 version = "0.63.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-config-value",
@@ -896,7 +896,7 @@ dependencies = [
 [[package]]
 name = "gix-config-value"
 version = "0.21.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -909,7 +909,7 @@ dependencies = [
 [[package]]
 name = "gix-date"
 version = "0.19.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "gix-diff"
 version = "0.71.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-command",
@@ -941,7 +941,7 @@ dependencies = [
 [[package]]
 name = "gix-encoding"
 version = "0.1.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-error",
  "gix-zlib",
@@ -950,7 +950,7 @@ dependencies = [
 [[package]]
 name = "gix-error"
 version = "0.5.3"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
 ]
@@ -958,7 +958,7 @@ dependencies = [
 [[package]]
 name = "gix-filter"
 version = "0.37.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-attributes",
@@ -978,7 +978,7 @@ dependencies = [
 [[package]]
 name = "gix-fs"
 version = "1.0.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "gix-glob"
 version = "0.30.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -1007,7 +1007,7 @@ dependencies = [
 [[package]]
 name = "gix-hash"
 version = "0.29.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "faster-hex",
  "gix-error",
@@ -1019,7 +1019,7 @@ dependencies = [
 [[package]]
 name = "gix-hashtable"
 version = "0.19.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-hash",
  "hashbrown 0.17.1",
@@ -1029,7 +1029,7 @@ dependencies = [
 [[package]]
 name = "gix-ignore"
 version = "0.25.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-glob",
@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "gix-imara-diff"
 version = "0.3.4"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "hashbrown 0.17.1",
@@ -1050,7 +1050,7 @@ dependencies = [
 [[package]]
 name = "gix-index"
 version = "0.59.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bitflags 2.13.2",
  "bstr",
@@ -1078,7 +1078,7 @@ dependencies = [
 [[package]]
 name = "gix-lock"
 version = "27.0.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-error",
  "gix-fs",
@@ -1090,7 +1090,7 @@ dependencies = [
 [[package]]
 name = "gix-macros"
 version = "0.2.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1100,7 +1100,7 @@ dependencies = [
 [[package]]
 name = "gix-object"
 version = "0.67.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-actor",
@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "gix-pack"
 version = "0.78.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "crc32fast",
  "gix-chunk",
@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "gix-packetline"
 version = "0.24.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "faster-hex",
@@ -1153,7 +1153,7 @@ dependencies = [
 [[package]]
 name = "gix-parallel"
 version = "0.50.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-trace",
 ]
@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "gix-path"
 version = "0.14.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "dunce",
@@ -1174,7 +1174,7 @@ dependencies = [
 [[package]]
 name = "gix-quote"
 version = "0.10.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -1184,7 +1184,7 @@ dependencies = [
 [[package]]
 name = "gix-ref"
 version = "0.70.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-actor",
  "gix-error",
@@ -1202,7 +1202,7 @@ dependencies = [
 [[package]]
 name = "gix-revision"
 version = "0.53.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-commitgraph",
@@ -1217,7 +1217,7 @@ dependencies = [
 [[package]]
 name = "gix-revwalk"
 version = "0.39.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-commitgraph",
  "gix-date",
@@ -1231,7 +1231,7 @@ dependencies = [
 [[package]]
 name = "gix-sec"
 version = "0.17.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bitflags 2.13.2",
  "gix-path",
@@ -1242,7 +1242,7 @@ dependencies = [
 [[package]]
 name = "gix-tempfile"
 version = "27.0.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "dashmap",
  "gix-fs",
@@ -1255,12 +1255,12 @@ dependencies = [
 [[package]]
 name = "gix-trace"
 version = "0.3.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 
 [[package]]
 name = "gix-traverse"
 version = "0.65.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bitflags 2.13.2",
  "gix-commitgraph",
@@ -1276,7 +1276,7 @@ dependencies = [
 [[package]]
 name = "gix-url"
 version = "0.41.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -1288,7 +1288,7 @@ dependencies = [
 [[package]]
 name = "gix-utils"
 version = "0.5.3"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "fastrand",
@@ -1301,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "gix-validate"
 version = "0.13.2"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-error",
@@ -1310,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "gix-worktree"
 version = "0.60.0"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "bstr",
  "gix-attributes",
@@ -1328,7 +1328,7 @@ dependencies = [
 [[package]]
 name = "gix-zlib"
 version = "0.4.1"
-source = "git+https://github.com/borislitv/gitoxide?rev=cf719c62d17702150af9d5f50b6670039ab85d43#cf719c62d17702150af9d5f50b6670039ab85d43"
+source = "git+https://github.com/borislitv/gitoxide?rev=55f0c3b70734e2c27d732132cee997f3b06eb3d3#55f0c3b70734e2c27d732132cee997f3b06eb3d3"
 dependencies = [
  "gix-error",
  "sirocco",

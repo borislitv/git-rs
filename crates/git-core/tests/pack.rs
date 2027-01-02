@@ -145,6 +145,7 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
         None,
         ReadError,
         ChangedHeader,
+        ChangedSizes([u8; 6]),
     }
 
     struct Source<'a> {
@@ -207,6 +208,9 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
                     }
                     // Change the size encoded in the otherwise valid REF header.
                     PayloadFault::ChangedHeader => output[0] ^= 1,
+                    PayloadFault::ChangedSizes(data) => {
+                        output[2..].copy_from_slice(&compressed(&data));
+                    }
                 }
             }
             Ok(())
@@ -472,6 +476,30 @@ fn range_reconstruction_reuses_prepared_headers_and_keeps_strict_limits() {
             "reject the complete plan before decode"
         );
         assert_eq!(budget.used(), base_charge);
+    }
+
+    // Same physical header and instruction length, but the result or base
+    // would exceed or contradict the plan. Never open the base in this case.
+    for data in [[6, 12, 0x90, 6, 0x90, 6], [5, 7, 0x90, 5, 0x90, 2]] {
+        let packs = open(&control, true, target_offset);
+        let base_charge = budget.used();
+        packs.header(&target, &control).unwrap().unwrap();
+        let planned = reads.borrow().len();
+        target_fault.set(PayloadFault::ChangedSizes(data));
+        let tight = ReadLimits {
+            max_decode_bytes: 30,
+            ..limits
+        };
+        let error = packs
+            .verified_object(&target, &control, &budget, tight)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "immutable range-backed delta sizes changed"
+        );
+        assert_eq!(&reads.borrow()[planned..], &[target_offset]);
+        assert_eq!(budget.used(), base_charge);
+        target_fault.set(PayloadFault::None);
     }
 
     // Fault either the target or an intermediate frame after preparation.
@@ -1831,6 +1859,72 @@ fn shared_index_reuses_offsets_but_checks_each_physical_pack() -> CoreResult<()>
     assert_eq!(cache.used(), retained);
     drop(index);
     assert_eq!((cache.used(), job.used()), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn sibling_revisions_reuse_the_verified_base_without_protecting_it_from_pressure() -> CoreResult<()>
+{
+    use git_rs_core::pack::ranges::RangePackSet;
+    use git_rs_core::{SnapshotIdentity, VerifiedObjectProvider};
+
+    let dir = Directory::new();
+    let mut entries = vec![(blob(b"hello"), full_hello())];
+    let mut distance = entries[0].1.len();
+    for suffix in b'1'..=b'5' {
+        let delta = ofs_delta_with_suffix(distance, 5, 6, suffix);
+        distance += delta.len();
+        entries.push((blob(&[b'h', b'e', b'l', b'l', b'o', suffix]), delta));
+    }
+    let path = dir.write("sibling-chain", &entries);
+    let pack = std::fs::read(path.with_extension("pack"))?;
+    let index = std::fs::read(path)?;
+    let control = Control::new(Instant::now() + Duration::from_secs(10));
+    let limits = ReadLimits::default();
+    let budget = CapacityBudget::new(128 * 1024 + INFLATE);
+    for (slots, bytes, decodes) in [(3, 32, 6), (6, 17, 6), (1, 32, 10), (6, 6, 10)] {
+        let packs = RangePackSet::new(
+            SlicePack {
+                pack: &pack,
+                index: &index,
+                after_read: |_, _: &mut [u8], _: &Control| {},
+            },
+            SnapshotIdentity {
+                source: b"siblings".to_vec(),
+                generation: b"one".to_vec(),
+                object_hash: gix_hash::Kind::Sha1,
+            },
+            budget.clone(),
+            limits,
+            DecoderOptions {
+                cache_slots: slots,
+                cache_bytes: bytes,
+                max_cache_entry_bytes: bytes.min(16),
+                ..Default::default()
+            },
+            &control,
+        )?
+        .with_prepared_reads();
+        if slots == 1 || bytes == 6 {
+            // A hot base must remain evictable when the cache fits one object.
+            drop(packs.verified_object(&entries[0].0, &control, &budget, limits)?);
+        }
+        for (i, (id, _)) in entries.iter().enumerate().skip(1) {
+            let child = packs
+                .verified_object(id, &control, &budget, limits)?
+                .unwrap();
+            assert_eq!(child.as_slice(), format!("hello{i}").as_bytes());
+            let hit = packs
+                .verified_object(id, &control, &budget, limits)?
+                .unwrap();
+            assert_eq!(child.as_slice().as_ptr(), hit.as_slice().as_ptr());
+            assert!(packs.cache_stats(&control)?.entry_bytes <= bytes);
+        }
+        let stats = packs.cache_stats(&control)?;
+        assert_eq!(stats.decodes, decodes);
+        drop(packs);
+        assert_eq!(budget.used(), 0);
+    }
     Ok(())
 }
 

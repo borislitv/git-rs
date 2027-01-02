@@ -808,15 +808,16 @@ and capacity exhaustion are explicit dead-letter errors; other transient failure
 retry with bounded attempts/backoff. Permanent retired identities, staged intents
 and multipart cursors survive restart and successful physical deletion.
 
-For 0.1.18 refresh the source and cache functions as described below, even
-when upgrading from 0.1.17. Plan for a cold blame pass with the
+From 0.1.18 to 0.1.19, upgrade readers and warmers together. No schema update
+is needed. From 0.1.17 or older, refresh both databases as described below.
+Plan for a cold blame pass with the
 new producer. For [dedicated graph warming](docs/warm-reconcile-runtime.md#deep-merge-histories)
 set `repositoryWarmer.graphSeconds` to the required path budget, up to 604800.
 If large results time out during cache publication, set `repositoryWarmer.graphPublishSeconds`
 to 2–3600 seconds instead of the default `jobSeconds`. Publication must still
 finish within the path budget. Individual reader holds stay short.
 
-Before upgrading, drain source writers, readers, workers and maintenance.
+Before a schema upgrade, drain source writers, readers, workers and maintenance.
 Run `git-rs migrate` on the writable source primary, even on layout 3. For an
 existing derived cache, run `git-rs cache-migrate` as its owner, even on layout 5.
 Keep the same namespace, owner, object prefix and persistence policy. Then repeat

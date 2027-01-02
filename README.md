@@ -76,6 +76,11 @@ verifies the full commit inventory; it can skip tree comparisons for known misse
 
 ## Releases and Helm
 
+**0.1.19** speeds up blame for individual files with long histories and reports
+[graph progress](docs/warm-reconcile-runtime.md#deep-merge-histories) during
+long reads. Upgrade readers and warmers together and allow a cold blame pass.
+No schema change from 0.1.18.
+
 **0.1.18** reduces repeated work on fragmented edits, wide trees and repositories
 with many packs. Warming shares cached reads and skips completed work across
 turns. [Refresh both databases](OPERATIONS.md#elected-source-maintenance-and-schema-upgrade)
@@ -175,17 +180,17 @@ publishing refs. Existing profiles keep their limits.
 The [repository HA profile](charts/git-rs/examples/repository-ha.yaml)
 bootstraps independent source and cache databases and defaults to one repository-wide warmer.
 The release workflow pins the verified server image digest in the packaged chart.
-Use the **0.1.18** release with this revision's examples:
+Use the **0.1.19** release with this revision's examples:
 
 | Artifact | Location |
 | --- | --- |
-| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.18` |
+| Runtime image, Linux amd64 | `ghcr.io/borislitv/git-rs:0.1.19` |
 | OCI application chart | `oci://ghcr.io/borislitv/charts/git-rs` |
 | Chart archive, checksums, provenance | [GitHub Releases](https://github.com/borislitv/git-rs/releases) |
 
 ```sh
-helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.18
-helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.18
+helm pull oci://ghcr.io/borislitv/charts/git-rs --version 0.1.19
+helm show values oci://ghcr.io/borislitv/charts/git-rs --version 0.1.19
 ```
 
 The chart is **independent, with `dependencies: []`**. It directly renders optional CNPG Cluster,

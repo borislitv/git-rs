@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use gix_hash::ObjectId;
@@ -107,6 +107,7 @@ pub(super) struct Entry {
     pub id: ObjectId,
     pub plan: DecodePlan,
     pub compressed: usize,
+    reused_base: AtomicBool,
     // Byte storage is freed before its quota permit. CapacityBuffer itself
     // frees backing allocation before returning CapacityBudget admission.
     pub data: CapacityBuffer,
@@ -305,6 +306,10 @@ impl CachedObject {
     }
     pub(crate) fn plan(&self) -> DecodePlan {
         self.entry.plan
+    }
+    pub(super) fn note_base_reuse(&self) {
+        // Advisory replacement hint only. The pin protects the actual bytes.
+        self.entry.reused_base.store(true, Ordering::Relaxed);
     }
     pub fn id(&self) -> ObjectId {
         self.entry.id
@@ -513,24 +518,33 @@ impl Runtime {
     }
 
     fn evict_one(&self, check: &dyn Fn() -> gix_error::Result) -> gix_error::Result<bool> {
-        for _ in 0..self.options.cache_slots {
-            check()?;
-            let removed = {
+        // Distinct revisions often share one large physical base. Give only a
+        // proven base hit a second chance, never a new leaf or a metadata hit.
+        // On the second sweep ignore hints even if concurrent readers set them.
+        let mut deferred = false;
+        for sweep in 0..2 {
+            for _ in 0..self.options.cache_slots {
+                check()?;
                 let mut tables = self.lock();
                 let index = tables.entry_cursor;
                 tables.entry_cursor = (index + 1) % tables.entries.len();
-                if tables.entries[index]
-                    .as_ref()
-                    .is_some_and(|entry| entry.strong_count() == 1)
-                {
-                    Some(tables.take_entry(index))
-                } else {
-                    None
+                let Some(entry) = &tables.entries[index] else {
+                    continue;
+                };
+                if entry.strong_count() != 1 {
+                    continue;
                 }
-            };
-            if removed.is_some() {
+                if sweep == 0 && entry.reused_base.swap(false, Ordering::Relaxed) {
+                    deferred = true;
+                    continue;
+                }
+                let removed = tables.take_entry(index);
+                drop(tables);
                 drop(removed);
                 return Ok(true);
+            }
+            if !deferred {
+                break;
             }
         }
         Ok(false)
@@ -718,6 +732,7 @@ impl Runtime {
             id,
             plan,
             compressed,
+            reused_base: AtomicBool::new(false),
             data: storage.data,
             _quota: storage.admission.quota,
             _metadata: storage.admission.metadata,
