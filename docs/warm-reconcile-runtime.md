@@ -323,6 +323,16 @@ the census. Ties and the remaining work follow byte order. This never narrows
 the selection. An interrupted pass keeps its cursor order instead. Log target
 numbers still refer to byte order, not scheduling order.
 
+`graph_progress` counts completed source calls per target, including shared-index
+probes that miss and the subsequent fallback reads. The worker samples every
+1024 calls and logs at most once per ten minutes. CPU-only work may not produce
+a sample. `graph_walk` reports completed
+attribution time, commit and diff counts, raw blob reads and physical verification
+work before encoding and publication. `blob_ms` is included in `walk_ms`; `sha1_ms`
+includes metadata and may overlap blob acquisition. Do not add these times.
+`graph_confirmed` covers the current batch for one tip. Check `repository_warm`
+for the expected selection and zero failures after the final head check.
+
 Each source read uses a short hold (`repositoryWarmer.jobSeconds`, at most
 300 seconds plus cleanup). For large annotations set `repositoryWarmer.graphPublishSeconds`
 (`GIT_RS_WARM_GRAPH_PUBLISH_SECONDS`, 2–3600, default `jobSeconds`) to allow

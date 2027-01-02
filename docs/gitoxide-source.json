@@ -21,9 +21,9 @@
   "resolved_packages_sha256": "26758883b106d172169f93a92ac63231bda690a64e91b20570901909a9887841",
   "controlled_source_sha256": {
     "gix-blame/src/file/bounded.rs": "9faef2c5fc8656fc0a36c5ce0af2205d8c90442d1fec0b4727911fde69234485",
-    "gix-blame/src/file/function.rs": "d13b4425ee18e80b9fb65aa6dd7a399202041ccc1e8549cafa685b56a41176a5",
+    "gix-blame/src/file/function.rs": "55b21434a647e5a4e05cecd3eae2a7909421c8e55e1e8be6d732915c660d15d0",
     "gix-blame/src/file/mod.rs": "e1588313e571af04fa0d790443c03441d69674801f25592cedbe4d781ea02318",
-    "gix-blame/src/file/prepared.rs": "128ffe15a0f3f858a965b461e641649ada18122f38c459af63a118807562d195",
+    "gix-blame/src/file/prepared.rs": "afcaf20bbcd55229026789a9d8cd9ca57b2887559a67a8d4774d9277a2cd0525",
     "gix-blame/src/file/segments.rs": "42ef0b3919fdc8d17670053cb95ec7c807be85a43bd803f794f986364296172d",
     "gix-blame/src/lib.rs": "f56884f7cd90b6965594aa6f06ae5145ee005693f2b183b4e87113bd2817f0b3",
     "gix-blame/src/memo.rs": "dfcd4e77c7213e756b1b821f2d20b8224c7f619dd6373d6aeded148e534a3ec5",
@@ -61,7 +61,7 @@
     "gix-pack/src/bundle/write/controlled.rs": "1b67d562c604696aef5fc6b9425542c51656b105f6c01ee2fc4d4413b0106fa4",
     "gix-pack/src/bundle/write/mod.rs": "43b64be8eba732f3f8951343cef1e41dcdacc131ae6ad3acdf4e0fffa71c20d4",
     "gix-pack/src/cache/mod.rs": "3f6ebcca560b5466e10325a8d63d472a10d932580625ea0449467162281e7883",
-    "gix-pack/src/data/delta.rs": "3f1ef1b1a0c8a12dd4ed8e4594d42748740e442c78bd092f3cb498863f47a73f",
+    "gix-pack/src/data/delta.rs": "8f8d92301a8d01c1fe065c7feff8b5fb539d9930d6ee35a6731f8084d4c49625",
     "gix-pack/src/data/entry/decode.rs": "8297bd2b0327ed84f3efea2f0eb0c24708fbcc85f13c3ed886c1143299eff0df",
     "gix-pack/src/data/file/decode/entry.rs": "079cad884cf2a232e8b2c690f2effd5088265fda67f39bcbc0bf059ab61f4208",
     "gix-pack/src/data/file/decode/mod.rs": "12156c832173a15dc4fa609b8d659f708d6cbd08ac33d2938124440a0da779db",
@@ -91,7 +91,7 @@
   },
   "source": {
     "git": "https://github.com/borislitv/gitoxide",
-    "rev": "cf719c62d17702150af9d5f50b6670039ab85d43"
+    "rev": "df250475adf2a484c120272ac903a007523a6fb2"
   },
   "upstream": {
     "base": "48bb0953501e34977ababfb2400d8e79fd35eb72",

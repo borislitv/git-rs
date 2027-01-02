@@ -1662,6 +1662,9 @@ impl<S: PackSource> RangePackSet<S> {
                 }
                 Self::check_prepared_plan(record.plan, plan)?;
             }
+            if depth != 0 && plan.header.kind == gix_object::Kind::Blob {
+                pin.note_base_reuse();
+            }
             return Ok((VerifiedObject::from_cached(pin), plan, recorded.is_some()));
         }
         // Prepared plans resolve the inherited kind for every delta frame.
@@ -1692,10 +1695,8 @@ impl<S: PackSource> RangePackSet<S> {
             }
         };
         let probe = self.journal_probe(location, expected.header.kind);
-        let base_frame = prepared
-            .get(depth + 1)
-            .and_then(Option::as_ref)
-            .map(|step| step.frame);
+        let base_step = prepared.get(depth + 1).and_then(Option::as_ref);
+        let base_frame = base_step.map(|step| step.frame);
         let (bytes, encoded) = self.inflate(frame, &entry, control, limits, probe.is_some())?;
         let mut exact_base = true;
         let (object, plan) = if let Some(kind) = entry.header.as_kind() {
@@ -1718,30 +1719,31 @@ impl<S: PackSource> RangePackSet<S> {
             let (base_size, prefix) = gix_pack::data::delta::decode_header_size(bytes.as_slice())?;
             let (result_size, _) =
                 gix_pack::data::delta::decode_header_size(&bytes.as_slice()[prefix..])?;
-            let size = usize::try_from(result_size)?;
-            if size > limits.max_object_bytes || base_size > limits.max_object_bytes as u64 {
-                return Err(Box::new(super::ObjectSizeLimit {
-                    size: base_size.max(size as u64),
-                    limit: limits.max_object_bytes,
-                }));
+            // Preflight charged the size prefix, not an arbitrary later payload.
+            // Reject a changed prefix before opening the base or allocating output.
+            if result_size != expected.header.size
+                || base_step.is_none_or(|step| step.plan.header.size != base_size)
+            {
+                return Err(invalid("immutable range-backed delta sizes changed"));
             }
+            let size = usize::try_from(result_size)?;
             // The prepared child location came from the same physical header
             // that `inflate` just rechecked. Keep a cached base pinned rather
             // than allocating and copying its verified bytes into a second buffer.
             let (base, base_plan, proved) =
                 self.decode_at(control, limits, prepared, depth + 1, true)?;
             exact_base = proved;
-            if base.as_slice().len() as u64 != base_size {
-                return Err(invalid("range-backed delta base size mismatch"));
-            }
             let kind = base.header().kind;
             let mut data = self.runtime.required_buffer(size, control)?;
-            data.resize_controlled(size, 0, control)?;
-            gix_pack::data::delta::reconstruct_controlled(
+            gix_pack::data::delta::reconstruct_into_controlled(
                 base.as_slice(),
-                data.as_mut_slice(),
+                size,
                 bytes.as_slice(),
                 &|| check(control),
+                |chunk| {
+                    data.extend_from_slice(chunk)
+                        .map_err(|error| gix_error::Error::from_boxed(Box::new(error)))
+                },
             )?;
             let max_object = base_plan.max_object.max(size);
             let instructions = base_plan
